@@ -1,0 +1,20 @@
+{
+  "name": "novel-sound-cloud-sync-worker",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "description": "Personal Cloudflare Workers + D1 incremental cloud sync server for novel-sound-fork",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init:local": "wrangler d1 execute novel_sound_sync --local --file=./schema.sql",
+    "db:init:remote": "wrangler d1 execute novel_sound_sync --remote --file=./schema.sql",
+    "db:export": "wrangler d1 export novel_sound_sync --remote --output=./backup-sync.sql",
+    "test": "node --test test/worker.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.10.0"
+  }
+}

@@ -4,6 +4,8 @@ import '../services/linux_platform.dart';
 import '../widgets/desktop_chapter_sidebar.dart';
 
 import 'dart:async';
+// [FORK: cloud-sync]
+import '../widgets/cloud_sync/sync_progress_prompt.dart';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show listEquals;
@@ -259,6 +261,8 @@ Future<AudioExtras> _defaultAudioExtras(
 
 class _AudioPageState extends State<AudioPage> {
   _AudioPlaybackController? _session;
+  // [FORK: cloud-sync]
+  SyncProgressPromptWatcher? _syncPromptWatcher;
   _AudioPlaybackScopeState? _owner;
   bool _attaching = false;
   bool _attachFailed = false;
@@ -349,6 +353,28 @@ class _AudioPageState extends State<AudioPage> {
     owner?.registerView(this);
     _syncCoverTheme();
     unawaited(_loadReaderPreferences());
+    // [FORK: cloud-sync]
+    _syncPromptWatcher?.dispose();
+    _syncPromptWatcher = SyncProgressPromptWatcher(
+      kind: 'audio',
+      contentId: widget.bookId,
+      contextProvider: () => mounted ? context : null,
+      onJump: (remote) async {
+        final sess = _session;
+        if (sess == null || !mounted) return;
+        final chId = (remote['chapterId'] ?? remote['episodeId'])?.toString() ?? '';
+        var target = chId.isNotEmpty
+            ? sess._chapters.indexWhere((ch) => ch.itemId == chId)
+            : -1;
+        if (target < 0) {
+          final ep = (remote['episode'] as num?)?.toInt();
+          if (ep != null && ep >= 0 && ep < sess._chapters.length) target = ep;
+        }
+        if (target >= 0) {
+          await sess._openChapter(target);
+        }
+      },
+    )..start();
     setState(() {});
   }
 
@@ -455,6 +481,8 @@ class _AudioPageState extends State<AudioPage> {
 
   @override
   void dispose() {
+    // [FORK: cloud-sync]
+    _syncPromptWatcher?.dispose();
     final session = _session;
     session?.removeListener(_changed);
     session?._readAlong.removeListener(_onReadAlongChanged);

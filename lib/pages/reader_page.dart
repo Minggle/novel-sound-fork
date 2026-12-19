@@ -1,4 +1,6 @@
 import '../widgets/tablet_layout.dart';
+// [FORK: cloud-sync]
+import '../widgets/cloud_sync/sync_progress_prompt.dart';
 
 import 'package:flutter/gestures.dart';
 
@@ -429,10 +431,33 @@ class _ReaderPageState extends State<ReaderPage>
   /// Gap between the selection's last line bottom and the bar's arrow tip:
   /// the end caret's dot protrudes 6dp, plus 4dp of air.
   static const _barSelectionClearance = 10.0;
+  // [FORK: cloud-sync]
+  SyncProgressPromptWatcher? _syncPromptWatcher;
 
   @override
   void initState() {
     super.initState();
+    _syncPromptWatcher = SyncProgressPromptWatcher(
+      kind: 'book',
+      contentId: widget.bookId,
+      contextProvider: () => mounted ? context : null,
+      onJump: (remote) async {
+        final chapterId = remote['chapterId']?.toString() ?? '';
+        var target = chapterId.isNotEmpty
+            ? _chapters.indexWhere((c) => c.itemId == chapterId)
+            : -1;
+        if (target < 0) {
+          final ep = (remote['episode'] as num?)?.toInt();
+          if (ep != null && ep >= 0 && ep < _chapters.length) target = ep;
+        }
+        if (target < 0 || !mounted) return;
+        if (target != _index) {
+          await _jumpToChapter(target);
+        } else {
+          await _load();
+        }
+      },
+    )..start();
     _sourceChapters = widget.chapters;
     _chapters = _sourceChapters;
     _index = _chapters.isEmpty
@@ -577,6 +602,8 @@ class _ReaderPageState extends State<ReaderPage>
 
   @override
   void dispose() {
+    // [FORK: cloud-sync]
+    _syncPromptWatcher?.dispose();
     _keepLightTimer?.cancel();
     ReaderHighlightRuleStore.instance.removeListener(
       _ruleConfigurationChangedListener,

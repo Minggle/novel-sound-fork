@@ -1,4 +1,6 @@
 import '../widgets/tablet_layout.dart';
+// [FORK: cloud-sync]
+import '../widgets/cloud_sync/sync_progress_prompt.dart';
 import '../services/desktop_platform.dart';
 import '../services/audio_floating_routes.dart';
 import '../widgets/desktop_chapter_sidebar.dart';
@@ -163,9 +165,30 @@ class _ComicReaderPageState extends State<ComicReaderPage>
     AudioFloatingRouteScope.configure(context, hidden: true);
   }
 
+  // [FORK: cloud-sync]
+  SyncProgressPromptWatcher? _syncPromptWatcher;
+
   @override
   void initState() {
     super.initState();
+    _syncPromptWatcher = SyncProgressPromptWatcher(
+      kind: 'manga',
+      contentId: widget.bookId,
+      contextProvider: () => mounted ? context : null,
+      onJump: (remote) async {
+        final chId = remote['chapterId']?.toString() ?? '';
+        var target = chId.isNotEmpty
+            ? widget.chapters.indexWhere((c) => c.itemId == chId)
+            : -1;
+        if (target < 0) {
+          final ep = (remote['episode'] as num?)?.toInt();
+          if (ep != null && ep >= 0 && ep < widget.chapters.length) target = ep;
+        }
+        if (target < 0 || !mounted) return;
+        setState(() => _chapterIndex = target);
+        await _loadChapter();
+      },
+    )..start();
     WidgetsBinding.instance.addObserver(this);
     // 小米公平运行内存：KILL 广播到达时刷一次漫画进度，避免被杀丢进度。
     _unregisterFairMemoryFlush = FairMemoryService.instance
@@ -188,6 +211,8 @@ class _ComicReaderPageState extends State<ComicReaderPage>
 
   @override
   void dispose() {
+    // [FORK: cloud-sync]
+    _syncPromptWatcher?.dispose();
     _imageRequest?.cancel();
     _nextImageRequest?.cancel();
     WidgetsBinding.instance.removeObserver(this);

@@ -1,6 +1,8 @@
 import 'dart:io' show Platform, stderr;
 
 import 'services/tablet_preferences.dart';
+import 'services/tv_mode.dart';
+import 'tv/tv_shell_page.dart';
 import 'widgets/tablet_layout.dart';
 import 'widgets/liquid_theme_reveal.dart';
 import 'services/audio_downloader.dart';
@@ -50,6 +52,8 @@ import 'services/app_style_tokens.dart';
 import 'services/api_client.dart';
 import 'services/ai_reading/ai_controller.dart';
 import 'services/sync/multi_device_sync_service.dart';
+// [FORK: cloud-sync]
+import 'services/cloud_sync/cloud_sync_engine.dart';
 import 'services/audio_download_store.dart';
 import 'services/audio_floating_routes.dart';
 import 'services/drama_cache_preferences.dart';
@@ -213,6 +217,8 @@ Future<void> _prepareRuntime() async {
               AppLog.w('exit', '退出前停止后端失败', error: error, stack: stack);
             }
             await MultiDeviceSyncService.instance.shutdown();
+            // [FORK: cloud-sync]
+            await CloudSyncEngine.instance.shutdown();
           } finally {
             await Hive.close();
           }
@@ -309,6 +315,7 @@ Future<void> _loadLocalData() async {
     // 样式 store 是可选外观偏好,内部吞错,读失败只回落默认外观(#421)。
     spFuture,
     optional(() async => TabletPreferences.instance.load(await spFuture)),
+    optional(() async => TvModeService.instance.initialize(await spFuture)),
     themeStyleFuture,
   ]);
   unawaited(optional(AudioPreferences.instance.load));
@@ -322,6 +329,8 @@ Future<void> _loadLocalData() async {
       await sync.initialize();
     }),
   );
+  // [FORK: cloud-sync]
+  unawaited(optional(() => CloudSyncEngine.instance.initialize()));
   // 短剧「边看边往后缓存」的开关与集数：同一条装配链里读，避免播放页
   // 起来时还没加载完、拿默认值把用户关掉的开关又打开。
   unawaited(DramaCachePreferences.instance.load());
@@ -1253,6 +1262,19 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     // 本地服务没起来时用户仍要能进离线阅读、查服务面板、或重置代理再试
     // （#318 只动成功路径的等待提示）。
     if (_backendError != null) return _backendFailureView(context);
+    return ValueListenableBuilder<bool>(
+      valueListenable: TvModeService.instance.isTvMode,
+      builder: (context, isTv, _) {
+        if (isTv) {
+          AudioFloatingRouteScope.configure(context, hidden: true);
+          return TvShellPage(onExitApp: widget.onExitApp);
+        }
+        return _buildStandardShell(context);
+      },
+    );
+  }
+
+  Widget _buildStandardShell(BuildContext context) {
     // 成功路径不再整屏遮罩：壳层与首页立刻出现，本地服务在后台静默启动，
     // 等待反馈交给首页自己的骨架。核心就绪后数据直接落位，用户无需重试
     // （传输层会把启动期间的请求排队到核心就绪为止）。

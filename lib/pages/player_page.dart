@@ -1,4 +1,6 @@
 import '../widgets/tablet_layout.dart';
+// [FORK: cloud-sync]
+import '../widgets/cloud_sync/sync_progress_prompt.dart';
 import '../services/drama_feature_preferences.dart';
 import '../services/desktop_platform.dart';
 import '../services/audio_floating_routes.dart';
@@ -55,6 +57,8 @@ import '../widgets/player/player_feedback.dart';
 import '../widgets/player/player_split_panel.dart';
 import '../widgets/player/player_toast.dart';
 import '../widgets/video_player_chrome.dart';
+import '../services/tv_mode.dart';
+import '../tv/tv_player_overlay.dart';
 
 part 'player_page_overlays.dart';
 part 'player_page_preload.dart';
@@ -163,6 +167,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   Timer? _decoderRecoveryTimer;
   double? _restoredPlaybackRate;
   NativePlayer? _player;
+  NativePlayer? _retiringPlayer;
   Timer? _progressTimer;
   // 小米公平运行内存 KILL 广播的刷盘注销函数，见 reader_page.dart。
   VoidCallback? _unregisterFairMemoryFlush;
@@ -272,9 +277,36 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       generation == _loadGeneration &&
       (player == null || identical(player, _player));
 
+  // [FORK: cloud-sync]
+  SyncProgressPromptWatcher? _syncPromptWatcher;
+
   @override
   void initState() {
     super.initState();
+    _syncPromptWatcher = SyncProgressPromptWatcher(
+      kind: _historyKind,
+      contentId: widget.bookId,
+      contextProvider: () => mounted ? context : null,
+      onBeforePrompt: () => unawaited(_player?.pause()),
+      onJump: (remote) async {
+        final epId = (remote['episodeId'] ?? remote['chapterId'])?.toString() ?? '';
+        var target = epId.isNotEmpty
+            ? widget.eps.indexWhere((e) => e.itemId == epId)
+            : -1;
+        if (target < 0) {
+          final ep = (remote['episode'] as num?)?.toInt();
+          if (ep != null && ep >= 0 && ep < widget.eps.length) target = ep;
+        }
+        if (target < 0 || !mounted) return;
+        final posSec = (remote['position'] as num?)?.toDouble() ?? 0;
+        if (target != _index) {
+          await _selectEpisode(target);
+        } else if (posSec > 0) {
+          await _player?.seek(Duration(milliseconds: (posSec * 1000).round()));
+          await _player?.play();
+        }
+      },
+    )..start();
     WidgetsBinding.instance.addObserver(this);
     PipService.instance.inPictureInPicture.addListener(
       _onPictureInPictureChanged,
@@ -409,6 +441,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    // [FORK: cloud-sync]
+    _syncPromptWatcher?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     PipService.instance.inPictureInPicture.removeListener(
       _onPictureInPictureChanged,
@@ -629,7 +663,24 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _scheduleAutoCache(player);
   }
 
-  Future<void> _teardownPlayer() {
+  void _disposeRetiringPlayer() {
+    final retiring = _retiringPlayer;
+    if (retiring == null) return;
+    _retiringPlayer = null;
+    final release = () async {
+      try {
+        if (retiring.isCreated) await retiring.pause();
+      } finally {
+        await retiring.dispose();
+      }
+    }();
+    _releases = Future.wait([
+      _releases,
+      release,
+    ]).then<void>((_) {}).catchError((Object _) {});
+  }
+
+  Future<void> _teardownPlayer({bool keepFrameForTvTransition = false}) {
     final recovery = _decoderRecovery;
     if (recovery != null && recovery.generation != _loadGeneration) {
       _logDecoderRecovery('cancelled', recovery);
@@ -650,6 +701,18 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       for (final subscription in _subs) subscription.cancel(),
     ];
     _subs.clear();
+    if (keepFrameForTvTransition &&
+        old != null &&
+        old.isCreated &&
+        old.firstFrameRendered &&
+        old.textureId != null) {
+      _disposeRetiringPlayer();
+      _retiringPlayer = old;
+      unawaited(Future.wait(cancellations));
+      unawaited(old.pause().catchError((Object _) {}));
+      return Future<void>.value();
+    }
+    _disposeRetiringPlayer();
     final release = () async {
       await Future.wait(cancellations);
       if (old != null) {
@@ -726,7 +789,14 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     unawaited(_persistProgress());
     // Include the speculative decoder's release in the recovery barrier.
     if (recovery != null) _dropWarm();
-    final release = _teardownPlayer();
+    final keepFrameForTv =
+        TvModeService.instance.isTvMode.value &&
+        !refresh &&
+        recovery == null &&
+        !silent;
+    final release = _teardownPlayer(
+      keepFrameForTvTransition: keepFrameForTv,
+    );
     // 重试一律重新取流：预热的播放器可能就是用旧地址建的。
     final warm = refresh || recovery != null ? null : _takeWarm(episode.itemId);
     if (refresh) _dropWarm();
@@ -1003,6 +1073,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   }
 
   void _fail(Object error, int generation) {
+    _disposeRetiringPlayer();
     if (!_current(generation)) return;
     if (_tryDecoderRecovery(error)) return;
     final recovery = _decoderRecovery;
@@ -1160,6 +1231,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       }),
       player.firstFrameStream.listen((_) {
         if (!_current(generation, player)) return;
+        _disposeRetiringPlayer();
         _onFirstFrame(player, generation);
         setState(() {});
       }),
@@ -1287,13 +1359,15 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // 官方播放页开关来自 config.json（`PlayerBottomStyleConfig` 等），
     // 每次 build 重读，配置变化无需重启页面。
     final style = PlayerStyleConfig.instance;
-    return VideoPlayerChrome.grouped(
+    final tvMode = TvModeService.instance.isTvMode.value;
+    final chrome = VideoPlayerChrome.grouped(
       layoutMode:
           layoutMode == PlayerLayoutMode.immersive &&
               !PlayerLayoutPreferences.hasSavedMode.value &&
               TabletLayout.activeOf(context, minWidth: 840) &&
               widget.shortSeries &&
-              !widget.openFullScreen
+              !widget.openFullScreen &&
+              !tvMode
           ? PlayerLayoutMode.auto
           : layoutMode,
       splitPanel: _buildSplitPanel(),
@@ -1310,7 +1384,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           ? null
           : widget.eps[_index].vertical ??
                 _episodeVerticals[widget.eps[_index].itemId],
-      openFullScreen: widget.openFullScreen,
+      openFullScreen: widget.openFullScreen || tvMode,
       watchedEpisodes: watchedIndexes(_watchedIds, widget.eps),
       interactionBlocked: _externalPanelOpen || _switchingSeries,
       showSeekHint: _seekHintVisible,
@@ -1408,16 +1482,41 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         landscapeLockEnabled: style.landscapeLockEnabled,
       ),
       pip: PlayerPipChromeBinding(
-        mode: isAndroidPlatform ? PipService.instance.inPictureInPicture : null,
-        showButton: isAndroidPlatform,
-        onEnter: isAndroidPlatform
+        mode: isAndroidPlatform && !tvMode
+            ? PipService.instance.inPictureInPicture
+            : null,
+        showButton: isAndroidPlatform && !tvMode,
+        onEnter: isAndroidPlatform && !tvMode
             ? () => unawaited(_enterPictureInPicture())
             : null,
-        onLayoutChanged: isAndroidPlatform
+        onLayoutChanged: isAndroidPlatform && !tvMode
             ? _schedulePictureInPictureUpdate
             : null,
       ),
       child: _videoArea(),
+    );
+    if (!tvMode) return chrome;
+    return TvPlayerControlLayer(
+      player: _player,
+      title: _seriesTitle.isNotEmpty ? _seriesTitle : widget.title,
+      episodes: widget.eps,
+      currentIndex: _index,
+      duration: _duration,
+      playing: _playing,
+      fillScreen: _fillScreen,
+      qualityVariants: _currentSource?.variants ?? const [],
+      currentQualityUrl: _currentSource?.url,
+      initialRate: _restoredPlaybackRate ?? 1.0,
+      onSelectEpisode: _selectEpisode,
+      onPlaybackRateChanged: (rate) async {
+        await PlayerPreferences.savePlaybackRate(rate);
+        await _player?.setRate(rate);
+      },
+      onQualitySelected: (variant) {
+        unawaited(_switchVariant(variant));
+      },
+      onFillScreenChanged: _setFillScreen,
+      child: chrome,
     );
   }
 
@@ -1458,6 +1557,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
 
     final player = _player;
+    final retiring = _retiringPlayer;
     final texture = player?.textureId;
     final inPictureInPicture = PipService.instance.inPictureInPicture.value;
     _schedulePictureInPictureUpdate();
@@ -1470,17 +1570,35 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         !player.firstFrameRendered ||
         player.videoWidth <= 0 ||
         player.videoHeight <= 0;
+    // TV 切集无缝衔接：新集首帧未就绪前，用上一集停在尾帧的 Texture 垫底，
+    // 避免两集之间黑屏闪一下或弹出「正在加载」遮罩。
+    final showRetiringFrame =
+        waiting &&
+        TvModeService.instance.isTvMode.value &&
+        retiring != null &&
+        retiring.textureId != null;
     final playerId = player?.playerId;
     return Stack(
       key: _pipVideoRectKey,
       fit: StackFit.expand,
       children: [
-        if (texture != null)
+        if (showRetiringFrame)
+          RotatedBox(
+            quarterTurns: retiring.videoRotationCorrection ~/ 90,
+            child: Texture(
+              key: const ValueKey('player-retiring-texture'),
+              textureId: retiring.textureId!,
+            ),
+          ),
+        if (texture != null && !showRetiringFrame)
           RotatedBox(
             quarterTurns: _player!.videoRotationCorrection ~/ 90,
             // iOS 与桌面一样由进程内的 media_kit 出画,没有 Texture 可画。
             child:
-                isAndroidPlatform && _pipSupported == true && playerId != null
+                isAndroidPlatform &&
+                    !TvModeService.instance.isTvMode.value &&
+                    _pipSupported == true &&
+                    playerId != null
                 // PipVideoPlatformView is a passive video-output SurfaceView.
                 // Default opaque hit-testing lets RenderAndroidView enter the
                 // gesture arena ahead of VideoPlayerChrome's ancestor
@@ -1517,6 +1635,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           ),
         if (!inPictureInPicture &&
             _error == null &&
+            !showRetiringFrame &&
             (waiting || _player!.buffering))
           PlayerLoadingFeedback(
             key: ValueKey('player-loading-$generation'),

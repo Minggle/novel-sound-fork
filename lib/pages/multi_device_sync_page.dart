@@ -2,6 +2,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../services/sync/multi_device_sync_service.dart';
+// [FORK: cloud-sync]
+import '../services/cloud_sync/cloud_sync_engine.dart';
+import 'cloud_sync_page.dart';
 import '../services/sync/sync_settings_store.dart';
 import '../services/sync/sync_setup_session.dart';
 import '../services/sync/sync_transport.dart';
@@ -181,6 +184,32 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
         return ListView(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
           children: [
+            // [FORK: cloud-sync]
+            ListenableBuilder(
+              listenable: CloudSyncEngine.instance,
+              builder: (context, _) {
+                final cs = CloudSyncEngine.instance;
+                return SettingsGroupCard(
+                  children: [
+                    SettingsRow(
+                      title: '私有云增量同步 (Cloudflare)',
+                      icon: LucideIcons.cloud_upload,
+                      iconTile: true,
+                      value: cs.enabled ? '已开启' : '未开启',
+                      subtitle: cs.enabled
+                          ? cs.status
+                          : '免费免绑卡 Workers + D1，全源同步进度、播放记录与书架，跨端弹窗询问跳转',
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const CloudSyncPage(),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+            const SizedBox(height: 16),
             SettingsGroupCard(
               children: [
                 SettingsRow(

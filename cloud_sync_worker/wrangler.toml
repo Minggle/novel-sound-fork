@@ -1,0 +1,15 @@
+name = "novel-sound-sync"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+
+# 1. 运行 `npx wrangler d1 create novel_sound_sync` 后，将返回的 database_id 填到下方
+[[d1_databases]]
+binding = "DB"
+database_name = "novel_sound_sync"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# 2. 绑定你托管在 Cloudflare 上的自定义域名（强烈推荐，国内可直连且自动 HTTPS）
+# 部署后也可直接在 Cloudflare 控制台 -> Workers -> Settings -> Domains & Routes 添加
+# [[routes]]
+# pattern = "sync.yourdomain.com"
+# custom_domain = true
