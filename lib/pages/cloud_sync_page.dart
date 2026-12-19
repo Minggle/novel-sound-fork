@@ -1,18 +1,26 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/cloud_sync/cloud_sync_engine.dart';
+import '../services/tv_mode.dart';
+import '../tv/tv_focus_widgets.dart';
 import '../widgets/settings/settings_widgets.dart';
 import 'backup_snapshots_page.dart';
 
 /// Configuration & live status page for the personal Cloudflare Workers + D1
 /// incremental cloud sync service.
 ///
-/// Works cleanly on iPhone, Android phones, desktop, and Android TV (D-Pad).
+/// Renders native settings chrome on phone/desktop, and switches to a dedicated
+/// D-Pad-first focusable layout on Android TV so remote navigation never gets
+/// trapped inside a [TextField].
 class CloudSyncPage extends StatefulWidget {
-  const CloudSyncPage({super.key});
+  const CloudSyncPage({super.key, this.forceTvLayout});
+
+  /// Visible for widget tests to exercise the Android TV D-Pad layout directly.
+  final bool? forceTvLayout;
 
   @override
   State<CloudSyncPage> createState() => _CloudSyncPageState();
@@ -31,6 +39,8 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
   bool _saving = false;
   String? _testMessage;
   bool _testOk = false;
+
+  bool get _isTv => widget.forceTvLayout ?? TvModeService.instance.isTvMode.value;
 
   @override
   void initState() {
@@ -132,8 +142,345 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
     }
   }
 
+  Future<void> _editTextOnTv({
+    required String title,
+    required String hint,
+    required TextEditingController controller,
+    String initialPrefix = '',
+    bool obscure = false,
+  }) async {
+    final draft = TextEditingController(
+      text: controller.text.isNotEmpty ? controller.text : initialPrefix,
+    );
+    final confirmFocus = FocusNode();
+    final cancelFocus = FocusNode();
+    try {
+      final saved = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          backgroundColor: TvPalette.surface,
+          title: Text(
+            title,
+            style: const TextStyle(
+              color: TvPalette.textPrimary,
+              fontSize: 20,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 420, maxWidth: 520),
+            child: Focus(
+              onKeyEvent: (_, event) {
+                if (event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                  confirmFocus.requestFocus();
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              child: TextField(
+                controller: draft,
+                autofocus: true,
+                obscureText: obscure,
+                style: const TextStyle(
+                  color: TvPalette.textPrimary,
+                  fontSize: 18,
+                ),
+                textInputAction: TextInputAction.done,
+                onSubmitted: (val) => Navigator.of(dialogContext).pop(val),
+                decoration: InputDecoration(
+                  hintText: hint,
+                  hintStyle: const TextStyle(color: TvPalette.textSecondary),
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              focusNode: cancelFocus,
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              focusNode: confirmFocus,
+              onPressed: () => Navigator.of(dialogContext).pop(draft.text),
+              child: const Text('确定'),
+            ),
+          ],
+        ),
+      );
+      if (saved != null && mounted) {
+        setState(() => controller.text = saved.trim());
+      }
+    } finally {
+      draft.dispose();
+      confirmFocus.dispose();
+      cancelFocus.dispose();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_isTv) return _buildTvLayout(context);
+    return _buildStandardLayout(context);
+  }
+
+  Widget _buildTvLayout(BuildContext context) {
+    return Scaffold(
+      backgroundColor: TvPalette.bg,
+      body: SafeArea(
+        child: ListenableBuilder(
+          listenable: _engine,
+          builder: (context, _) {
+            final statusSnap = _engine.lastServerStatus;
+            final maskedToken = _tokenCtrl.text.trim().isEmpty
+                ? '未填写（按确定键输入）'
+                : '已填写 (${_tokenCtrl.text.trim().length} 位)';
+            return FocusTraversalGroup(
+              policy: OrderedTraversalPolicy(),
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(36, 24, 36, 36),
+                children: [
+                  Row(
+                    children: [
+                      TvActionButton(
+                        compact: true,
+                        icon: LucideIcons.arrow_left,
+                        label: '返回',
+                        onPressed: () => Navigator.of(context).maybePop(),
+                      ),
+                      const SizedBox(width: 18),
+                      const Expanded(
+                        child: Text(
+                          '私有云增量同步 (Cloudflare)',
+                          style: TextStyle(
+                            color: TvPalette.textPrimary,
+                            fontSize: 26,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  _tvFieldTile(
+                    autofocus: true,
+                    icon: LucideIcons.globe,
+                    title: 'Cloudflare 服务器地址',
+                    value: _endpointCtrl.text.trim().isEmpty
+                        ? '未填写（按确定键输入，如 https://sync.yourdomain.com）'
+                        : _endpointCtrl.text.trim(),
+                    onPressed: () => _editTextOnTv(
+                      title: '输入 Cloudflare 服务器地址',
+                      hint: 'https://sync.yourdomain.com',
+                      controller: _endpointCtrl,
+                      initialPrefix: 'https://',
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  _tvFieldTile(
+                    icon: LucideIcons.key_round,
+                    title: '访问密钥 (SYNC_TOKEN)',
+                    value: maskedToken,
+                    onPressed: () => _editTextOnTv(
+                      title: '输入访问密钥 (SYNC_TOKEN)',
+                      hint: '填入你在 Cloudflare 设置的密钥',
+                      controller: _tokenCtrl,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  _tvFieldTile(
+                    icon: LucideIcons.tv,
+                    title: '本机设备名称',
+                    value: _deviceNameCtrl.text.trim().isEmpty
+                        ? CloudSyncEngine.defaultDeviceName()
+                        : _deviceNameCtrl.text.trim(),
+                    onPressed: () => _editTextOnTv(
+                      title: '输入本机设备名称',
+                      hint: '如 客厅电视',
+                      controller: _deviceNameCtrl,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  _tvFieldTile(
+                    icon: LucideIcons.cloud,
+                    title: '启用自动同步',
+                    value: _enabled ? '已开启（按确定键切换）' : '未开启（按确定键切换）',
+                    onPressed: _saving
+                        ? null
+                        : () {
+                            final next = !_enabled;
+                            setState(() => _enabled = next);
+                            if (!next ||
+                                (_endpointCtrl.text.trim().isNotEmpty &&
+                                    _tokenCtrl.text.trim().isNotEmpty)) {
+                              unawaited(_save(forceEnable: next));
+                            }
+                          },
+                  ),
+                  if (_testMessage != null) ...[
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 12,
+                      ),
+                      decoration: BoxDecoration(
+                        color: TvPalette.surface,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: _testOk ? Colors.green : Colors.redAccent,
+                        ),
+                      ),
+                      child: Text(
+                        _testMessage!,
+                        style: TextStyle(
+                          fontSize: 16,
+                          color: _testOk
+                              ? Colors.greenAccent
+                              : Colors.redAccent,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 18),
+                  Wrap(
+                    spacing: 14,
+                    runSpacing: 12,
+                    children: [
+                      TvActionButton(
+                        compact: true,
+                        icon: LucideIcons.wifi,
+                        label: _testing ? '正在测试…' : '测试连接',
+                        onPressed: _testing ? null : _testConnection,
+                      ),
+                      TvActionButton(
+                        compact: true,
+                        primary: true,
+                        icon: LucideIcons.check,
+                        label: _saving ? '正在保存…' : '保存并启用',
+                        onPressed:
+                            _saving ? null : () => _save(forceEnable: true),
+                      ),
+                      TvActionButton(
+                        compact: true,
+                        icon: LucideIcons.refresh_cw,
+                        label: _engine.busy ? '正在同步…' : '立即增量同步',
+                        onPressed: (_engine.busy || !_engine.enabled)
+                            ? null
+                            : () => unawaited(_engine.syncNow()),
+                      ),
+                      TvActionButton(
+                        compact: true,
+                        icon: LucideIcons.clock,
+                        label: '同步前快照回滚',
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => const BackupSnapshotsPage(),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    '当前状态：${_engine.status}',
+                    style: const TextStyle(
+                      color: TvPalette.textSecondary,
+                      fontSize: 15,
+                    ),
+                  ),
+                  if (statusSnap != null && statusSnap.devices.isNotEmpty) ...[
+                    const SizedBox(height: 16),
+                    Text(
+                      '已连接设备：${statusSnap.devices.map((d) => '${d.deviceName}(${d.platform})').join(' · ')}',
+                      style: const TextStyle(
+                        color: TvPalette.textSecondary,
+                        fontSize: 14,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _tvFieldTile({
+    required IconData icon,
+    required String title,
+    required String value,
+    required VoidCallback? onPressed,
+    bool autofocus = false,
+  }) {
+    return TvFocusable(
+      autofocus: autofocus,
+      onActivate: onPressed,
+      borderRadius: BorderRadius.circular(14),
+      focusScale: 1.015,
+      builder: (context, focused) => Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+        decoration: BoxDecoration(
+          color: focused ? TvPalette.surfaceElevated : TvPalette.surface,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: focused ? TvPalette.accent : TvPalette.border,
+            width: focused ? 2.5 : 1,
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              icon,
+              size: 22,
+              color: focused ? TvPalette.accent : TvPalette.textSecondary,
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      color: TvPalette.textPrimary,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    value,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: focused
+                          ? TvPalette.textPrimary
+                          : TvPalette.textSecondary,
+                      fontSize: 15,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            Icon(
+              LucideIcons.chevron_right,
+              size: 20,
+              color: focused ? TvPalette.accent : TvPalette.textSecondary,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStandardLayout(BuildContext context) {
     return SettingsScaffold(
       title: '私有云增量同步 (Cloudflare)',
       body: ListenableBuilder(
@@ -190,6 +537,7 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
                         TextField(
                           controller: _endpointCtrl,
                           keyboardType: TextInputType.url,
+                          textInputAction: TextInputAction.next,
                           decoration: const InputDecoration(
                             labelText: 'Cloudflare 自定义域名地址',
                             hintText: 'https://sync.yourdomain.com',
@@ -201,6 +549,7 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
                         TextField(
                           controller: _tokenCtrl,
                           obscureText: _obscureToken,
+                          textInputAction: TextInputAction.next,
                           decoration: InputDecoration(
                             labelText: '访问密钥 (SYNC_TOKEN)',
                             hintText: '填入 wrangler secret put 设置的密钥',
@@ -221,6 +570,7 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
                         const SizedBox(height: 12),
                         TextField(
                           controller: _deviceNameCtrl,
+                          textInputAction: TextInputAction.done,
                           decoration: const InputDecoration(
                             labelText: '本机设备名称',
                             hintText: '如 iPhone / 客厅电视 / 主力安卓',

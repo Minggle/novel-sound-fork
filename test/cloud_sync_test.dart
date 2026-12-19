@@ -1,7 +1,9 @@
 import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fqapp/pages/cloud_sync_page.dart';
 import 'package:fqapp/services/cloud_sync/cloud_sync_client.dart';
 import 'package:fqapp/services/cloud_sync/cloud_sync_models.dart';
 import 'package:fqapp/services/cloud_sync/remote_progress_advisor.dart';
@@ -220,5 +222,31 @@ void main() {
     await tester.tap(find.text('跳转到云端进度'));
     await tester.pumpAndSettle();
     expect(choice, isTrue);
+  });
+
+  testWidgets('CloudSyncPage TV layout navigates down smoothly with D-Pad', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: CloudSyncPage(forceTvLayout: true)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Cloudflare 服务器地址'), findsOneWidget);
+    expect(find.text('访问密钥 (SYNC_TOKEN)'), findsOneWidget);
+    expect(find.text('保存并启用'), findsOneWidget);
+
+    // Move focus downward across rows without getting trapped.
+    final beforeFocus = FocusManager.instance.primaryFocus;
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    final afterFirstDown = FocusManager.instance.primaryFocus;
+    expect(afterFirstDown, isNotNull);
+    expect(afterFirstDown, isNot(equals(beforeFocus)));
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    final afterSecondDown = FocusManager.instance.primaryFocus;
+    expect(afterSecondDown, isNot(equals(afterFirstDown)));
   });
 }
