@@ -1,0 +1,78 @@
+name: Fork Release (iPhone + Android/TV)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.207-fork.1)'
+        required: true
+        default: 'v1.0.207-fork.1'
+        type: string
+      android_run_id:
+        description: 'Optional Android APK run ID (leave blank to pick latest successful master run)'
+        required: false
+        default: ''
+        type: string
+      ios_run_id:
+        description: 'Optional iOS unsigned IPA run ID (leave blank to pick latest successful master run)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download latest Android/TV & iPhone artifacts and publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          ANDROID_RUN_ID: ${{ inputs.android_run_id }}
+          IOS_RUN_ID: ${{ inputs.ios_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets/android release-assets/ios
+
+          if [ -z "$ANDROID_RUN_ID" ]; then
+            ANDROID_RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow="android-apk.yml" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          if [ -z "$IOS_RUN_ID" ]; then
+            IOS_RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow="ios.yml" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          fi
+
+          echo "Using Android run: $ANDROID_RUN_ID"
+          echo "Using iOS run: $IOS_RUN_ID"
+
+          gh run download "$ANDROID_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*arm*" -D release-assets/android
+          gh run download "$IOS_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*ios-unsigned*" -D release-assets/ios
+
+          mapfile -t FILES < <(find release-assets -type f \( -name "*.apk" -o -name "*.ipa" -o -name "*.sha256" \) | sort)
+          printf 'Publishing %d files:\n' "${#FILES[@]}"
+          ls -lh "${FILES[@]}"
+
+          cat <<'EOF' > release-notes.md
+          ## 个人二开更新内容
+
+          - **Cloudflare Workers + D1 个人云端增量同步**（纯免费、免绑信用卡）：支持全数据源（番茄/书旗/Legado/插件/同指纹本地书）的阅读与播放进度、浏览记录、短剧已看集数、书架分组、书签划线与阅读时长同步。
+          - **跨端进度冲突弹窗询问跳转**：换设备打开小说、短剧/漫剧、听书、漫画时，若发现另一台设备有新进度，自动弹窗对比并询问是否跳转（全面支持触屏与 Android TV 遥控器 D-Pad）。
+          - **Android TV 极简剧场版**：同一 Android APK 原生支持手机完整版与 Android TV 剧场版（自动识别硬件，也可在设置中手动切换）。
+
+          ## 安装包说明
+          - **iPhone (iOS)**：`*.ipa`（使用 Sideloadly 原位覆盖签名安装，可无损保留手机现有数据）
+          - **Android 手机 / Android TV**：现代设备下载 `arm64-v8a` APK；老旧 32 位电视盒子下载 `armeabi-v7a` APK。
+          EOF
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file release-notes.md -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "${FILES[@]}" \
+              -R "$GITHUB_REPOSITORY" \
+              --target master \
+              --title "$TAG (Cloudflare 云端增量同步 + Android TV 剧场版)" \
+              --notes-file release-notes.md
+          fi
