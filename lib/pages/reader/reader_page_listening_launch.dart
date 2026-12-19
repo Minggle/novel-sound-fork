@@ -2,12 +2,16 @@ part of '../reader_page.dart';
 
 /// Opening the listening player and mapping the page to a playback position.
 extension _ReaderPageListeningLaunch on _ReaderPageState {
+  bool get _defaultListenEngineIsHttp =>
+      AudioPreferences.instance.listenEngine.value == ListenEngine.http;
+
   /// 默认引擎是不是「系统朗读」。
   ///
   /// 阅读页的**每个**起播入口都先过这一条，再看要不要开作品音频：圆钮听书、
   /// 同步胶囊的「从本页听」、设置面板里的「听书方式」。本地书没有服务端
-  /// 音频，无论偏好如何都固定系统朗读。
+  /// 音频，未选 HTTP 朗读时固定系统朗读。
   bool get _defaultListenEngineIsSystem =>
+      !_defaultListenEngineIsHttp &&
       supportsSystemTts &&
       (widget.localOnly ||
           AudioPreferences.instance.listenEngine.value == ListenEngine.system);
@@ -22,7 +26,10 @@ extension _ReaderPageListeningLaunch on _ReaderPageState {
       if (block is! ChapterParagraph) continue;
       if (paragraphUnderlineId(paraIndex: block.paraIndex, blockIndex: i) ==
           textId) {
-        return offset;
+        // Starting at the chapter's first body paragraph keeps offset 0 so
+        // narration opens with the chapter title, like smart audio does.
+        if (offset == 0) return 0;
+        return offset + systemTtsTitlePrefixLength(_chapter.title, body);
       }
       offset += block.text.length + 1;
     }
@@ -41,7 +48,7 @@ extension _ReaderPageListeningLaunch on _ReaderPageState {
     bool keepControls = false,
   }) async {
     if (_openingListening || _loading || _error != null) return;
-    if (widget.localOnly && !supportsSystemTts) {
+    if (widget.localOnly && !supportsSystemTts && !_defaultListenEngineIsHttp) {
       _showMessage(windowsSystemTtsUnavailableMessage);
       return;
     }
@@ -52,15 +59,9 @@ extension _ReaderPageListeningLaunch on _ReaderPageState {
       textId ??= anchor.textId;
     }
     final chapterId = _chapter.itemId;
-    // 入口不再问引擎：按设置里存的偏好走。本地书没有服务端音频，固定
-    // 系统朗读；其余书听用户的——偏好为系统朗读就直接起 TTS，否则走
-    // 听书页（默认智能朗读）。换引擎在听书胶囊的三点里，不挡在入口前。
-    //
-    // 这条判定必须在 [fromPage] 的快路径**之前**：同步胶囊的「从本页听」
-    // 走的也是这一条，以前它排在前面，等于硬吃作品音频，默认引擎是系统
-    // 朗读的用户点了没反应（还是官方声音）。
+    var useHttp = _defaultListenEngineIsHttp;
     var system = _defaultListenEngineIsSystem;
-    if (!system) {
+    if (!system && !useHttp) {
       if (fromPage) {
         await _openUpstreamListening(
           fromMs: fromMs,
@@ -73,7 +74,7 @@ extension _ReaderPageListeningLaunch on _ReaderPageState {
       final int? choice;
       _setState(() => _openingListening = true);
       try {
-        // 0 = 从头/续播，1 = 从本页播放，2 = 系统朗读。
+        // 0 = 从头/续播，1 = 从本页播放，2 = 系统朗读，3 = HTTP 朗读。
         choice = await _showListeningSourceSheet();
       } finally {
         if (mounted) _setState(() => _openingListening = false);
@@ -92,17 +93,33 @@ extension _ReaderPageListeningLaunch on _ReaderPageState {
         return;
       }
       system = choice == 2;
+      useHttp = choice == 3;
       // 记住这次的选择：设置面板里换过引擎，之后入口就直接按它起播，
       // 不再每次弹面板。
       unawaited(
         AudioPreferences.instance.setListenEngine(
-          system ? ListenEngine.system : ListenEngine.smart,
+          useHttp
+              ? ListenEngine.http
+              : system
+              ? ListenEngine.system
+              : ListenEngine.smart,
         ),
       );
     }
-    if (!system) {
+    if (!system && !useHttp) {
       await _openUpstreamListening(fromMs: fromMs, textId: textId);
       return;
+    }
+    LegadoHttpTtsRule? httpRule;
+    if (useHttp) {
+      await LegadoHttpTtsStore.instance.load();
+      httpRule = LegadoHttpTtsStore.instance.selectedRule;
+      if (httpRule == null) {
+        if (mounted) {
+          _showMessage('请先在 设置 → 听书设置 → Legado HTTP 朗读 中导入并启用一条规则');
+        }
+        return;
+      }
     }
     _setState(() => _openingListening = true);
     try {
@@ -165,7 +182,11 @@ extension _ReaderPageListeningLaunch on _ReaderPageState {
       if (!mounted || chapterId != _chapter.itemId) return;
       // Preserve the menu state so its borrowed capsule remains accessible
       // when system TTS starts; do not reopen a menu the user has dismissed.
-      await AudioPlaybackScope.startSystemTts(context, book);
+      await AudioPlaybackScope.startSystemTts(
+        context,
+        book,
+        httpRule: httpRule,
+      );
     } catch (e) {
       if (mounted) _showMessage(SystemTts.errorMessage(e));
     } finally {
@@ -514,6 +535,13 @@ class _ListeningSourceSheet extends StatelessWidget {
           subtitle: '手机已装的 TTS 引擎，离线可用，音色由系统决定',
           value: 2,
         ),
+      _row(
+        context,
+        icon: LucideIcons.globe,
+        title: 'HTTP 朗读',
+        subtitle: '使用自定义的 Legado JSON 在线朗读规则',
+        value: 3,
+      ),
     ],
   );
 

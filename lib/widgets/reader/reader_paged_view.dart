@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart';
@@ -246,6 +247,15 @@ class ReaderPagedViewState extends State<ReaderPagedView>
   double _queuedSwipeLastDy = 0;
   int? _queuedSwipeDirection;
   bool _queuedSwipeCancelled = false;
+
+  /// Rapid taps shorten the running animation instead of queueing a full
+  /// one each. `_turnEpoch` names the task that currently owns `_turning`;
+  /// a restarted animation bumps it so the superseded await leaves the state
+  /// alone. `_turnCascadeBudgetMs` is the total budget spread over the turns
+  /// still waiting in the queue.
+  int _turnEpoch = 0;
+  int? _activePageTurnTarget;
+  static const _turnCascadeBudgetMs = 150;
 
   /// 起手瞬间的手指位置与页面位移。滑动翻页的位移量按「起手以来的手指
   /// 位移」计算，这样下一页总是从屏幕边沿滑进来，而不是在按下的一瞬间
@@ -696,14 +706,20 @@ class ReaderPagedViewState extends State<ReaderPagedView>
     super.dispose();
   }
 
-  Future<void> turnPage(int direction, {bool animate = true}) async {
+  Future<void> turnPage(
+    int direction, {
+    bool animate = true,
+    Duration? duration,
+  }) async {
     if (_effectiveTurnStyle.usesPageShader &&
         (_animatesChapterTurn || _boundaryPending)) {
       _queueTurn(direction, animate: animate);
+      _accelerateActiveTurn();
       return;
     }
     if (_turning) {
       if (!_curlDragging) _queueTurn(direction, animate: animate);
+      _accelerateActiveTurn();
       return;
     }
     if (_boundaryPending || _pageDrag != null || !_controller.hasClients) {
@@ -722,13 +738,17 @@ class ReaderPagedViewState extends State<ReaderPagedView>
     }
     final controller = _controller;
     final style = _turnStyleFor(animate: animate);
+    final epoch = ++_turnEpoch;
     _turning = true;
+    _activePageTurnTarget = target;
     try {
       if (style == ReaderPageTurnStyle.none) {
         controller.jumpToPage(target);
       } else if (style == ReaderPageTurnStyle.curl || style.usesPageShader) {
         // Reset before assigning the new turn so dismissed cannot clear it.
         _curlAnimation.reset();
+        _curlAnimation.duration =
+            duration ?? Duration(milliseconds: _overlayDurationMs);
         _rippleReady = style.usesPageShader ? Completer<void>() : null;
         // 卷页：PageView 本身不滑动，覆盖层把去页卷到目标页上；动画跑完
         // 时状态回调完成跳页与清理。
@@ -749,7 +769,7 @@ class ReaderPagedViewState extends State<ReaderPagedView>
       } else {
         await controller.animateToPage(
           target,
-          duration: const Duration(milliseconds: 300),
+          duration: duration ?? const Duration(milliseconds: 300),
           curve: Curves.easeOutCubic,
         );
       }
@@ -757,11 +777,65 @@ class ReaderPagedViewState extends State<ReaderPagedView>
       // Changing the turn style or leaving the reader cancels the old curl.
       // Complete its caller instead of leaving an awaited TickerFuture pending.
     } finally {
-      if (identical(controller, _controller)) {
+      if (identical(controller, _controller) && epoch == _turnEpoch) {
         _turning = false;
+        _activePageTurnTarget = null;
         _drainQueuedTurns();
       }
     }
+  }
+
+  /// A new tap arrived while an animation was already running. Shorten what
+  /// is left of it so rapid taps catch up instead of waiting out one full
+  /// animation each.
+  void _accelerateActiveTurn() {
+    if (!mounted) return;
+    final curlTurn = _curlTurn;
+    if (curlTurn != null && !_curlDragging) {
+      final remaining = (1 - _curlAnimation.value).clamp(0.0, 1.0);
+      if (remaining <= 0) return;
+      // The status listener calls _finishCurlTurn when this lands, so bump
+      // the epoch: the superseded await must not also clear `_turning`.
+      _turnEpoch++;
+      final ms = math.max(60, (remaining * _overlayDurationMs * 0.35).round());
+      _curlAnimation.duration = Duration(milliseconds: ms);
+      unawaited(
+        _curlAnimation.animateTo(
+          1,
+          curve: ReaderPageRipple.tapCurve(_effectiveTurnStyle),
+        ),
+      );
+      return;
+    }
+    final target = _activePageTurnTarget;
+    final controller = _controller;
+    final page = _attachedPage;
+    if (target == null || page == null || _curlDragging) return;
+    final remaining = (target - page).abs().clamp(0.0, 1.0);
+    if (remaining <= 0.001) return;
+    final ms = math.max(60, (remaining * 300 * 0.35).round());
+    // Replacing the scroll activity completes the superseded await; the epoch
+    // bump makes its finally leave `_turning` to this new owner.
+    final epoch = ++_turnEpoch;
+    unawaited(() async {
+      try {
+        await controller.animateToPage(
+          target,
+          duration: Duration(milliseconds: ms),
+          curve: Curves.easeOutCubic,
+        );
+      } on TickerCanceled {
+        return;
+      }
+      if (!mounted ||
+          !identical(controller, _controller) ||
+          epoch != _turnEpoch) {
+        return;
+      }
+      _turning = false;
+      _activePageTurnTarget = null;
+      _drainQueuedTurns();
+    }());
   }
 
   void _queueTurn(int direction, {bool animate = true}) {
@@ -811,7 +885,20 @@ class ReaderPagedViewState extends State<ReaderPagedView>
         return;
       }
       _queuedTurns.removeAt(0);
-      unawaited(turnPage(turn.direction, animate: turn.animate));
+      // Still more taps waiting: spend the cascade budget over what is left
+      // so the last one lands soon after the user stops pressing.
+      final waiting = _queuedTurns.length;
+      final budget = waiting == 0
+          ? null
+          : Duration(
+              milliseconds: math.max(
+                50,
+                (_turnCascadeBudgetMs / (waiting + 1)).round(),
+              ),
+            );
+      unawaited(
+        turnPage(turn.direction, animate: turn.animate, duration: budget),
+      );
     });
     // A held swipe can finish after the previous animation stopped producing
     // frames. A post-frame callback alone would then wait for unrelated UI work.
@@ -1926,7 +2013,7 @@ class ReaderPageContent extends StatelessWidget {
     final columnStride = spec.width + spec.columnGap;
     final content = SizedBox(
       width: spec.pageWidth,
-      height: page.height,
+      height: spec.isVertical ? spec.pageHeight : page.height,
       child: Stack(
         children: [
           if (spec.columns > 1)
@@ -1946,10 +2033,23 @@ class ReaderPageContent extends StatelessWidget {
             ),
           for (final fragment in page.fragments)
             Positioned(
-              top: fragment.top,
-              left: fragment.column * columnStride,
-              width: fragment.block.isTable ? spec.pageWidth : spec.width,
-              height: fragment.height,
+              top: spec.isVertical ? 0 : fragment.top,
+              left: spec.isVertical
+                  ? fragment.top -
+                        (fragment.firstLine == fragment.lastLine
+                            ? 0
+                            : (fragment.lastLine - fragment.firstLine) *
+                                  fragment
+                                      .block
+                                      .lines[fragment.firstLine]
+                                      .height)
+                  : fragment.column * columnStride,
+              width: spec.isVertical
+                  ? fragment.height
+                  : fragment.block.isTable
+                  ? spec.pageWidth
+                  : spec.width,
+              height: spec.isVertical ? spec.pageHeight : fragment.height,
               child: Builder(
                 builder: (context) {
                   final keySuffix = fragment.column == 0
@@ -1987,15 +2087,32 @@ class ReaderPageContent extends StatelessWidget {
                         )
                       : text;
                   final body = ClipRect(
-                    child: OverflowBox(
-                      alignment: Alignment.topLeft,
-                      minHeight: fragment.block.height,
-                      maxHeight: fragment.block.height,
-                      child: Transform.translate(
-                        offset: Offset(0, -fragment.sourceTop),
-                        child: marked,
-                      ),
-                    ),
+                    child: spec.isVertical
+                        ? OverflowBox(
+                            alignment: Alignment.topLeft,
+                            minWidth: fragment.block.height,
+                            maxWidth: fragment.block.height,
+                            minHeight: spec.viewport.height,
+                            maxHeight: spec.viewport.height,
+                            child: Transform.translate(
+                              offset: Offset(
+                                fragment.sourceTop +
+                                    fragment.height -
+                                    fragment.block.height,
+                                0,
+                              ),
+                              child: marked,
+                            ),
+                          )
+                        : OverflowBox(
+                            alignment: Alignment.topLeft,
+                            minHeight: fragment.block.height,
+                            maxHeight: fragment.block.height,
+                            child: Transform.translate(
+                              offset: Offset(0, -fragment.sourceTop),
+                              child: marked,
+                            ),
+                          ),
                   );
                   if (fragment.block.isCode) return body;
                   return fragment.block.isImage || fragment.block.isTable

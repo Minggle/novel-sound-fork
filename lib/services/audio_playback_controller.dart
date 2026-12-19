@@ -128,6 +128,7 @@ class _AudioPlaybackController extends ChangeNotifier
     autoAdvance: true,
     sleepMinutes: null,
     sleepAtChapterEnd: false,
+    skipPoints: AudioSkipPoints.none,
   ));
   Timer? _sleepTimer;
   Duration? _sleepRemaining;
@@ -673,8 +674,9 @@ class _AudioPlaybackController extends ChangeNotifier
       ? const []
       : _extras.tones
             .listeningTones(AudioPreferences.instance.defaultVoice.value)
-            .map((tone) => tone.id)
-            .toList();
+            .map((tone) => tone.id.trim())
+            .where(_selectableTone)
+            .toList(growable: false);
 
   void _defaultVoiceChanged() {
     if (_closed || !_automaticTone) return;
@@ -702,6 +704,7 @@ class _AudioPlaybackController extends ChangeNotifier
 
   Future<void> _applyLateAutomaticTone(NativePlayer player) async {
     final generation = _generation;
+    final preferred = _preferredToneIds;
     if (_lateToneLookupGeneration != generation ||
         !_automaticTone ||
         !_appActive ||
@@ -710,11 +713,12 @@ class _AudioPlaybackController extends ChangeNotifier
         _completed ||
         _activeIndex != _index ||
         !player.playing ||
-        _preferredToneIds.isEmpty) {
+        preferred.isEmpty) {
       return;
     }
     _lateToneLookupGeneration = null;
-    if (_preferredToneIds.contains(_toneId)) return;
+    // Already on the best preferred tone (the first one); nothing to change.
+    if (_toneId == preferred.first) return;
 
     final index = _index;
     final itemId = _chapters[index].itemId;
@@ -724,7 +728,13 @@ class _AudioPlaybackController extends ChangeNotifier
           !_automaticTone ||
           !_appActive ||
           !_wantPlay ||
-          _completed ||
+          _completed) {
+        return;
+      }
+      // Resolve first: a preferred tone may have fallen back to the second
+      // preferred id (or to automatic 0), so only replace the current audio
+      // when the lookup actually resolved to a different preferred voice.
+      if (source.toneId == _toneId ||
           !_preferredToneIds.contains(source.toneId)) {
         return;
       }
@@ -735,7 +745,17 @@ class _AudioPlaybackController extends ChangeNotifier
         resolvedSource: source,
       );
     } catch (_) {
-      // A failed source lookup leaves the current chapter playing.
+      // A failed source lookup leaves the current chapter playing; keep the
+      // late marker armed so a later clock sync can retry.
+      if (_current(generation, player) &&
+          _automaticTone &&
+          _appActive &&
+          _wantPlay &&
+          !_completed &&
+          _activeIndex == _index &&
+          _preferredToneIds.isNotEmpty) {
+        _lateToneLookupGeneration = generation;
+      }
     }
   }
 
@@ -1570,6 +1590,7 @@ class _AudioPlaybackController extends ChangeNotifier
       autoAdvance: _autoAdvance,
       sleepMinutes: _sleepRemaining?.inMinutes,
       sleepAtChapterEnd: _sleepAtChapterEnd,
+      skipPoints: _skipPoints,
     );
   }
 

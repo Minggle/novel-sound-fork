@@ -25,10 +25,6 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'dart:async';
-import 'dart:convert';
-
-import 'services/core_library_manager.dart';
-import 'src/rust/frb_generated.dart';
 
 import 'services/linux_platform.dart';
 import 'services/ios_platform.dart';
@@ -36,19 +32,24 @@ import 'services/ios_platform.dart';
 import 'pages/home_page.dart';
 import 'pages/api_service_page.dart';
 import 'pages/audio_page.dart';
-import 'pages/cached_books_page.dart';
+import 'pages/cached_library_page.dart';
 import 'pages/drama_page.dart';
 import 'pages/library_page.dart';
 import 'pages/mine_page.dart';
+import 'pages/plugin_source_pages.dart';
 import 'pages/theme_page.dart';
 import 'services/app_log.dart';
+import 'services/chinese_render_binding.dart';
 import 'services/logging/application_exit_info.dart';
 import 'services/frame_stats.dart';
 import 'services/shell_visibility.dart';
 import 'services/app_theme.dart';
 import 'services/app_theme_style.dart';
 import 'services/appearance_prewarm.dart';
+import 'services/renderer_capabilities.dart';
+import 'widgets/wenku/src/performance_preferences.dart';
 import 'services/app_style_tokens.dart';
+import 'services/classic_shelf_header_preferences.dart';
 import 'services/api_client.dart';
 import 'services/ai_reading/ai_controller.dart';
 import 'services/sync/multi_device_sync_service.dart';
@@ -75,11 +76,15 @@ import 'services/drama_download_store.dart';
 import 'services/drama_downloader.dart';
 import 'services/fair_memory.dart';
 import 'services/connectivity_status.dart';
+import 'l10n/app_localizations.dart';
+import 'services/app_locale_service.dart';
 import 'services/home_feed_cache.dart';
 import 'services/haptic_preferences.dart';
 import 'services/library_store.dart';
 import 'services/last_read_launcher.dart';
+import 'services/legado_source_store.dart';
 import 'services/legacy_ui_notice.dart';
+import 'services/plugin_manager.dart';
 import 'services/rank_cache.dart';
 import 'services/player_style_config.dart';
 import 'services/short_series_font_scale.dart';
@@ -96,6 +101,7 @@ import 'services/swipe_guide_store.dart';
 import 'services/third_party_licenses.dart';
 import 'widgets/lazy_indexed_stack.dart';
 import 'widgets/app_ui/app_ui_scope.dart';
+import 'widgets/app_lock_gate.dart';
 import 'widgets/dock_auto_hide.dart';
 import 'widgets/root_back_coordinator.dart';
 import 'widgets/shell_dock.dart';
@@ -111,7 +117,7 @@ Future<void> main() async {
   // `[E] framework: Zone mismatch`，2026-10-25），把真正的异常淹没在启动
   // 噪声里。因此整条启动流程收进同一个受保护的 Zone。
   await runZonedGuarded(() async {
-    WidgetsFlutterBinding.ensureInitialized();
+    AppWidgetsFlutterBinding.ensureInitialized();
     // Explicitly clear Android's previous auto-enter parameters before playback.
     unawaited(PipService.instance.update(auto: false, width: 16, height: 9));
     unawaited(
@@ -267,6 +273,7 @@ Future<void> _loadLocalData() async {
     // 打不开时页面退化为「全部 / 默认版式」而不是拖住启动。
     optional(ShelfGroupStore.instance.init),
     optional(ShelfViewStore.instance.load),
+    optional(ClassicShelfHeaderPreferences.instance.load),
     // 短剧 feed 的 点赞 也是可选本地数据，与书架同一处理：开箱失败不能让
     // 启动失败，否则一个纯装饰性的集合会拖住短剧页之外的所有功能。
     optional(() async {
@@ -310,12 +317,15 @@ Future<void> _loadLocalData() async {
     optional(HiveAudioDownloadStore.instance.warmUp),
     // AI 设置/缓存/反馈箱：失败只让 AI 功能退化，不能拖住阅读。
     optional(AiReadingController.instance.init),
+    optional(PluginManager.instance.init),
+    optional(LegadoSourceStore.instance.init),
     // 主题样式与 SharedPreferences 一并并行：两者都是启动链上的必要项，
     // 不该排在并行段之后串行等。prefs 读失败即启动失败(失败页 + 重试);
     // 样式 store 是可选外观偏好,内部吞错,读失败只回落默认外观(#421)。
     spFuture,
     optional(() async => TabletPreferences.instance.load(await spFuture)),
     optional(() async => TvModeService.instance.initialize(await spFuture)),
+    optional(probeRendererCapabilities),
     themeStyleFuture,
   ]);
   unawaited(optional(AudioPreferences.instance.load));
@@ -375,6 +385,7 @@ Future<void> _loadLocalData() async {
     // Load startup default page & auto-resume after drama visibility so hidden
     // entry fallback resolves cleanly on the very first shell frame.
     StartupPreferences.instance.load(sp);
+    AppLocaleService.instance.loadFrom(sp);
     // Note: Optional preference schemas cannot block local data startup; see
     // .agents/notes/implemented/bug-fix/2026-09-17-persistent-data-and-web-cancellation.md.
     final savedTheme = sp.get(themeModeKey);
@@ -491,11 +502,16 @@ class _FqAppState extends State<FqApp> {
                   listenable: Listenable.merge([
                     _styleStore,
                     themeTransitionEnabledNotifier,
+                    softwareGpuRenderingNotifier,
+                    AppLocaleService.instance.preference,
+                    AppLocaleService.instance.dictionaryRevision,
                   ]),
                   builder: (context, _) {
+                    final softwareGpu = usesSoftwareGpuRendering;
                     // E-ink also suppresses the transition when leaving it.
                     final suppressThemeTween =
                         eink ||
+                        softwareGpu ||
                         _lastMaterialEink ||
                         themeTransitionEnabledNotifier.value;
                     _lastMaterialEink = eink;
@@ -521,9 +537,11 @@ class _FqAppState extends State<FqApp> {
                         // entry read the same discrete style. It is installed in
                         // the builder (not in a page) on purpose; see
                         // [AppUiScope].
-                        return LiquidThemeReveal(
+                        Widget app = LiquidThemeReveal(
                           brightness: Theme.of(context).brightness,
-                          enabled: themeTransitionEnabledNotifier.value,
+                          enabled:
+                              themeTransitionEnabledNotifier.value &&
+                              !softwareGpu,
                           eink: eink,
                           child: AppUiScope(
                             store: _styleStore,
@@ -556,8 +574,24 @@ class _FqAppState extends State<FqApp> {
                             ),
                           ),
                         );
+                        if (softwareGpu) {
+                          app = MediaQuery(
+                            data: MediaQuery.of(
+                              context,
+                            ).copyWith(disableAnimations: true),
+                            child: PerformanceScope(
+                              preferences: const PerformancePreferences(
+                                enabled: true,
+                              ),
+                              explicitReduceMotion: true,
+                              child: app,
+                            ),
+                          );
+                        }
+                        return AppLockGate(child: app);
                       },
-                      title: '什锦铺',
+                      onGenerateTitle: (context) =>
+                          AppLocalizations.of(context).appTitle,
                       debugShowCheckedModeBanner: false,
                       // OLED 纯黑只在深色下生效（浅色时 createTheme 直接忽略）。
                       theme: _theme(
@@ -578,15 +612,13 @@ class _FqAppState extends State<FqApp> {
                       themeAnimationDuration: suppressThemeTween
                           ? Duration.zero
                           : kThemeAnimationDuration,
-                      // 全 App 文案是中文，系统文本菜单（复制/粘贴/全选）与 Material
-                      // 内置文案也必须跟着中文：缺 delegates 时一律回退英文（#79）。
-                      locale: const Locale('zh', 'CN'),
-                      supportedLocales: const [
-                        Locale('zh', 'CN'),
-                        Locale('en'),
+                      locale: AppLocaleService.instance.materialLocale,
+                      supportedLocales: AppLocalizations.supportedLocales,
+                      localeResolutionCallback: AppLocaleService.resolveLocale,
+                      localizationsDelegates: const [
+                        AppLocalizations.delegate,
+                        ...GlobalMaterialLocalizations.delegates,
                       ],
-                      localizationsDelegates:
-                          GlobalMaterialLocalizations.delegates,
                       home: AppBootstrap(
                         backendStarter:
                             widget.backendStarter ??
@@ -835,8 +867,14 @@ class _AppBootstrapState extends State<AppBootstrap> {
                   // 推到目标出现为止（见 test/support/pump_until.dart 的
                   // pumpUntilFound）。
                   child: AppStyleTokens.of(context).isClassic
-                      ? const ClassicHomeSkeleton()
-                      : const HomeSkeleton(),
+                      ? const ClassicHomeSkeleton(
+                          loadingStatus: '正在准备首页…',
+                          showLoadingStatus: true,
+                        )
+                      : const HomeSkeleton(
+                          loadingStatus: '正在准备首页…',
+                          showLoadingStatus: true,
+                        ),
                 ),
               ],
             ),
@@ -1034,7 +1072,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
         // iOS 首版没有原生播放器实现：把短剧页换成「暂不支持」占位，
         // 避免进入播放页时触发缺失的 fqapp/native_player 通道。
         return supportsVideoPlayback
-            ? const DramaPage()
+            ? const PluginDramaTabPage()
             : const UnsupportedFeaturePage(
                 icon: LucideIcons.clapperboard,
                 title: '短剧暂不支持',
@@ -1062,6 +1100,8 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     // 短剧频道在推荐（视频流）与浅色页之间切换时，悬浮 dock 和系统导航栏
     // 要跟着换肤，所以停在壳层的 build 里监听。
     dramaLightPageNotifier.addListener(_onDramaChromeChanged);
+    PluginManager.instance.addListener(_onDramaChromeChanged);
+    LegadoSourceStore.instance.addListener(_onDramaChromeChanged);
     // 墨水屏切换后重建壳层:部分子组件据此降级动效。
     einkModeNotifier.addListener(_onEinkModeChanged);
     // 初始可见页：页面据此决定是否暂停播放器/定时器。
@@ -1169,16 +1209,6 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     });
     try {
       await (widget.backendStarter ?? BackendService.instance.start)();
-      if (Platform.isIOS && const bool.fromEnvironment('FQAPP_IOS_SMOKE')) {
-        // Report only after the real backend is healthy and RootShell has drawn.
-        await WidgetsBinding.instance.endOfFrame;
-        await WidgetsBinding.instance.waitUntilFirstFrameRasterized;
-        if (mounted) {
-          stderr.writeln(
-            'FQAPP_IOS_SMOKE ${jsonEncode({'version': CoreLibraryManager.instance.currentState.version, 'hash': RustLib.instance.rustContentHash, 'backendHealthy': BackendService.instance.isRunning, 'rootShellRendered': true})}',
-          );
-        }
-      }
       // 成功路径不再有整屏闸门，界面不需要为此重建；只有失败才要换屏。
       if (mounted) _scheduleLegacyUiNotice();
     } catch (e) {
@@ -1245,6 +1275,8 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   @override
   void dispose() {
     dramaLightPageNotifier.removeListener(_onDramaChromeChanged);
+    PluginManager.instance.removeListener(_onDramaChromeChanged);
+    LegadoSourceStore.instance.removeListener(_onDramaChromeChanged);
     einkModeNotifier.removeListener(_onEinkModeChanged);
     DramaFeaturePreferences.instance.enabled.removeListener(
       _onDramaFeatureChanged,
@@ -1288,7 +1320,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
             children: [
               HomePage(cueLoader: ApiClient.instance.searchCue),
               if (DramaFeaturePreferences.instance.enabled.value)
-                const DramaPage()
+                const PluginDramaTabPage()
               else
                 const SizedBox.shrink(),
               LibraryPage(
@@ -1315,7 +1347,8 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
     final isDramaTab = _index == 1;
     // 短剧的推荐频道压在全屏视频流上，dock 用深色玻璃；看剧/漫剧/最近/收藏
     // 是浅色页，dock 跟主题走，否则浅色外观下页面是奶白、dock 还是黑的。
-    final dramaOnVideo = isDramaTab && !dramaLightPageNotifier.value;
+    final dramaOnVideo =
+        isDramaTab && usingDefaultBookSource && !dramaLightPageNotifier.value;
     // 系统导航栏（Android 底部系统自绘的那条）按当前画布取色。Flutter 的
     // light / dark 两套预设都把它写成纯黑底 + 白图标，浅色页面下会在最底部
     // 留一条突兀的黑带；短剧只有视频流（推荐）背后是视频，仍用黑。
@@ -1438,7 +1471,8 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
                   hide: _dockAutoHide,
                   // 墨水屏已通过 disabledProbe 完全禁用收起；此处只保证进入 eink 时
                   // reveal 回正的过渡零帧落位，不跑 500ms 残影。
-                  reduceMotion: einkModeNotifier.value,
+                  reduceMotion:
+                      einkModeNotifier.value || usesSoftwareGpuRendering,
                   child: ShellDock(
                     selectedIndex: _index,
                     onSelected: _selectTab,
@@ -1477,7 +1511,9 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
                 TextButton.icon(
                   onPressed: () => Navigator.push(
                     context,
-                    MaterialPageRoute(builder: (_) => const CachedBooksPage()),
+                    MaterialPageRoute(
+                      builder: (_) => const CachedLibraryPage(),
+                    ),
                   ),
                   icon: const Icon(LucideIcons.download),
                   label: const Text('离线阅读'),

@@ -154,7 +154,7 @@ class BackendService {
             )
             as Map<String, dynamic>;
     config['network_proxy'] =
-        (Platform.isWindows || Platform.isLinux
+        (Platform.isWindows || Platform.isLinux || Platform.isMacOS
                 ? await NetworkProxyPreferences.instance.load()
                 : const NetworkProxyConfig())
             .toJson();

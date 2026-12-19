@@ -29,6 +29,7 @@ import '../models/search_discovery.dart';
 import '../models/series_detail.dart';
 import '../models/ugc_story.dart';
 import 'app_log.dart';
+import 'audio_tone_catalog.dart';
 import 'api_response_decoder.dart';
 import 'backend_service.dart';
 import 'backend_transport.dart';
@@ -87,6 +88,7 @@ class ApiClient {
     int bookType = 0,
     List<String> bookIds = const [],
     String? folderId,
+    int? count,
   }) async {
     final response = await _get(
       '$_base/api/v1/account/fanqie/library',
@@ -101,6 +103,7 @@ class ApiClient {
             'book_type': bookType,
             'book_ids': bookIds,
             'folder_id': ?folderId,
+            'count': ?count,
           }),
         ),
       ),
@@ -358,9 +361,21 @@ class ApiClient {
   ///
   /// 书旗搜索是单次返回，服务端不支持分页（`page` 参数在源协议里是模块名常量，
   /// 不是页码），所以这里不接收 page。
-  Future<Map<String, dynamic>> shuqiSearch(String key) async {
-    final r = await _get(_url('/api/v1/shuqi/search', {'key': key}));
-    return _decodeAsync(r);
+  Future<Map<String, dynamic>> shuqiSearch(
+    String key, {
+    BackendRequest? request,
+  }) {
+    Future<Map<String, dynamic>> sendSearch() async {
+      final r = await _get(_url('/api/v1/shuqi/search', {'key': key}));
+      return _decodeAsync(r);
+    }
+
+    // Bind only the Shuqi search call. Keeping the zone inside this method
+    // prevents an aggregate cancellation handle from capturing unrelated API
+    // work performed by the caller.
+    return request == null
+        ? sendSearch()
+        : withCancellation(request, sendSearch);
   }
 
   /// 书旗数据源：书籍详情（含总章数）。
@@ -467,6 +482,53 @@ class ApiClient {
       _url('/api/v1/books/${Uri.encodeComponent(bookId)}/detail', const {}),
     );
     return _decodeAsync(r);
+  }
+
+  /// 批量书籍详情（官方 `bookapi/multi-detail`）。
+  ///
+  /// 书架 / 历史列表页一次能问 100 本，核心按上限自动切片并把各片的
+  /// `data` 拼成一个数组，调用方不用关心分片。返回的是每本的扁平字段
+  /// （与 `/detail` 同一套 schema，只缺 `author_info`，由 `author` /
+  /// `author_id` 兜底），直接交给 `BookDetail.fromPayload` 解释。
+  Future<List<Map<String, dynamic>>> bookDetailsBatch(
+    List<String> bookIds,
+  ) async {
+    final ids = [
+      for (final id in bookIds)
+        if (id.isNotEmpty) id,
+    ];
+    if (ids.isEmpty) return const [];
+    final r = await _get(_url('/api/v1/books/batch', {'ids': ids.join(',')}));
+    return _payloadRows(await _decodeAsync(r));
+  }
+
+  /// 批量章节元数据（官方 `directory/all_infos`）。
+  ///
+  /// 一次最多 50 章，核心自动切片。每行是目录同款字段（`item_id`、
+  /// `title`、`volume_name`、`version`、`chapter_word_number`），可以直接用
+  /// `Chapter.fromRaw` 还原。
+  Future<List<Map<String, dynamic>>> chapterInfosBatch(
+    List<String> itemIds,
+  ) async {
+    final ids = [
+      for (final id in itemIds)
+        if (id.isNotEmpty) id,
+    ];
+    if (ids.isEmpty) return const [];
+    final r = await _get(
+      _url('/api/v1/chapters/infos', {'ids': ids.join(',')}),
+    );
+    return _payloadRows(await _decodeAsync(r));
+  }
+
+  /// `data` 是数组的端点（批量详情 / 批量章节信息）统一的取行逻辑。
+  static List<Map<String, dynamic>> _payloadRows(Map<String, dynamic> payload) {
+    final data = payload['data'];
+    if (data is! List) return const [];
+    return [
+      for (final row in data)
+        if (row is Map<String, dynamic>) row,
+    ];
   }
 
   /// Book directory — returns data.data.chapterListWithVolume.
@@ -671,9 +733,11 @@ class ApiClient {
     );
     final status = response.statusCode;
     final bytes = response.bodyBytes;
-    return Isolate.run(
+    final tones = await Isolate.run(
       () => AudioToneSet.fromPayload(_decodeEnvelope(status, bytes)),
     );
+    unawaited(AudioToneCatalog.instance.recordTones(tones.ttsTones));
+    return tones;
   }
 
   /// 边听边读 subtitles for one chapter.
@@ -903,9 +967,20 @@ class ApiClient {
     );
     final status = response.statusCode;
     final bytes = response.bodyBytes;
-    return Isolate.run(
-      () => parseParagraphComments(_decodeEnvelope(status, bytes)),
-    );
+    final payload = _decodeEnvelope(status, bytes);
+    // [_decodeEnvelope] exempts "unavailable" codes because chapter ideas treat
+    // them as decoration. For a paragraph's comment list a business error is
+    // not "no comments": surfacing it lets the sheet show the real reason and
+    // retry, instead of an empty state pretending the paragraph has none.
+    if (isUnavailableIdeaCode(payload['code']) ||
+        isUnavailableCode(payload['code'])) {
+      final rawCode = payload['code'];
+      throw ApiException(
+        '${payload['message'] ?? payload['msg'] ?? '请求失败'}',
+        upstreamCode: rawCode is int ? rawCode : int.tryParse('$rawCode'),
+      );
+    }
+    return Isolate.run(() => parseParagraphComments(payload));
   }
 
   // --- Discovery: suggestions, hot search, authors, ranks ------------------
@@ -1066,6 +1141,7 @@ class ApiClient {
     String? itemId,
     int? paraIndex,
     String? itemVersion,
+    Duration? timeout,
   }) async {
     final query = {
       'comment_id': commentId,
@@ -1099,6 +1175,7 @@ class ApiClient {
           query,
         ),
         method: 'POST',
+        timeout: timeout,
       );
       final responseStatus = response.statusCode;
       status = responseStatus;
@@ -1179,7 +1256,17 @@ class ApiClient {
       ],
     ];
     Exception? failure;
+    // Serial route probing shares one overall deadline: a single namespace can
+    // take the full request timeout, so without a budget four dead routes
+    // would keep the user waiting four timeouts. Each attempt only receives
+    // what remains; when the budget is spent we stop and report the failure.
+    final deadline = DateTime.now().add(_timeout);
     for (final attempt in attempts) {
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        failure ??= TimeoutException('回复查询超时', _timeout);
+        break;
+      }
       final paragraph = attempt.paragraph;
       try {
         final page = await commentReplies(
@@ -1195,6 +1282,7 @@ class ApiClient {
           itemId: paragraph ? chapterId : null,
           paraIndex: paragraph ? paraIndex : null,
           itemVersion: paragraph ? itemVersion : null,
+          timeout: remaining,
         );
         if (continuing || page.isNotEmpty || page.hasMore) {
           if (!continuing) {
@@ -1507,7 +1595,15 @@ class ApiClient {
 
   // Note: 图文接口的解密标记与旧缓存升级见
   // .agents/notes/implemented/bug-fix/2026-09-10-reader-illustrations.md
-  Future<ChapterContent> chapterContent(String itemId) async {
+  //
+  // [allowPlainTextFallback] stays on for the reader: a temporarily unavailable
+  // illustrated source must not make a chapter unreadable. Downloads turn it
+  // off so they never silently fall back to the legacy text route, which can
+  // answer HTTP 200 with an empty body; the failure then carries the real cause.
+  Future<ChapterContent> chapterContent(
+    String itemId, {
+    bool allowPlainTextFallback = true,
+  }) async {
     final stopwatch = Stopwatch()..start();
     try {
       final response = await _get(
@@ -1534,6 +1630,7 @@ class ApiClient {
         return content;
       });
     } on Exception {
+      if (!allowPlainTextFallback) rethrow;
       // Keep text available if the illustrated source is temporarily down.
       // The cache records this as incomplete, allowing a later visit to retry.
       // A slow illustrated answer must not stack a second full timeout on top:
@@ -1596,6 +1693,15 @@ class ApiClient {
     // 的 session 再传给 tab 接口会被上游拒掉（客户端表现为 SERVICE_ERROR）。所以
     // 已经知道 cell 的翻页直接打第二段。
     final cachedCellId = _seriesCellIds[tabType];
+    final strictSeriesFlow = _strictSeriesFlowTabs.contains(tabType);
+    if (offset > 0 &&
+        _seriesFlowTabs.contains(tabType) &&
+        strictSeriesFlow &&
+        (cachedCellId == null || cachedCellId.isEmpty)) {
+      // 听书翻页必须带首屏拿到的 cell_id 直接打第二段；没有它宁可报错，
+      // 也不能退回第一段把首屏内容当成下一页。
+      throw StateError('听书续页缺少 cell_id');
+    }
     if (offset > 0 &&
         cachedCellId != null &&
         cachedCellId.isNotEmpty &&
@@ -1605,6 +1711,7 @@ class ApiClient {
         cellId: cachedCellId,
         offset: offset,
         sessionId: sessionId,
+        strict: strictSeriesFlow,
       );
       if (flow != null) return flow;
     }
@@ -1627,6 +1734,7 @@ class ApiClient {
       final tabs = <HomeTabItem>[];
       var tabScoped = false;
       int? answeredTabType;
+      String? selectedCellId;
       final data = payload['data'];
       if (data is Map) {
         final tabItems = data['tab_item'];
@@ -1646,6 +1754,10 @@ class ApiClient {
             }
             selectedPayload = Map<String, dynamic>.from(raw);
             answeredTabType = rawType is num ? rawType.toInt() : tabType;
+            selectedCellId ??= _firstStringField(
+              selectedPayload,
+              'cell_id_str',
+            );
             final candidate = raw['next_offset'];
             if (candidate is num &&
                 candidate.toInt() > offset &&
@@ -1661,7 +1773,11 @@ class ApiClient {
       }
       final items = parseMediaItems(
         selectedPayload,
-        kind: tabType == 24 ? 'manju' : null,
+        kind: tabType == 24
+            ? 'manju'
+            : tabType == 5
+            ? 'audio'
+            : null,
       );
       final cells = parseHomeCells(selectedPayload);
       return (
@@ -1675,8 +1791,16 @@ class ApiClient {
           tabScoped: tabScoped,
         ),
         // 数字型 `cell_id` 在 JSON 里是 double，会被精度截断成上游认不出的值，
-        // 必须取 `cell_id_str`。
-        cellId: _firstStringField(payload, 'cell_id_str'),
+        // 必须取 `cell_id_str`。优先取被回答那个 tab 自己的 cell，避免分类表
+        // 里排在前面的别的 tab 把它的 cell_id 抢走；听书在响应明确回答别的
+        // 分类时不拿顶层 cell_id 兜底，其他频道保持原有兼容行为。
+        cellId:
+            selectedCellId ??
+            ((!tabScoped ||
+                    answeredTabType == tabType ||
+                    !_strictSeriesFlowTabs.contains(tabType))
+                ? _firstStringField(payload, 'cell_id_str')
+                : null),
       );
     });
     if (!_seriesFlowTabs.contains(tabType)) return tab.page;
@@ -1685,7 +1809,12 @@ class ApiClient {
       return tab.page;
     }
     final cellId = tab.cellId ?? _seriesCellIds[tabType];
-    if (cellId == null || cellId.isEmpty) return tab.page;
+    if (cellId == null || cellId.isEmpty) {
+      if (strictSeriesFlow) {
+        throw StateError('听书分类流没有 cell_id');
+      }
+      return tab.page;
+    }
     _seriesCellIds[tabType] = cellId;
     final flow = await _seriesFlowPage(
       tabType: tabType,
@@ -1694,17 +1823,22 @@ class ApiClient {
       // 第一段刚开的 session 一并带上：后端据此把第二段钉在同一台设备上
       // （上游否则回 101116）。
       sessionId: sessionId ?? tab.page.sessionId,
+      strict: strictSeriesFlow,
     );
     return flow ?? tab.page;
   }
 
-  /// 走官方第二段（`bookmall/cell/change`）拉视频流；任何失败都返回 null，
+  /// 走官方第二段（`bookmall/cell/change`）拉流。
+  ///
+  /// [strict] 为 true（听书）时失败直接抛出、空页也照实返回，由调用方决定
+  /// 报错或结束；否则保持短剧频道的可选增强语义：失败或空页返回 null，
   /// 由调用方退回第一段。
   Future<HomepagePage?> _seriesFlowPage({
     required int tabType,
     required String cellId,
     required int offset,
     String? sessionId,
+    bool strict = false,
   }) async {
     try {
       final url = _seriesFlowUrl(
@@ -1724,16 +1858,23 @@ class ApiClient {
           // metadata decide whether each item is a video, book, audio book,
           // manga or manju; forcing `video` here turns a book card into a
           // request for `/api/v1/videos/<book-id>`.
-          kind: tabType == 24 ? 'manju' : null,
+          kind: tabType == 24
+              ? 'manju'
+              : tabType == 5
+              ? 'audio'
+              : null,
         );
-        if (items.isEmpty) return null;
+        if (items.isEmpty && !strict) return null;
         final cells = parseHomeCells(payload);
         int? nextOffset;
         String? nextSessionId;
         final data = payload['data'];
         if (data is Map) {
           final candidate = data['next_offset'];
-          if (candidate is num && candidate.toInt() > offset) {
+          final hasMore = data['has_more'];
+          if (candidate is num &&
+              candidate.toInt() > offset &&
+              hasMore != false) {
             nextOffset = candidate.toInt();
           }
           final candidateSession = data['session_id'];
@@ -1753,6 +1894,10 @@ class ApiClient {
         );
       });
     } catch (error) {
+      if (strict) {
+        AppLog.w('series-feed', '第二段拉取失败: $error');
+        rethrow;
+      }
       // 第二段是可选增强：失败就退回第一段。但静默吞掉异常会让「为什么没生效」
       // 变成谜案，所以写进应用日志（设置 → 服务 → 日志 可见），不再只靠断言。
       AppLog.w('series-feed', '第二段拉取失败，已回退第一段: $error');
@@ -1765,16 +1910,25 @@ class ApiClient {
     required String cellId,
     required int offset,
     String? sessionId,
-  }) => _url('/api/v1/recommend/series-feed', {
-    'cell_id': cellId,
-    'tab_type': '$tabType',
-    'client_template': '2',
-    'client_req_type': '2',
-    'offset': '$offset',
-    // 首屏 ChangeFilter(2)，翻页 GetMore(1)：官方 `c.java` 的 q()/m() 两个分支。
-    'unlimited_selector_change_type': offset > 0 ? '1' : '2',
-    if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
-  });
+  }) {
+    final audio = tabType == 5;
+    return _url('/api/v1/recommend/series-feed', {
+      'cell_id': cellId,
+      'tab_type': '$tabType',
+      // 听书官方 HAR：client_template=12；短剧频道保持 2。
+      'client_template': audio ? '12' : '2',
+      'client_req_type': '2',
+      'offset': '$offset',
+      // 听书首屏和翻页都发 GetMore(1)；短剧首屏 ChangeFilter(2)、翻页 GetMore(1)
+      // （官方 `c.java` 的 q()/m() 两个分支）。
+      'unlimited_selector_change_type': audio ? '1' : (offset > 0 ? '1' : '2'),
+      // 官方听书 HAR 还带 change_type=0 / algo_type=167。当前 core 不转发这
+      // 两个参数；客户端先按 HAR 对齐，core 补齐后即可直达上游。
+      if (audio) 'change_type': '0',
+      if (audio) 'algo_type': '167',
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+    });
+  }
 
   /// 服务端频道表（F08）：官方 `GET /reading/bookapi/bookmall/tab/v`
   /// 的 `data.tab_item`（`TabDataList.tabItem`）+ `data.tab_index`
@@ -2041,11 +2195,18 @@ String? _firstStringField(dynamic node, String key, [int depth = 0]) {
   return null;
 }
 
-/// 短剧 feed 里走官方第二段（`bookmall/cell/change`）的频道：推荐 16 / 看剧 8 / 漫剧 24。
+/// 短剧 feed 里走官方第二段（`bookmall/cell/change`）的频道：推荐 16 / 看剧 8 /
+/// 漫剧 24，以及听书 5（官方听书页同样由 `cell/change/v` 出卡片并翻页）。
 ///
 /// 推荐频道尤其需要第二段：第一段只回 2 张卡且没有翻页游标，第二段回 5 张并给出游标
 /// （实测 `series_title`/`video_data` 计数 2→5）。它的卡是模板卡（`show_type=407`），
 /// 标题/封面走 `series_title`/`series_cover` 而不是 `title`/`cover`，且精确的系列 id
 /// 在 `series_id_str`（数字型 `series_id` 已被上游截断）—— 这三处映射在
 /// `models/media_item.dart` 的 `MediaItem.fromRaw` 里处理。
-const _seriesFlowTabs = {8, 16, 24};
+const _seriesFlowTabs = {5, 8, 16, 24};
+
+/// 必须走第二段、且第二段失败不能退回第一段的频道：听书 5。
+///
+/// 听书首屏与续页的卡片都来自 `cell/change`；退回 `bookmall/tab` 只会拿到
+/// 没有卡片/首屏游标的内容，续页失败时更不能把首屏数据当下一页追加。
+const _strictSeriesFlowTabs = {5};

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:isolate';
 
 import '../models/txt_toc_rule.dart';
+import 'txt_text_pipeline.dart';
 
 /// Pure chapter slice produced by [TxtTocSplitter].
 class SplitTxtChapter {
@@ -63,12 +64,7 @@ RegExp compileTxtTocPattern(String raw) {
   );
 }
 
-String normalizeTxtSource(String source) => source
-    .replaceAll('\r\n', '\n')
-    .replaceAll('\r', '\n')
-    .replaceAll('\u0000', '')
-    .replaceAll('\f', '\n\n')
-    .trim();
+String normalizeTxtSource(String source) => sanitizeTxtForImport(source);
 
 /// Synchronous pure TXT chapter splitter. Used inside worker isolates and unit
 /// tests.

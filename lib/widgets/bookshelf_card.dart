@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../models/media_item.dart';
+import '../services/app_locale_service.dart';
 import '../services/app_style_tokens.dart';
 import 'home/home_design.dart';
 import 'shelf/shelf_cover_image.dart';
@@ -52,7 +53,6 @@ class _ShelfCover extends StatelessWidget {
                 fallback: fallback,
                 width: width,
                 height: height,
-                decodeWidth: math.max(1, (width * 3).round()),
               ),
             ),
             // 选中态：accent 18% 蒙层 + 2dp accent 描边（沿用既有视觉）。
@@ -384,9 +384,10 @@ class _DefaultCoverPainter extends CustomPainter {
       }
     }
 
+    final displayTitle = AppLocaleService.instance.convert(title);
     final titlePainter = TextPainter(
       text: TextSpan(
-        text: title,
+        text: displayTitle,
         style: TextStyle(
           color: titleColor,
           fontSize: titleFontSize,
@@ -405,9 +406,10 @@ class _DefaultCoverPainter extends CustomPainter {
     if (author.isNotEmpty && size.height > 85) {
       final authorFontSize = (titleFontSize * 0.78).clamp(8.0, 10.0);
       final authorText = author.length > 8 ? author.substring(0, 8) : author;
+      final displayAuthor = AppLocaleService.instance.convert('$authorText 著');
       authorPainter = TextPainter(
         text: TextSpan(
-          text: '$authorText 著',
+          text: displayAuthor,
           style: TextStyle(
             color: authorColor.withValues(alpha: 0.85),
             fontSize: authorFontSize,
@@ -532,9 +534,10 @@ class _DefaultCoverPainter extends CustomPainter {
   }
 
   void _paintCompact(Canvas canvas, Size size, double spineWidth) {
+    final displayTitle = AppLocaleService.instance.convert(title);
     final titlePainter = TextPainter(
       text: TextSpan(
-        text: title,
+        text: displayTitle,
         style: TextStyle(
           color: titleColor,
           fontSize: 8.5,

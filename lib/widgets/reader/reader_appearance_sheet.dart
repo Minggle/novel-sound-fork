@@ -22,6 +22,7 @@ import 'settings/reader_settings_widgets.dart';
 import 'settings/reader_turn_settings.dart';
 import 'settings/reader_typography_settings.dart';
 import 'settings/reader_style_colors.dart';
+import 'settings/reader_text_color_picker.dart';
 import 'settings/reader_texture_gallery.dart';
 
 enum ReaderSettingsSection { all, appearance, operations, listening }
@@ -37,6 +38,8 @@ Future<void> showReaderSettingsSheet({
   required double? systemBrightness,
   required ValueChanged<double> onBrightness,
   required VoidCallback onBrightnessEnd,
+  bool autoRotate = true,
+  ValueChanged<bool>? onAutoRotateChanged,
   required VoidCallback onFollowSystem,
   required bool autoTurnActive,
   required VoidCallback? onAutoTurn,
@@ -81,6 +84,8 @@ Future<void> showReaderSettingsSheet({
         systemBrightness: systemBrightness,
         onBrightness: onBrightness,
         onBrightnessEnd: onBrightnessEnd,
+        autoRotate: autoRotate,
+        onAutoRotateChanged: onAutoRotateChanged,
         onFollowSystem: onFollowSystem,
         autoTurnActive: autoTurnActive,
         onAutoTurn: onAutoTurn,
@@ -110,6 +115,8 @@ class ReaderAppearanceSheet extends StatefulWidget {
     required this.systemBrightness,
     required this.onBrightness,
     required this.onBrightnessEnd,
+    this.autoRotate = true,
+    this.onAutoRotateChanged,
     required this.onFollowSystem,
     required this.autoTurnActive,
     required this.onAutoTurn,
@@ -133,6 +140,8 @@ class ReaderAppearanceSheet extends StatefulWidget {
   final double? systemBrightness;
   final ValueChanged<double> onBrightness;
   final VoidCallback onBrightnessEnd;
+  final bool autoRotate;
+  final ValueChanged<bool>? onAutoRotateChanged;
   final VoidCallback onFollowSystem;
   final bool autoTurnActive;
   final VoidCallback? onAutoTurn;
@@ -172,6 +181,7 @@ class _ReaderAppearanceSheetState
   Key? _activeAdjustment;
   bool _closing = false;
   bool _brightnessPending = false;
+  late bool _autoRotate = widget.autoRotate;
 
   @override
   void initState() {
@@ -295,12 +305,10 @@ class _ReaderAppearanceSheetState
         : theme.isDark
         ? 'Night'
         : '';
-    return value.style.update({
+    return value.style.remove(['textColor$suffix']).update({
       'bgType$suffix': 0,
       'bgStr$suffix':
           '#${theme.backgroundColor.toARGB32().toRadixString(16).padLeft(8, '0')}',
-      'textColor$suffix':
-          '#${theme.textColor.toARGB32().toRadixString(16).padLeft(8, '0')}',
       'textAccentColor$suffix':
           '#${theme.accentColor.toARGB32().toRadixString(16).padLeft(8, '0')}',
     });
@@ -417,9 +425,23 @@ class _ReaderAppearanceSheetState
             children: [
               if (widget.deviceAvailable) _classicBrightnessRow(),
               _classicNegativeBrightnessRow(),
+              if (widget.onAutoRotateChanged != null) _autoRotateRow(),
               const ReaderSettingsDivider(),
               _classicFontSizeRow(),
               _classicBackgroundRow(preset),
+              ReaderTextColorRow(
+                value: value,
+                modeSuffix: preset.isEink
+                    ? 'EInk'
+                    : preset.isDark
+                    ? 'Night'
+                    : '',
+                previewBackground: _backgroundLocked
+                    ? preset.backgroundColor
+                    : null,
+                compact: true,
+                onChanged: _apply,
+              ),
               if (!_backgroundLocked && !preset.isEink)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
@@ -533,6 +555,16 @@ class _ReaderAppearanceSheetState
       ),
     );
   }
+
+  Widget _autoRotateRow() => ReaderSettingsSwitchRow(
+    key: const ValueKey('reader-auto-rotate'),
+    label: '自动旋转',
+    value: _autoRotate,
+    onChanged: (enabled) {
+      setState(() => _autoRotate = enabled);
+      widget.onAutoRotateChanged?.call(enabled);
+    },
+  );
 
   Widget _classicNegativeBrightnessRow() {
     const key = ValueKey('reader-negative-brightness');
@@ -755,14 +787,24 @@ class _ReaderAppearanceSheetState
           ReaderSettingsChip(
             key: const ValueKey('reader-image-text-dark'),
             label: '深色文字',
-            selected: !value.customImageLightText,
-            onTap: () => _apply(value.copyWith(customImageLightText: false)),
+            selected:
+                !value.customImageLightText && value.explicitTextColor == null,
+            onTap: () => _apply(
+              value
+                  .withManualTextColor(null)
+                  .copyWith(customImageLightText: false),
+            ),
           ),
           ReaderSettingsChip(
             key: const ValueKey('reader-image-text-light'),
             label: '浅色文字',
-            selected: value.customImageLightText,
-            onTap: () => _apply(value.copyWith(customImageLightText: true)),
+            selected:
+                value.customImageLightText && value.explicitTextColor == null,
+            onTap: () => _apply(
+              value
+                  .withManualTextColor(null)
+                  .copyWith(customImageLightText: true),
+            ),
           ),
         ],
       ),
@@ -1132,6 +1174,7 @@ class _ReaderAppearanceSheetState
       _typography(ReaderTypographyCategory.paragraph),
     ],
     'page' => [
+      if (widget.onAutoRotateChanged != null) _adjustment(_autoRotateRow()),
       _typography(ReaderTypographyCategory.page),
       if (widget.deviceAvailable) ...[
         _brightnessSlider(),
@@ -1142,6 +1185,20 @@ class _ReaderAppearanceSheetState
     ],
     'theme' => [
       _adjustment(_backgroundChoices()),
+      _adjustment(
+        ReaderTextColorRow(
+          value: value,
+          modeSuffix: _displayPreset.isEink
+              ? 'EInk'
+              : _displayPreset.isDark
+              ? 'Night'
+              : '',
+          previewBackground: _backgroundLocked
+              ? _displayPreset.backgroundColor
+              : null,
+          onChanged: _apply,
+        ),
+      ),
       if (!_backgroundLocked && !_displayPreset.isEink)
         _adjustment(ReaderTextureGallery(value: value, onChanged: _apply)),
       ReaderStyleColors(

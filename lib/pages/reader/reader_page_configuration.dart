@@ -270,6 +270,11 @@ extension _ReaderPageConfiguration on _ReaderPageState {
     }
   }
 
+  void _syncOrientation() {
+    if (!_preferencesReady || !_deviceActive || _chapters.isEmpty) return;
+    unawaited(_device.syncOrientation(_menuSettings.screenOrientation));
+  }
+
   void _changeMenuSettings(ReaderMenuSettings settings) {
     final previous = _menuSettings;
     _captureScrollProgress(updateTextOffset: true);
@@ -294,14 +299,18 @@ extension _ReaderPageConfiguration on _ReaderPageState {
         settings.text('readThemeMode.v1')) {
       _applyReaderTheme(settings.text('readThemeMode.v1'));
     }
+    _applyDeviceSettings();
+  }
+
+  void _applyDeviceSettings() {
     _syncKeepLight();
     _syncVolumeKeyEnabled();
     _syncSystemBars();
+    _syncOrientation();
     unawaited(
       _device.configureReader(
-        orientation: settings.integer('screenOrientation'),
-        bodyToCutout: settings.flag('readBodyToLh', true),
-        avoidCutout: settings.flag('paddingDisplayCutouts'),
+        bodyToCutout: _menuSettings.flag('readBodyToLh', true),
+        avoidCutout: _menuSettings.flag('paddingDisplayCutouts'),
       ),
     );
   }
@@ -332,6 +341,9 @@ extension _ReaderPageConfiguration on _ReaderPageState {
           bookId: widget.bookId,
           onChanged: () => unawaited(_reloadReaderContentSettings()),
           onReplacement: () => unawaited(_showTextReplacement()),
+          onEpubLayoutChanged: _nativeEpub
+              ? () => unawaited(_reloadEpubLayoutSettings())
+              : null,
           epub: _isEpub,
         );
       case ReaderBottomTool.floating:
@@ -372,12 +384,15 @@ extension _ReaderPageConfiguration on _ReaderPageState {
     ),
   );
 
+  Future<void> _reloadEpubLayoutSettings() async {
+    final features = await ReaderEpubLayoutPreferences.load(widget.bookId);
+    if (!mounted) return;
+    _setState(() => _epubFeatures = features);
+  }
+
   Future<void> _reloadReaderContentSettings() async {
-    if (_nativeEpub) {
-      final features = await ReaderEpubLayoutPreferences.load(widget.bookId);
-      if (!mounted) return;
-      _setState(() => _epubFeatures = features);
-    }
+    if (_nativeEpub) await _reloadEpubLayoutSettings();
+    if (!mounted) return;
     await _onReplacementChanged();
   }
 
@@ -472,6 +487,7 @@ extension _ReaderPageConfiguration on _ReaderPageState {
       if (handled || !mounted) return;
       final session = ListeningSession.instance;
       if (!_defaultListenEngineIsSystem &&
+          !_defaultListenEngineIsHttp &&
           session.matchesBook(widget.bookId) &&
           session.matchesChapter(_chapter.itemId)) {
         await _openUpstreamListening(

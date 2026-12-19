@@ -13,6 +13,8 @@ class TextReplacementStore extends ChangeNotifier {
   TextReplacementSnapshot get snapshot => _snapshot;
   Listenable get changes => this;
   String? warning;
+  bool _loadFailed = false;
+  bool get loadFailed => _loadFailed;
   Future<void>? _loading;
   bool _loaded = false;
   Future<void>? _writes;
@@ -21,13 +23,15 @@ class TextReplacementStore extends ChangeNotifier {
     if (_loaded) return;
     try {
       await (_loading ??= _load());
-      _loaded = true;
+      _loaded = !_loadFailed;
     } finally {
       _loading = null;
     }
   }
 
   Future<void> _load() async {
+    _loadFailed = false;
+    warning = null;
     try {
       final preferences = await SharedPreferences.getInstance();
       final text = preferences.getString(preferenceKey);
@@ -57,12 +61,15 @@ class TextReplacementStore extends ChangeNotifier {
         rules: rules,
       );
     } catch (_) {
+      _loadFailed = true;
       warning = '无法读取替换规则，已使用默认设置';
     }
   }
 
   Future<void> reload() async {
     _loaded = false;
+    _loadFailed = false;
+    warning = null;
     _loading = null;
     _snapshot = TextReplacementSnapshot(revision: _snapshot.revision + 1);
     await load();
@@ -114,6 +121,8 @@ class TextReplacementStore extends ChangeNotifier {
         rules: immutable,
         revision: _snapshot.revision + 1,
       );
+      _loadFailed = false;
+      _loaded = true;
       warning = null;
       notifyListeners();
     });

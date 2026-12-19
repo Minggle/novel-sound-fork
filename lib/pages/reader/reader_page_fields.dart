@@ -54,8 +54,36 @@ mixin _ReaderPageFields on State<ReaderPage> {
   final _underlineCache =
       <
         String,
-        ({String version, Set<int> ids, List<ReaderRangeUnderline> ranges})
+        ({
+          String version,
+          Set<int> ids,
+          Map<int, int> paragraphColors,
+          List<ReaderRangeUnderline> ranges,
+        })
       >{};
+
+  /// Decorations that arrived while a chapter-boundary animation was on
+  /// screen. Applying them re-measures the whole layout and would swallow the
+  /// animation, so they wait for `_onChapterTurnCompleted`.
+  ChapterIdeas? _pendingTurnIdeas;
+  ({
+    Set<int> ids,
+    Map<int, int> paragraphColors,
+    List<ReaderRangeUnderline> ranges,
+  })?
+  _pendingTurnUnderlines;
+
+  /// Layouts measured ahead of time (in slices) for neighbouring chapters.
+  final _preparedLayouts = <String, _PreparedChapterLayout>{};
+  _PreparedLayoutJob? _preparedLayoutJob;
+
+  /// Chapters still waiting for a sliced pre-build, nearest first.
+  final _layoutPrebuildQueue = <Chapter>[];
+  bool _prebuildStarting = false;
+
+  /// Parsed chapter bodies for the current and neighbouring chapters, so the
+  /// chapter switch does not parse the same text again.
+  final _preparedContents = <String, ({String text, ChapterContent content})>{};
 
   /// True after entering a chapter backwards. Keeps the chapter end pinned
   /// while late idea/underline data changes the page count.
@@ -75,6 +103,7 @@ mixin _ReaderPageFields on State<ReaderPage> {
   ReaderEpubPosition? _epubPosition;
   String? _epubPositionChapterId;
   ReaderChapterLayout? _epubProjectionLayout;
+  String _epubWindowShape = '';
   Future<_ReaderEpubPreparedWindow>? _epubWindowFuture;
   _ReaderEpubPreparedWindow? _epubPreparedWindow;
   final _epubPreparedChapters = <int, _ReaderEpubPreparedChapter>{};
@@ -99,6 +128,10 @@ mixin _ReaderPageFields on State<ReaderPage> {
   bool _progressPreviewActive = false;
   bool _readerPanelOpen = false;
   bool _findSheetOpen = false;
+  ReaderFindPanelSelection? _chapterFindSession;
+  ReaderFullSearchPanelSelection? _bookFindSession;
+  ReaderTextSelection? _searchHighlight;
+  int _searchNavigationGeneration = 0;
   final Object _desktopShellOwner = Object();
   final FocusNode _desktopFocusNode = FocusNode(debugLabel: 'reader-desktop');
   bool _desktopCanToggleSidebar = false;
@@ -109,6 +142,8 @@ mixin _ReaderPageFields on State<ReaderPage> {
   int? _previewLoadGeneration;
   double? _chapterPreviewFraction;
   ReaderTextSelection? _locationHighlight;
+  String _readerSearchQuery = '';
+  ReaderSearchOptions _readerSearchOptions = const ReaderSearchOptions();
   Timer? _locationHighlightTimer;
   ReaderVideoMatch? _videoMatch;
   BackendRequest? _videoMatchRequest;
@@ -177,6 +212,7 @@ mixin _ReaderPageFields on State<ReaderPage> {
   final _cueTrackRequests = <String, Future<SubtitleTrack>>{};
 
   int _loadGeneration = 0;
+  int _chapterPrefetchGeneration = 0;
   // Legado-style reading time: deltas are settled at scroll stops, chapter
   // switches and dispose, so no background timer is needed.
   DateTime _readStart = DateTime.now();
@@ -191,9 +227,6 @@ mixin _ReaderPageFields on State<ReaderPage> {
   bool _changingChapter = false;
   Completer<void>? _chapterNavigationCompletion;
 
-  /// 墨水屏整屏刷新计数器：每翻一页 +1，达到 [_ReaderState._einkRefreshInterval]
-  /// 阈值（来自 [_preferences.einkRefreshInterval]）就调用一次海信 EPD 全刷压残影，
-  /// 然后归零。仅在全局墨水屏模式开启时累加。
   int _einkPageCounter = 0;
 
   /// 墨水屏软件白闪显隐：[EinkRefreshService] 在厂商接口不可用时发请求，
@@ -205,6 +238,11 @@ mixin _ReaderPageFields on State<ReaderPage> {
   /// 每滚够约 3 屏刷一次，避免滚动模式残影只增不减。
   double _einkScrollDistance = 0;
   double _einkLastScrollOffset = 0;
+
+  Timer? _einkScrollSettleTimer;
+  int _einkScrollTurnsInFlight = 0;
+  EinkRefreshMode? _requestedEinkRefreshMode;
+  bool _einkRefreshScheduled = false;
 
   /// 上一次已触发过切章刷新的章节 id：首章打开不闪，只有切章才刷。
   String? _lastEinkRefreshChapterId;
@@ -222,7 +260,9 @@ mixin _ReaderPageFields on State<ReaderPage> {
   final Map<String, Future<_LoadedChapter>> _chapterRequests = {};
   final Map<String, int> _chapterCacheRevisions = {};
   final Map<String, Future<void>> _chapterRefreshes = {};
+  final Set<String> _manualChapterRefreshes = {};
   Future<void>? _catalogFuture;
+  ChapterCacheWriteToken? _catalogWriteToken;
   late final ReaderHistory _history = ReaderHistory(_readerStore);
   late final ReaderDevice _device = widget.readerDevice ?? ReaderDevice();
   late final Future<void> _preferencesFuture;
@@ -265,6 +305,9 @@ mixin _ReaderPageFields on State<ReaderPage> {
 
   /// Paragraph ids of this chapter carrying a locally saved 划线.
   Set<int> _underlines = const {};
+
+  /// Explicit per-paragraph colors; absent ids follow the active theme color.
+  Map<int, int> _paragraphUnderlineColors = const {};
 
   /// Locally saved character-range 划线 of this chapter (the selection-model
   /// records; paragraph ones live in [_underlines]).
@@ -321,4 +364,84 @@ mixin _ReaderPageFields on State<ReaderPage> {
   bool _ideasSheetOpen = false;
 
   DateTime _desktopWheelAt = DateTime.fromMillisecondsSinceEpoch(0);
+}
+
+/// A neighbouring chapter whose layout was measured while the reader was on
+/// another chapter. The signature fields let `_prepareLayout` reject a stale
+/// entry instead of trusting the key alone.
+class _PreparedChapterLayout {
+  const _PreparedChapterLayout({
+    required this.chapterId,
+    required this.version,
+    required this.spec,
+    required this.bubblesVisible,
+    required this.contentText,
+    required this.replacement,
+    required this.replacementSignature,
+    required this.ideas,
+    required this.underlines,
+    required this.paragraphUnderlineColors,
+    required this.layout,
+  });
+
+  final String chapterId;
+  final String version;
+  final ReaderLayoutSpec spec;
+  final bool bubblesVisible;
+  final String contentText;
+  final TextReplacementResult? replacement;
+  final String replacementSignature;
+  final ChapterIdeas ideas;
+  final Set<int> underlines;
+  final Map<int, int> paragraphUnderlineColors;
+  final ReaderChapterLayout layout;
+
+  /// Builds the reusable entry from a finished slice job.
+  factory _PreparedChapterLayout.fromJob(
+    _PreparedLayoutJob job,
+    ReaderChapterLayout layout,
+  ) => _PreparedChapterLayout(
+    chapterId: job.chapterId,
+    version: job.version,
+    spec: job.spec,
+    bubblesVisible: job.bubblesVisible,
+    contentText: job.contentText,
+    replacement: job.replacement,
+    replacementSignature: job.replacementSignature,
+    ideas: job.ideas,
+    underlines: job.underlines,
+    paragraphUnderlineColors: job.paragraphUnderlineColors,
+    layout: layout,
+  );
+}
+
+/// An in-progress, slice-by-slice layout measurement of one chapter.
+class _PreparedLayoutJob {
+  _PreparedLayoutJob({
+    required this.key,
+    required this.chapterId,
+    required this.version,
+    required this.spec,
+    required this.bubblesVisible,
+    required this.contentText,
+    required this.replacement,
+    required this.replacementSignature,
+    required this.ideas,
+    required this.underlines,
+    required this.paragraphUnderlineColors,
+    required this.builder,
+  });
+
+  final String key;
+  final String chapterId;
+  final String version;
+  final ReaderLayoutSpec spec;
+  final bool bubblesVisible;
+  final String contentText;
+  final TextReplacementResult? replacement;
+  final String replacementSignature;
+  final ChapterIdeas ideas;
+  final Set<int> underlines;
+  final Map<int, int> paragraphUnderlineColors;
+  final ReaderChapterLayoutBuilder builder;
 }

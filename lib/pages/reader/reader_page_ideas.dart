@@ -1,12 +1,34 @@
 part of '../reader_page.dart';
 
+/// Per-reader-page first-page cache for a paragraph's comments.
+final Expando<Map<String, BookCommentPage>> _readerParagraphPages =
+    Expando<Map<String, BookCommentPage>>('readerParagraphPages');
+
 /// Paragraph ideas (段评) loading and the ideas sheet.
 extension _ReaderPageIdeas on _ReaderPageState {
+  /// The 段评 switch reuses [ReaderPreferences.showParagraphBubbles]. When it is
+  /// off the reader skips everything 段评 feeds: loading, neighbour prefetch,
+  /// the ideas-driven re-measure and the 段评 sheet itself.
+  bool get _paragraphCommentsEnabled => _preferences.showParagraphBubbles;
+
+  /// Whether this book can load paragraph ideas at all (the same guards as
+  /// [_loadIdeas]). Used to keep the toolbar toggle reachable while it is off.
+  bool get _paragraphCommentsAvailable {
+    if (widget.localOnly) return false;
+    final loader = widget.ideasLoader;
+    if (loader == null && !_usesCore) return false;
+    if (loader == null && widget.chapterCache != null) return false;
+    return true;
+  }
+
   /// Loads the chapter's paragraph ideas. Decoration only: a failure leaves the
   /// reader fully usable with the段评 action hidden.
   Future<void> _loadIdeas(Chapter chapter, int generation) async {
-    if (widget.localOnly) return;
+    if (!_paragraphCommentsEnabled || widget.localOnly) return;
     final loader = widget.ideasLoader;
+    if (loader == null && !_usesCore) {
+      return;
+    }
     if (loader == null && widget.chapterCache != null) {
       // An injected cache means the caller drives its own data; do not reach
       // for the network behind its back.
@@ -15,17 +37,24 @@ extension _ReaderPageIdeas on _ReaderPageState {
     try {
       final ideas = await (loader ?? _defaultIdeas)(chapter.itemId);
       if (!mounted || generation != _loadGeneration) return;
+      if (!_paragraphCommentsEnabled) return;
       if (chapter.itemId != _chapters[_index].itemId) return;
       final cacheKey = '${widget.bookId}\u0000${chapter.itemId}';
       final previous = _ideasCache[cacheKey];
-      _ideasCache[cacheKey] = (version: chapter.version, ideas: ideas);
-      while (_ideasCache.length > 12) {
-        _ideasCache.remove(_ideasCache.keys.first);
-      }
       final unchanged =
           previous?.version == chapter.version &&
           _sameChapterIdeas(previous!.ideas, ideas);
       if (unchanged) return;
+      _ideasCache[cacheKey] = (version: chapter.version, ideas: ideas);
+      while (_ideasCache.length > 12) {
+        _ideasCache.remove(_ideasCache.keys.first);
+      }
+      if (_chapterTurnRequest != null) {
+        // A boundary animation is mid-flight. Re-measuring the layout now
+        // would swallow it; the result is applied when the turn completes.
+        _pendingTurnIdeas = ideas;
+        return;
+      }
       _setState(() {
         _ideas = ideas;
         ++_ideasRevision;
@@ -41,6 +70,18 @@ extension _ReaderPageIdeas on _ReaderPageState {
       // Keep the section hidden rather than surfacing a failure. Catches Error
       // as well as Exception: ideas are decoration, not a page-level failure.
     }
+  }
+
+  /// Flips the 段评 switch from the toolbar. Turning it off drops the loaded
+  /// ideas (and their cache) so nothing 段评-driven stays on screen; turning it
+  /// back on fetches the current chapter's ideas again.
+  void _toggleParagraphComments() {
+    _previewPreferences(
+      _preferences.copyWith(
+        showParagraphBubbles: !_preferences.showParagraphBubbles,
+      ),
+    );
+    unawaited(_savePreferences());
   }
 
   /// The in-text paragraph-comment bubble, built during layout so it can be
@@ -95,6 +136,7 @@ extension _ReaderPageIdeas on _ReaderPageState {
   /// not drawing (gated channel, lite mode, title) but which still have
   /// comments to read.
   bool _paragraphHasIdeas(int paraIndex) {
+    if (!_paragraphCommentsEnabled) return false;
     for (final paragraph in _ideas.paragraphs) {
       if (paragraph.paraIndex == paraIndex) return paragraph.hasIdeas;
     }
@@ -108,20 +150,26 @@ extension _ReaderPageIdeas on _ReaderPageState {
     Offset? anchor,
   }) async {
     final ideaSnapshot = sourceIdeas ?? _ideas;
-    if (ideaSnapshot.isEmpty) return;
+    if (!_paragraphCommentsEnabled || ideaSnapshot.isEmpty) return;
     // 官方 `above_comment_px`: keep the paragraph under discussion visible above
     // the list. Only the long-press entry knows where it pressed; the bubble
     // entry keeps the screenshot-matched resting height.
     final initialFactor = _ideasPanelFactor(anchor);
     _setControlsVisible(false);
     final chapter = sourceChapter ?? _chapters[_index];
+    final ideaVersion = chapter.version.isEmpty
+        ? ideaSnapshot.itemVersion
+        : chapter.version;
     final replyLoader = _ideasReplyLoader(
       chapter,
       paraIndex: focusParaIndex,
-      itemVersion: chapter.version.isEmpty
-          ? ideaSnapshot.itemVersion
-          : chapter.version,
+      itemVersion: ideaVersion,
     );
+    // First-page cache per reader page. Reopening the sheet (or folding a
+    // bubble again) used to refetch the same first page every time; keeping it
+    // here makes reopen instant while pagination still hits the network.
+    final paragraphPages = _readerParagraphPages[this] ??=
+        <String, BookCommentPage>{};
     // Keep immersive on while the sheet is open (#57): the sheet pushes a
     // route, which would otherwise release the system bars. The flag is
     // read by [_syncSystemBars] when the route change lands.
@@ -163,16 +211,33 @@ extension _ReaderPageIdeas on _ReaderPageState {
               // Each bubble opens only that paragraph's comments.
               initialParaIndex: focusParaIndex,
               loadComments: (paragraph, cursor) async {
-                final resolver = widget.commentResolver;
-                if (resolver != null) {
-                  return resolver(chapter.itemId, paragraph, cursor);
+                final firstPage = cursor == null || cursor.isEmpty;
+                final key =
+                    '${_shelfEntry.id}\u0000${chapter.itemId}\u0000$ideaVersion'
+                    '\u0000${paragraph.paraIndex}\u0000'
+                    '${_preferences.paragraphCommentCount}';
+                if (firstPage) {
+                  final cached = paragraphPages[key];
+                  if (cached != null) return cached;
                 }
-                return _defaultComments(
-                  chapter,
-                  paragraph,
-                  ideaSnapshot.itemVersion,
-                  cursor,
-                );
+                final resolver = widget.commentResolver;
+                final page = resolver != null
+                    ? await resolver(chapter.itemId, paragraph, cursor)
+                    : await _defaultComments(
+                        chapter,
+                        paragraph,
+                        ideaSnapshot.itemVersion,
+                        cursor,
+                      );
+                // Never cache an empty first page: an upstream hiccup must not
+                // masquerade as "this paragraph has no comments" on reopen.
+                if (firstPage && page.comments.isNotEmpty) {
+                  paragraphPages[key] = page;
+                  while (paragraphPages.length > 48) {
+                    paragraphPages.remove(paragraphPages.keys.first);
+                  }
+                }
+                return page;
               },
               // 回复按需展开（issue #95）。与段评正文同一套「注入即离线」
               // 约定：调用方自己提供数据时不接网络，也就不给可点的回复入口。
@@ -221,7 +286,7 @@ extension _ReaderPageIdeas on _ReaderPageState {
   ) async {
     final version = chapter.version.isNotEmpty ? chapter.version : ideaVersion;
     return ApiClient.instance.paragraphComments(
-      widget.bookId,
+      _shelfEntry.id,
       chapter.itemId,
       itemVersion: version,
       paraIndex: paragraph.paraIndex,
@@ -245,9 +310,9 @@ extension _ReaderPageIdeas on _ReaderPageState {
         widget.chapterCache != null) {
       return null;
     }
-    if (widget.bookId.isEmpty) return null;
+    if (!_usesCore || _shelfEntry.id.isEmpty) return null;
     return (comment, cursor) => ApiClient.instance.paragraphCommentReplies(
-      widget.bookId,
+      _shelfEntry.id,
       chapter.itemId,
       comment,
       count: _preferences.commentReplyBatchCount,

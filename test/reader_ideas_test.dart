@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -6,11 +8,15 @@ import 'package:fqapp/models/book_comment.dart';
 import 'package:fqapp/models/chapter_ideas.dart';
 import 'package:fqapp/models/comment_reply.dart';
 import 'package:fqapp/models/media_item.dart';
+import 'package:fqapp/models/text_replacement_rule.dart';
 import 'package:fqapp/pages/reader_page.dart';
+import 'package:fqapp/services/api_client.dart';
 import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/eink_refresh.dart';
 import 'package:fqapp/services/reader_preferences.dart';
+import 'package:fqapp/services/reader_style_store.dart';
+import 'package:fqapp/services/text_replacement_engine.dart';
 import 'package:fqapp/widgets/reader/reader_ideas_sheet.dart';
 import 'package:fqapp/widgets/reader/reader_illustration.dart';
 
@@ -29,6 +35,12 @@ final List<Chapter> _chapters = [
   Chapter(itemId: 'c1', title: '第一章', volumeName: '正文'),
   Chapter(itemId: 'c2', title: '第二章', volumeName: '正文'),
 ];
+
+String _refreshLongText(String marker) => [
+  '第一章',
+  for (var index = 0; index < 80; index++)
+    '$marker 第 $index 段：相同长度的正文用于保持来源坐标和阅读进度。',
+].join('\n\n');
 
 ChapterIdeas _ideas() => ChapterIdeas.fromPayload(const {
   'code': 0,
@@ -50,6 +62,28 @@ ChapterIdeas _ideas() => ChapterIdeas.fromPayload(const {
     },
   },
 });
+
+class _FailRefreshConversion extends TextReplacementEngine {
+  bool fail = false;
+
+  @override
+  Future<TextReplacementResult> transform({
+    required ChapterContent source,
+    required String chapterTitle,
+    required TextReplacementSnapshot snapshot,
+    TextReplacementCancellation? cancellation,
+    TextReplacementContext? context,
+    TextReplacementTarget target = TextReplacementTarget.content,
+    bool includeTitle = true,
+  }) async {
+    if (fail) throw StateError('conversion unavailable');
+    return TextReplacementResult(
+      source: source,
+      content: source,
+      snapshotRevision: snapshot.revision,
+    );
+  }
+}
 
 void main() {
   tearDownAll(disposeReaderPortTestConfiguration);
@@ -526,6 +560,32 @@ void main() {
       expect(find.text('评论加载失败'), findsNothing);
     });
 
+    testWidgets('failed load shows real error and retry recovers', (
+      tester,
+    ) async {
+      var calls = 0;
+      await pumpSheet(
+        tester,
+        load: (paragraph, _) async {
+          calls++;
+          if (calls == 1) {
+            throw const ApiException('未知异常', upstreamCode: 110001);
+          }
+          return const BookCommentPage(
+            comments: [BookComment(id: 'ok', text: '重试恢复的段评')],
+            totalCount: 1,
+          );
+        },
+      );
+      expect(find.text('评论加载失败'), findsOneWidget);
+      expect(find.text('未知异常（错误码 110001）'), findsOneWidget);
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(calls, 2);
+      expect(find.text('重试恢复的段评'), findsOneWidget);
+      expect(find.text('评论加载失败'), findsNothing);
+    });
+
     testWidgets('pages in more comments as the list reaches the bottom', (
       tester,
     ) async {
@@ -667,6 +727,14 @@ void main() {
       WidgetTester tester, {
       required ChapterIdeasLoader ideasLoader,
       ParagraphCommentResolver? commentResolver,
+      List<Chapter>? chapters,
+      MemoryChapterCache? chapterCache,
+      Future<String> Function(Chapter)? chapterLoader,
+      MemoryReaderStore? readerStore,
+      bool localOnly = false,
+      bool? canRefreshChapter,
+      String bookId = 'book',
+      TextReplacementEngine? replacementEngine,
     }) async {
       await tester.binding.setSurfaceSize(const Size(400, 800));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -674,16 +742,20 @@ void main() {
         tester,
         MaterialApp(
           home: ReaderPage(
-            bookId: 'book',
+            bookId: bookId,
             title: '测试书',
-            chapters: _chapters,
+            chapters: chapters ?? _chapters,
             startIndex: 0,
-            readerStore: MemoryReaderStore(),
+            localOnly: localOnly,
+            canRefreshChapter: canRefreshChapter,
+            replacementEngine: replacementEngine,
+            readerStore: readerStore ?? MemoryReaderStore(),
             // Injected so the reader neither touches Hive nor (per the offline
             // rule) fetches ideas on its own.
-            chapterCache: MemoryChapterCache(),
-            chapterLoader: (_) async =>
-                parseChapterContent(_html).toCacheText(),
+            chapterCache: chapterCache ?? MemoryChapterCache(),
+            chapterLoader:
+                chapterLoader ??
+                (_) async => parseChapterContent(_html).toCacheText(),
             ideasLoader: ideasLoader,
             commentResolver: commentResolver,
           ),
@@ -727,6 +799,55 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(ReaderIdeasSheet), findsNothing);
       expect(find.byType(ReaderPage), findsOneWidget);
+    });
+
+    testWidgets('reopening the sheet reuses the first page', (tester) async {
+      var resolved = 0;
+      await pumpReader(
+        tester,
+        ideasLoader: (_) async => _ideas(),
+        commentResolver: (itemId, paragraph, _) async {
+          resolved++;
+          return const BookCommentPage(
+            comments: [BookComment(id: 'a1', text: '第一段的段评')],
+          );
+        },
+      );
+      await tester.tap(find.text('12'));
+      await tester.pumpAndSettle();
+      expect(find.text('第一段的段评'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('reader-ideas-close')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('12'));
+      await tester.pumpAndSettle();
+      expect(find.text('第一段的段评'), findsOneWidget);
+      expect(resolved, 1);
+    });
+
+    testWidgets('an empty first page is not cached as if it were final', (
+      tester,
+    ) async {
+      var resolved = 0;
+      await pumpReader(
+        tester,
+        ideasLoader: (_) async => _ideas(),
+        commentResolver: (itemId, paragraph, _) async {
+          resolved++;
+          return resolved == 1
+              ? const BookCommentPage()
+              : const BookCommentPage(
+                  comments: [BookComment(id: 'a2', text: '第二次加载的段评')],
+                );
+        },
+      );
+      await tester.tap(find.text('12'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('reader-ideas-close')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('12'));
+      await tester.pumpAndSettle();
+      expect(resolved, 2);
+      expect(find.text('第二次加载的段评'), findsOneWidget);
     });
 
     testWidgets('long-pressing a commented paragraph offers 段评', (
@@ -826,6 +947,302 @@ void main() {
       expect(find.byKey(const ValueKey('reader-cache')), findsOneWidget);
     });
 
+    Future<void> tapRefreshChapter(
+      WidgetTester tester, {
+      void Function()? beforeTap,
+    }) async {
+      await tester.tapAt(const Offset(200, 400));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('reader-header-more')));
+      await tester.pumpAndSettle();
+      beforeTap?.call();
+      await tester.tap(find.byKey(const ValueKey('reader-refresh-chapter')));
+      await tester.pump();
+    }
+
+    ChapterContent cacheText(String text) =>
+        ChapterContent.fromPlainText(text, illustrationsChecked: true);
+
+    testWidgets('refreshes current online chapter and preserves pinned cache', (
+      tester,
+    ) async {
+      final cache = MemoryChapterCache();
+      final oldText = _refreshLongText('旧内容');
+      final newText = _refreshLongText('新内容');
+      cache.content['book'] = {'c1': cacheText(oldText).toCacheText()};
+      cache.pinned['book'] = {'c1'};
+      final readerStore = MemoryReaderStore(
+        entry: {
+          'id': 'book',
+          'kind': 'book',
+          'chapterId': 'c1',
+          'positionVersion': 2,
+          'textOffset': 360,
+        },
+      );
+      var chapterFetches = 0;
+      await pumpReader(
+        tester,
+        ideasLoader: (_) async => ChapterIdeas.empty,
+        chapterCache: cache,
+        readerStore: readerStore,
+        chapterLoader: (chapter) async {
+          if (chapter.itemId == 'c1') chapterFetches++;
+          return cacheText(newText).toCacheText();
+        },
+      );
+
+      final oldOffset = readerStore.entry!['textOffset'] as int;
+      final earlierFetches = chapterFetches;
+      await tapRefreshChapter(tester);
+      await pumpReaderAndSettle(tester);
+      expect(chapterFetches, earlierFetches + 1);
+      expect(
+        cacheText(cache.content['book']!['c1']!).legacyText,
+        contains('新内容 第 20 段'),
+      );
+      expect(cache.pinned['book'], contains('c1'));
+      expect(
+        readerStore.entry!['textOffset'],
+        closeTo(oldOffset, 20),
+        reason: '正文更新继续保存原来的 source offset',
+      );
+      expect(
+        find.textContaining('新内容 第 20 段', findRichText: true),
+        findsOneWidget,
+      );
+      expect(find.text('本章已刷新'), findsOneWidget);
+    });
+
+    testWidgets('failed refresh keeps visible and cached chapter text', (
+      tester,
+    ) async {
+      final cache = MemoryChapterCache();
+      final old = cacheText(_refreshLongText('旧内容')).toCacheText();
+      cache.content['book'] = {'c1': old};
+      final readerStore = MemoryReaderStore(
+        entry: {
+          'id': 'book',
+          'kind': 'book',
+          'chapterId': 'c1',
+          'positionVersion': 2,
+          'textOffset': 300,
+        },
+      );
+      await pumpReader(
+        tester,
+        ideasLoader: (_) async => ChapterIdeas.empty,
+        chapterCache: cache,
+        readerStore: readerStore,
+        chapterLoader: (_) async => throw StateError('offline'),
+      );
+
+      final progressBefore = Map<String, dynamic>.of(readerStore.entry!);
+      await tapRefreshChapter(tester);
+      await pumpReaderAndSettle(tester);
+      expect(cache.content['book']!['c1'], old);
+      expect(
+        find.textContaining('旧内容 第 20 段', findRichText: true),
+        findsOneWidget,
+      );
+      expect(readerStore.entry, progressBefore);
+      expect(find.text('刷新本章失败，已保留原文和阅读进度'), findsOneWidget);
+    });
+
+    testWidgets('refresh conversion failure preserves old body and cache', (
+      tester,
+    ) async {
+      final cache = MemoryChapterCache();
+      final old = cacheText(_refreshLongText('旧内容')).toCacheText();
+      cache.content['book'] = {'c1': old};
+      final engine = _FailRefreshConversion();
+      await pumpReader(
+        tester,
+        ideasLoader: (_) async => ChapterIdeas.empty,
+        chapterCache: cache,
+        chapterLoader: (_) async =>
+            cacheText(_refreshLongText('新内容')).toCacheText(),
+        replacementEngine: engine,
+      );
+      expect(
+        find.textContaining('旧内容 第 0 段', findRichText: true),
+        findsOneWidget,
+      );
+      engine.fail = true;
+
+      await tapRefreshChapter(tester);
+      await pumpReaderAndSettle(tester);
+
+      expect(cache.content['book']!['c1'], old);
+      expect(
+        find.textContaining('旧内容 第 0 段', findRichText: true),
+        findsOneWidget,
+      );
+      expect(find.text('刷新本章失败，已保留原文和阅读进度'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    for (final source in [
+      'shuqi:123',
+      'legado:test',
+      'org.example.reader:book:123',
+    ]) {
+      testWidgets('online custom loader refreshes $source', (tester) async {
+        var calls = 0;
+        await pumpReader(
+          tester,
+          bookId: source,
+          chapters: [_chapters.first],
+          localOnly: true,
+          canRefreshChapter: true,
+          ideasLoader: (_) async => ChapterIdeas.empty,
+          chapterLoader: (_) async {
+            calls++;
+            return cacheText(
+              _refreshLongText(calls == 1 ? '旧内容' : '新内容'),
+            ).toCacheText();
+          },
+        );
+        expect(calls, 1);
+        await tapRefreshChapter(tester);
+        await pumpReaderAndSettle(tester);
+        expect(calls, 2);
+        expect(
+          find.textContaining('新内容 第 0 段', findRichText: true),
+          findsOneWidget,
+        );
+        expect(find.text('本章已刷新'), findsOneWidget);
+      });
+    }
+
+    testWidgets('explicit offline capability hides refresh for built-in IDs', (
+      tester,
+    ) async {
+      var calls = 0;
+      await pumpReader(
+        tester,
+        chapters: [_chapters.first],
+        canRefreshChapter: false,
+        ideasLoader: (_) async => ChapterIdeas.empty,
+        chapterLoader: (_) async {
+          calls++;
+          return cacheText('离线缓存正文').toCacheText();
+        },
+      );
+      await openControls(tester);
+      await tester.tap(find.byKey(const ValueKey('reader-header-more')));
+      await pumpReaderAndSettle(tester);
+      expect(
+        find.byKey(const ValueKey('reader-refresh-chapter')),
+        findsNothing,
+      );
+      expect(calls, 1);
+    });
+
+    testWidgets('manual edits hide network refresh and stay authoritative', (
+      tester,
+    ) async {
+      await prepareReaderPortTestConfiguration(tester);
+      await completeReaderIo(tester, () async {
+        await ReaderStyleStore.instance.updateBook('book', {
+          'chapterContentEdits': {'c1': '第一章\n本机编辑正文'},
+        });
+      });
+      addTearDown(() async {
+        await completeReaderIo(tester, () async {
+          await ReaderStyleStore.instance.updateBook('book', {
+            'chapterContentEdits': null,
+          });
+        });
+      });
+
+      var chapterOneFetches = 0;
+      await pumpReader(
+        tester,
+        ideasLoader: (_) async => ChapterIdeas.empty,
+        chapterLoader: (chapter) async {
+          if (chapter.itemId == 'c1') chapterOneFetches++;
+          return cacheText('第一章网络正文').toCacheText();
+        },
+      );
+      await openControls(tester);
+      await tester.tap(find.byKey(const ValueKey('reader-header-more')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('reader-refresh-chapter')),
+        findsNothing,
+      );
+      expect(find.textContaining('本机编辑正文', findRichText: true), findsOneWidget);
+      expect(chapterOneFetches, 0);
+    });
+
+    testWidgets(
+      'late refresh after chapter switch cannot replace new chapter',
+      (tester) async {
+        final cache = MemoryChapterCache();
+        final old = cacheText('第一章旧正文').toCacheText();
+        cache.content['book'] = {
+          'c1': old,
+          'c2': cacheText('第二章当前正文').toCacheText(),
+        };
+        final response = Completer<String>();
+        var manualRefreshStarted = false;
+        var manualRefreshCalls = 0;
+        await pumpReader(
+          tester,
+          ideasLoader: (_) async => ChapterIdeas.empty,
+          chapterCache: cache,
+          chapterLoader: (chapter) {
+            if (chapter.itemId != 'c1') {
+              return Future.value(cacheText('第二章当前正文').toCacheText());
+            }
+            if (!manualRefreshStarted) {
+              return Future.value(cacheText('第一章初始网络内容').toCacheText());
+            }
+            manualRefreshCalls++;
+            return response.future;
+          },
+        );
+
+        await tapRefreshChapter(
+          tester,
+          beforeTap: () => manualRefreshStarted = true,
+        );
+        for (
+          var attempt = 0;
+          attempt < 20 && manualRefreshCalls == 0;
+          attempt++
+        ) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(manualRefreshCalls, 1);
+        // The suite runs in paged mode. A left swipe advances this single-page
+        // cached chapter while the refresh future remains unresolved.
+        await tester.drag(
+          find.byKey(const ValueKey('reader-page-surface')),
+          const Offset(-240, 0),
+        );
+        await pumpReaderAndSettle(tester);
+        expect(
+          find.textContaining('第二章当前正文', findRichText: true),
+          findsOneWidget,
+        );
+
+        response.complete(cacheText('第一章迟到更新').toCacheText());
+        await pumpReaderAndSettle(tester);
+        expect(cache.content['book']!['c1'], old);
+        expect(
+          find.textContaining('第二章当前正文', findRichText: true),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('第一章迟到更新', findRichText: true),
+          findsNothing,
+        );
+      },
+    );
+
     testWidgets('refetches ideas for the next chapter', (tester) async {
       final calls = <String>[];
       await pumpReader(
@@ -835,11 +1252,13 @@ void main() {
           return itemId == 'c1' ? _ideas() : ChapterIdeas.empty;
         },
       );
-      expect(calls, ['c1']);
+      // The reader also prefetches the neighbour's ideas for the sliced
+      // layout pre-build, so c2 is requested before it is opened.
+      expect(calls, ['c2', 'c1']);
       await openControls(tester);
       await tester.tap(find.byTooltip('下一章'));
       await pumpReaderAndSettle(tester);
-      expect(calls, ['c1', 'c2']);
+      expect(calls, ['c2', 'c1', 'c1', 'c2']);
     });
   });
 }

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../services/library_store.dart';
 import '../services/shelf_group_store.dart';
 import '../services/shelf_store.dart';
 import 'backup_extras.dart';
@@ -19,7 +20,7 @@ class LibraryBackup {
   static const _maxCategories = 1000;
   static const _format = 'fqapp.library-backup';
   static const _kinds = {'book', 'audio', 'manga', 'video', 'manju'};
-  static final _idPattern = RegExp(r'^[a-zA-Z0-9_-]{1,128}$');
+  static final _idPattern = RegExp(r'^[a-zA-Z0-9_.:-]{1,128}$');
   static final _shuqiBookIdPattern = RegExp(r'^[0-9]{1,20}$');
 
   final DateTime createdAt;
@@ -248,9 +249,6 @@ class LibraryBackup {
     for (final value in _list(raw['history'])) {
       final record = _map(value);
       final source = _historySource(record);
-      if (source != ShelfIdentity.fanqie && source != shuqiSourceId) {
-        throw const FormatException('备份中的历史来源不受支持');
-      }
       if (source != ShelfIdentity.fanqie && version != 3) {
         throw const FormatException('旧版备份不能携带来源限定的历史进度');
       }
@@ -260,6 +258,7 @@ class LibraryBackup {
           clean[key] = _id(record[key]);
         }
       }
+      if (source != ShelfIdentity.fanqie) clean['source'] = source;
       if (source == shuqiSourceId) {
         final id = clean['id'] as String;
         final bookId = clean['bookId'] as String? ?? id;
@@ -268,7 +267,6 @@ class LibraryBackup {
             bookId != id) {
           throw const FormatException('备份中的书旗进度标识无效');
         }
-        clean['source'] = source;
         clean['bookId'] = id;
       }
       if (!historyKeys.add(historyIdentity(clean))) {
@@ -434,8 +432,8 @@ class LibraryBackup {
   /// Stable identity for one portable history record.
   ///
   /// Fanqie keeps the historical `kind:id` spelling. Source-qualified records
-  /// include the source so equal numeric Shuqi and Fanqie book IDs cannot
-  /// overwrite each other during merge or cloud synchronization.
+  /// include the source so providers with equal upstream IDs cannot overwrite
+  /// each other during merge or cloud synchronization.
   static String historyIdentity(Map<String, dynamic> record) {
     final source = _historySource(record);
     final id = _portableHistoryContentId(record)?.toString() ?? '';
@@ -470,10 +468,13 @@ class LibraryBackup {
     if (source != ShelfIdentity.fanqie) result['source'] = source;
     final storedBookId = record['bookId'];
     if (storedBookId is String && storedBookId.isNotEmpty) {
-      final prefix = '$source:';
+      final kind = record['kind']?.toString() ?? 'book';
+      final expectedStorageId = contentId is String
+          ? historyStorageKeyFor(contentId, kind, source: source)
+          : null;
       result['bookId'] =
-          source != ShelfIdentity.fanqie && storedBookId.startsWith(prefix)
-          ? storedBookId.substring(prefix.length)
+          source != ShelfIdentity.fanqie && storedBookId == expectedStorageId
+          ? contentId
           : storedBookId;
     }
     return result;

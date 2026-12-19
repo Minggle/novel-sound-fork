@@ -325,6 +325,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     // currently on screen, not the page that was current when composition
     // started. When the previous pass already tore down the layout, fall back
     // to the saved source offset so a queued AI revision cannot reset to 0.
+    _closeSearchSession();
     final anchor = _chapterLayout == null
         ? (_savedPosition?['textOffset'] as int?) ?? beforeAnchor
         : _aiAnchorOffset();
@@ -358,6 +359,18 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
 
   ChapterCache get _diskCache =>
       widget.chapterCache ?? ChapterCacheStore.instance;
+  bool get _canRefreshCurrentOnlineChapter =>
+      _chapters.isNotEmpty &&
+      !_loading &&
+      _error == null &&
+      (widget.canRefreshChapter ?? !widget.localOnly) &&
+      !_readerBookIsImported &&
+      !_nativeEpub &&
+      _editedChapterText(_chapter.itemId) == null;
+
+  bool get _refreshingCurrentChapter =>
+      _manualChapterRefreshes.contains(_chapter.itemId);
+
   CachedBook get _cachedBook => CachedBook(
     id: widget.bookId,
     title: widget.title,
@@ -375,6 +388,8 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     _cancelVideoOpen();
     _locationHighlightTimer?.cancel();
     _locationHighlight = null;
+    _searchHighlight = null;
+    _chapterFindSession = null;
     _progressPreviewActive = false;
     _pendingChapterPreview = null;
     _chapterPreviewFraction = null;
@@ -403,6 +418,11 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       _requestedStartAtEnd = startAtEnd;
       _sessionActive = false;
       _chapterTurnRequest = chapterTurn;
+      _pendingTurnIdeas = null;
+      _pendingTurnUnderlines = null;
+      // Keep sliced work that still belongs to a neighbour of the chapter we
+      // are moving to; only drop what can no longer be used.
+      _prunePrebuildForCurrentChapter();
     });
     if (_scrollController.hasClients) _scrollController.jumpTo(0);
 
@@ -423,7 +443,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
           _editedChapterText(chapter.itemId) ??
           _chapterCache[chapter.itemId] ??
           loaded.text;
-      final content = ChapterContent.fromCacheText(text);
+      final content = _parsedChapterBody(chapter, text);
       if (!_nativeEpub && content.withoutLeadingTitle(chapter.title).isEmpty) {
         throw const ApiException('本章暂无可显示正文，可切换下一章或从目录选择其他章节');
       }
@@ -440,7 +460,9 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         return;
       }
       final cacheKey = '${widget.bookId}\u0000${chapter.itemId}';
-      final cachedIdeas = _ideasCache[cacheKey];
+      final cachedIdeas = _paragraphCommentsEnabled
+          ? _ideasCache[cacheKey]
+          : null;
       final cachedUnderlines = _underlineCache[cacheKey];
       final ideas = cachedIdeas?.version == chapter.version
           ? cachedIdeas!.ideas
@@ -460,6 +482,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         // refetching below may still update them if the data changed.
         _ideas = ideas;
         _underlines = underlines?.ids ?? const {};
+        _paragraphUnderlineColors = underlines?.paragraphColors ?? const {};
         _rangeUnderlines = underlines?.ranges ?? const [];
         if (cachedIdeas != null) ++_ideasRevision;
         if (underlines != null) ++_underlineRevision;
@@ -468,16 +491,17 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       });
       // 墨水屏切章刷一次：弹窗/翻页之外的残影来源。首章打开不闪
       // （_lastEinkRefreshChapterId 在 initState 已记为首章）。
-      if (einkModeNotifier.value &&
-          _lastEinkRefreshChapterId != chapter.itemId) {
+      if (_einkEpdActive && _lastEinkRefreshChapterId != chapter.itemId) {
         _lastEinkRefreshChapterId = chapter.itemId;
-        unawaited(EinkRefreshService.instance.requestRefresh());
+        _refreshEinkContent();
       }
       if (replacement.error != null) {
         _showMessage('本章替换失败，已显示原文：${replacement.error}');
       }
       unawaited(_prefetchAround(_index));
-      unawaited(_loadIdeas(chapter, generation));
+      if (_paragraphCommentsEnabled) {
+        unawaited(_loadIdeas(chapter, generation));
+      }
       unawaited(_loadUnderlines());
       if (!loaded.fetched && content.needsRefresh()) {
         unawaited(
@@ -488,11 +512,28 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       if (!mounted || generation != _loadGeneration) return;
       _stopAutoTurn();
       _setState(() {
-        _error = '$e';
+        _error = userFacingError(e);
         _loading = false;
         _chapterTurnRequest = null;
       });
     }
+  }
+
+  /// Parses a chapter body once per version and reuses it: the same text is
+  /// parsed again when the reader comes back to this chapter.
+  ChapterContent _parsedChapterBody(Chapter chapter, String text) {
+    final key = '${chapter.itemId}@${chapter.version}';
+    final cached = _preparedContents.remove(key);
+    if (cached != null && cached.text == text) {
+      _preparedContents[key] = cached;
+      return cached.content;
+    }
+    final content = ChapterContent.fromCacheText(text);
+    _preparedContents[key] = (text: text, content: content);
+    while (_preparedContents.length > 4) {
+      _preparedContents.remove(_preparedContents.keys.first);
+    }
+    return content;
   }
 
   Future<_LoadedChapter> _chapterText(
@@ -524,7 +565,9 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
 
   bool get _usesChapterDiskCache =>
       !ImportedBookStore.isLocalBookId(widget.bookId) &&
-      (!widget.localOnly || widget.bookId.startsWith('shuqi:'));
+      (!widget.localOnly ||
+          widget.chapterCache != null ||
+          widget.bookId.startsWith('shuqi:'));
 
   ChapterIllustrationScope? _illustrationScopeFor(Chapter chapter) {
     final cache = _diskCache;
@@ -629,14 +672,32 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
           ImportedBookStore.isLocalBookId(widget.bookId)) {
         throw const ApiException('此来源的章节未缓存，请从书籍详情重新打开');
       }
-      final request = _chapterRequestHandles.start(chapter.itemId);
-      try {
-        content = await ApiClient.instance.withCancellation(
-          request,
-          () => ApiClient.instance.chapterContent(chapter.itemId),
+      if (!_usesCore) {
+        final plugin = PluginManager.instance.resolvePluginForItemSource(
+          _shelfEntry.source,
         );
-      } finally {
-        _chapterRequestHandles.finish(chapter.itemId, request);
+        if (plugin == null || !plugin.supportsContent) {
+          throw const ApiException('原书源不可用或不支持正文，请检查插件');
+        }
+        final res = await PluginManager.instance.content(
+          plugin,
+          _shelfEntry.id,
+          chapter.itemId,
+        );
+        content = ChapterContent.fromPlainText(
+          res.paragraphs.join('\n'),
+          illustrationsChecked: true,
+        );
+      } else {
+        final request = _chapterRequestHandles.start(chapter.itemId);
+        try {
+          content = await ApiClient.instance.withCancellation(
+            request,
+            () => ApiClient.instance.chapterContent(chapter.itemId),
+          );
+        } finally {
+          _chapterRequestHandles.finish(chapter.itemId, request);
+        }
       }
     } else {
       final text = await loader(chapter);
@@ -652,6 +713,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
 
   Future<void> _refreshCachedChapter(Chapter chapter) async {
     if (_editedChapterText(chapter.itemId) != null ||
+        _manualChapterRefreshes.contains(chapter.itemId) ||
         widget.localOnly ||
         ImportedBookStore.isLocalBookId(widget.bookId)) {
       return;
@@ -669,9 +731,157 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     }
   }
 
+  /// Explicitly fetches the chapter the reader is showing, bypassing memory
+  /// and disk caches. Cache persistence happens before the visible text is
+  /// replaced, so a failed request or write leaves the old chapter readable.
+  Future<void> _refreshCurrentOnlineChapter() async {
+    if (!_canRefreshCurrentOnlineChapter) return;
+    final chapter = _chapter;
+    if (_manualChapterRefreshes.contains(chapter.itemId)) return;
+
+    final loadGeneration = _loadGeneration;
+    // Reserve a newer cache generation immediately. This makes a prefetch,
+    // automatic cache upgrade, or foreground cache read already in flight
+    // discard its older result when it completes.
+    final revision = (_chapterCacheRevisions[chapter.itemId] ?? 0) + 1;
+    _chapterCacheRevisions[chapter.itemId] = revision;
+    _manualChapterRefreshes.add(chapter.itemId);
+    _setState(() {});
+    _showMessage('正在刷新本章…');
+    var cacheWritten = false;
+    try {
+      // Keep this request independent from prefetch/upgrade request handles.
+      // Superseding their tracker slot could make an older foreground load
+      // retry and steal the slot back from the user's explicit refresh.
+      final loader = widget.chapterLoader;
+      final ChapterContent fetched;
+      if (loader == null) {
+        fetched = _usesCore
+            ? await ApiClient.instance.chapterContent(chapter.itemId)
+            : ChapterContent.fromCacheText(await _fetchChapter(chapter));
+      } else {
+        final loadedText = await loader(chapter);
+        fetched = ChapterContent.isStructuredCache(loadedText)
+            ? ChapterContent.fromCacheText(loadedText)
+            : ChapterContent.fromPlainText(
+                loadedText,
+                illustrationsChecked: true,
+              );
+      }
+      final text = fetched.toCacheText();
+      if (fetched.withoutLeadingTitle(chapter.title).isEmpty) {
+        throw const ApiException('本章暂无可显示正文，未替换现有内容');
+      }
+      final previousText =
+          _chapterCache[chapter.itemId] ??
+          (chapter.itemId == _chapter.itemId ? _content : null);
+      final previous = previousText == null
+          ? null
+          : ChapterContent.fromCacheText(previousText);
+      final complete = fetched.preferCompleteCache(previous);
+      if (!identical(complete, fetched)) {
+        throw const ApiException('刷新返回的正文不完整，已保留现有内容');
+      }
+      if (!mounted ||
+          loadGeneration != _loadGeneration ||
+          chapter.itemId != _chapter.itemId ||
+          revision != (_chapterCacheRevisions[chapter.itemId] ?? 0) ||
+          _editedChapterText(chapter.itemId) != null) {
+        return;
+      }
+
+      // Conversion can fail independently of fetching. Prepare it before the
+      // disk commit so that failure leaves both the old body and cache intact.
+      final previousAiView = _aiView;
+      final previousAiRevision = _aiRevision;
+      final replacementGeneration = ++_replacementGeneration;
+      final replacement = await _replaceContent(fetched, chapter.title);
+      final preparedAiView = _aiView;
+      void restoreAiView() {
+        if (identical(_aiView, preparedAiView)) {
+          _aiView = previousAiView;
+          _aiRevision = previousAiRevision;
+        }
+      }
+
+      bool isCurrent() =>
+          mounted &&
+          loadGeneration == _loadGeneration &&
+          replacementGeneration == _replacementGeneration &&
+          chapter.itemId == _chapter.itemId &&
+          revision == (_chapterCacheRevisions[chapter.itemId] ?? 0) &&
+          _editedChapterText(chapter.itemId) == null;
+      if (!isCurrent()) {
+        restoreAiView();
+        return;
+      }
+
+      if (_usesChapterDiskCache) {
+        try {
+          await _ensureCatalog();
+          if (!isCurrent()) {
+            restoreAiView();
+            return;
+          }
+          await _diskCache.write(
+            bookId: widget.bookId,
+            chapterId: chapter.itemId,
+            title: chapter.title,
+            text: text,
+          );
+          cacheWritten = true;
+        } catch (_) {
+          restoreAiView();
+          rethrow;
+        }
+      }
+
+      if (!isCurrent()) {
+        restoreAiView();
+        return;
+      }
+      if (text == _content && _chapterCache[chapter.itemId] == text) {
+        restoreAiView();
+      } else {
+        await _onChapterContentAvailable(
+          chapter,
+          text,
+          preparedContent: fetched,
+          preparedReplacement: replacement,
+        );
+        if (!identical(_chapterContent, fetched)) {
+          restoreAiView();
+        }
+      }
+      if (mounted &&
+          loadGeneration == _loadGeneration &&
+          chapter.itemId == _chapter.itemId &&
+          _chapterCache[chapter.itemId] == text) {
+        _showMessage('本章已刷新');
+      }
+    } catch (error) {
+      if (mounted &&
+          loadGeneration == _loadGeneration &&
+          chapter.itemId == _chapter.itemId &&
+          revision == (_chapterCacheRevisions[chapter.itemId] ?? 0)) {
+        _showMessage(
+          cacheWritten
+              ? '正文已获取，但当前页面未能完成更新'
+              : error is ApiException
+              ? error.message
+              : '刷新本章失败，已保留原文和阅读进度',
+        );
+      }
+    } finally {
+      _manualChapterRefreshes.remove(chapter.itemId);
+      if (mounted) _setState(() {});
+    }
+  }
+
   Future<void> _upgradeChapter(Chapter chapter) async {
     if (_editedChapterText(chapter.itemId) != null) return;
     final revision = _chapterCacheRevisions[chapter.itemId] ?? 0;
+    final writeToken = _chapterCacheWriteToken();
     try {
       final text = await _fetchChapter(chapter);
       if (!mounted ||
@@ -685,7 +895,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       if (!content.illustrationsChecked) return;
       var catalogReady = true;
       try {
-        await _ensureCatalog();
+        await _ensureCatalog(writeToken: writeToken);
       } catch (_) {
         catalogReady = false;
       }
@@ -707,12 +917,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
         return;
       }
       try {
-        await _diskCache.write(
-          bookId: widget.bookId,
-          chapterId: chapter.itemId,
-          title: chapter.title,
-          text: text,
-        );
+        await _writeFetchedChapter(chapter, text, writeToken: writeToken);
       } catch (_) {
         // A disk failure does not hide newly fetched illustrations.
       }
@@ -733,14 +938,19 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
 
   // Note: 批量补图与预取共享缓存版本，迟到旧结果不能覆盖新图文；见
   // .agents/notes/implemented/bug-fix/2026-09-10-reader-illustrations.md
-  Future<void> _onChapterContentAvailable(Chapter chapter, String text) async {
+  Future<void> _onChapterContentAvailable(
+    Chapter chapter,
+    String text, {
+    ChapterContent? preparedContent,
+    TextReplacementResult? preparedReplacement,
+  }) async {
     // A cache hit must not invalidate an in-flight signature refresh.
     if (!mounted ||
         _editedChapterText(chapter.itemId) != null ||
         _chapterCache[chapter.itemId] == text) {
       return;
     }
-    final fetched = ChapterContent.fromCacheText(text);
+    final fetched = preparedContent ?? ChapterContent.fromCacheText(text);
     final cached = _chapterCache[chapter.itemId];
     final previous = cached == null
         ? null
@@ -760,7 +970,8 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     }
     final generation = ++_replacementGeneration;
     final loadGeneration = _loadGeneration;
-    final replacement = await _replaceContent(content, chapter.title);
+    final replacement =
+        preparedReplacement ?? await _replaceContent(content, chapter.title);
     if (!mounted ||
         _editedChapterText(chapter.itemId) != null ||
         generation != _replacementGeneration ||
@@ -774,6 +985,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     final offset = hasImages
         ? _chapterLayout?.sourceOffsetForDisplay(_textOffset) ?? _textOffset
         : _chapterLayout?.legacyOffsetForText(_textOffset) ?? _textOffset;
+    _closeSearchSession();
     _setState(() {
       if (restoring) {
         // A fast refresh may finish before the old cache's first layout.
@@ -800,12 +1012,70 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     });
   }
 
-  Future<void> _ensureCatalog() => _catalogFuture ??= _diskCache
-      .saveBook(_cachedBook)
-      .catchError((Object error) {
-        _catalogFuture = null;
-        throw error;
-      });
+  ChapterCacheWriteToken? _chapterCacheWriteToken() {
+    final cache = _diskCache;
+    return _usesChapterDiskCache && cache is ChapterCacheWriteFence
+        ? (cache as ChapterCacheWriteFence).writeToken(widget.bookId)
+        : null;
+  }
+
+  Future<void> _writeFetchedChapter(
+    Chapter chapter,
+    String text, {
+    required ChapterCacheWriteToken? writeToken,
+  }) async {
+    final cache = _diskCache;
+    if (cache is ChapterCacheWriteFence && writeToken != null) {
+      await (cache as ChapterCacheWriteFence).writeIfCurrent(
+        token: writeToken,
+        bookId: widget.bookId,
+        chapterId: chapter.itemId,
+        title: chapter.title,
+        text: text,
+      );
+      return;
+    }
+    await cache.write(
+      bookId: widget.bookId,
+      chapterId: chapter.itemId,
+      title: chapter.title,
+      text: text,
+    );
+  }
+
+  Future<void> _ensureCatalog({ChapterCacheWriteToken? writeToken}) {
+    final cache = _diskCache;
+    final token = writeToken ?? _chapterCacheWriteToken();
+    final sameToken =
+        _catalogWriteToken?.bookId == token?.bookId &&
+        _catalogWriteToken?.clearRevision == token?.clearRevision &&
+        _catalogWriteToken?.bookRevision == token?.bookRevision;
+    final current = _catalogFuture;
+    if (current != null && sameToken) return current;
+
+    late final Future<void> operation;
+    operation = (() async {
+      try {
+        if (cache is ChapterCacheWriteFence && token != null) {
+          await (cache as ChapterCacheWriteFence).saveBookIfCurrent(
+            _cachedBook,
+            token: token,
+          );
+        } else {
+          await cache.saveBook(_cachedBook);
+        }
+      } catch (_) {
+        if (identical(_catalogFuture, operation)) {
+          _catalogFuture = null;
+          _catalogWriteToken = null;
+        }
+        rethrow;
+      }
+    })();
+    _catalogFuture = operation;
+    _catalogWriteToken = token;
+    return operation;
+  }
 
   Future<_LoadedChapter> _loadChapterText(
     Chapter chapter, {
@@ -813,6 +1083,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
   }) async {
     final edited = _editedChapterText(chapter.itemId);
     if (edited != null) return (text: edited, fetched: false);
+    final writeToken = _chapterCacheWriteToken();
     final revision = _chapterCacheRevisions[chapter.itemId] ?? 0;
     bool superseded() =>
         _editedChapterText(chapter.itemId) != null ||
@@ -831,16 +1102,11 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       var chapterSuperseded = false;
       if (mounted && _usesChapterDiskCache) {
         try {
-          await _ensureCatalog();
+          await _ensureCatalog(writeToken: writeToken);
           if (superseded()) {
             chapterSuperseded = true;
           } else if (mounted) {
-            await _diskCache.write(
-              bookId: widget.bookId,
-              chapterId: chapter.itemId,
-              title: chapter.title,
-              text: text,
-            );
+            await _writeFetchedChapter(chapter, text, writeToken: writeToken);
           }
         } catch (_) {
           // Cache management reports storage errors; keep the fetched text usable.
@@ -863,19 +1129,389 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
   }
 
   Future<void> _prefetchAround(int index) async {
-    final nearby = <Chapter>[
-      if (index > 0) _chapters[index - 1],
-      if (index + 1 < _chapters.length) _chapters[index + 1],
-    ];
-    await Future.wait(
-      nearby.map((chapter) async {
-        try {
-          await _chapterText(chapter);
-        } catch (_) {
-          // Prefetch is opportunistic; the foreground load still reports a
-          // useful error and offers retry if this chapter is opened later.
-        }
-      }),
+    final count = _preferences.neighborChapterPrefetchCount;
+    if (!mounted ||
+        !_routeCurrent ||
+        count <= 0 ||
+        index < 0 ||
+        index >= _chapters.length) {
+      return;
+    }
+    final generation = ++_chapterPrefetchGeneration;
+    final first = (index - count).clamp(0, _chapters.length - 1);
+    final last = (index + count).clamp(0, _chapters.length - 1);
+    for (var neighbor = first; neighbor <= last; neighbor++) {
+      if (!mounted ||
+          !_routeCurrent ||
+          generation != _chapterPrefetchGeneration) {
+        break;
+      }
+      if (neighbor == index) continue;
+      final chapter = _chapters[neighbor];
+      // Text, paragraph ideas and saved marks all feed the pre-built layout,
+      // so fetch them together and let the builder measure the bubbles once.
+      await Future.wait<void>([
+        _quietly(_chapterText(chapter).then((_) {})),
+        _prefetchChapterIdeas(chapter, generation),
+        _prefetchChapterUnderlines(chapter, generation),
+      ]);
+    }
+    // Text is in memory now; measure the next chapter's layout in slices so
+    // switching to it does not do the whole chapter in one frame.
+    unawaited(_scheduleLayoutPrebuildAround(index, generation));
+  }
+
+  /// Awaits [future] and swallows failures: neighbour prefetching is
+  /// opportunistic and the foreground load reports its own errors.
+  Future<void> _quietly(Future<void> future) async {
+    try {
+      await future;
+    } catch (_) {
+      // Intentionally ignored.
+    }
+  }
+
+  /// Fetches paragraph ideas for a neighbour chapter so the sliced pre-build
+  /// measures the paragraph bubbles in the same pass. Mirrors [_loadIdeas]'s
+  /// availability guards; failures stay silent because ideas are decoration.
+  Future<void> _prefetchChapterIdeas(Chapter chapter, int generation) async {
+    // Joined scrolling loads adjacent ideas itself; do not fetch twice.
+    if (_joined) return;
+    if (!_paragraphCommentsEnabled) return;
+    if (widget.localOnly) return;
+    final loader = widget.ideasLoader;
+    if (loader == null && !_usesCore) return;
+    if (loader == null && widget.chapterCache != null) return;
+    try {
+      final ideas = await (loader ?? _defaultIdeas)(
+        chapter.itemId,
+      ).timeout(const Duration(seconds: 2));
+      if (!mounted || generation != _chapterPrefetchGeneration) return;
+      if (!_paragraphCommentsEnabled) return;
+      final cacheKey = '${widget.bookId}\u0000${chapter.itemId}';
+      final previous = _ideasCache[cacheKey];
+      if (previous?.version == chapter.version &&
+          _sameChapterIdeas(previous!.ideas, ideas)) {
+        return;
+      }
+      _ideasCache[cacheKey] = (version: chapter.version, ideas: ideas);
+      while (_ideasCache.length > 12) {
+        _ideasCache.remove(_ideasCache.keys.first);
+      }
+    } catch (_) {
+      // Decoration only; the on-screen load reports its own result.
+    }
+  }
+
+  /// Fetches saved underline marks for a neighbour chapter so the pre-build
+  /// includes them. Without this the first visit applies them after the
+  /// boundary animation, which re-measures the whole chapter.
+  Future<void> _prefetchChapterUnderlines(
+    Chapter chapter,
+    int generation,
+  ) async {
+    // Joined scrolling loads adjacent marks itself; do not fetch twice.
+    if (_joined) return;
+    if (widget.underlineStore == null && !ReaderUnderlineStore.hiveReady) {
+      return;
+    }
+    final store = widget.underlineStore ?? ReaderUnderlineStore.instance;
+    try {
+      final saved = await store.load(widget.bookId, chapter.itemId);
+      final ranges = await store.loadRanges(widget.bookId, chapter.itemId);
+      if (!mounted || generation != _chapterPrefetchGeneration) return;
+      final ids = {for (final entry in saved.values) entry.id};
+      final paragraphColors = {
+        for (final entry in saved.values)
+          if (entry.color != null) entry.id: entry.color!,
+      };
+      final cacheKey = '${widget.bookId}\u0000${chapter.itemId}';
+      final previous = _underlineCache[cacheKey];
+      final unchanged =
+          previous?.version == chapter.version &&
+          setEquals(previous!.ids, ids) &&
+          mapEquals(previous.paragraphColors, paragraphColors) &&
+          _sameRangeUnderlines(previous.ranges, ranges);
+      if (unchanged) return;
+      _underlineCache[cacheKey] = (
+        version: chapter.version,
+        ids: ids,
+        paragraphColors: paragraphColors,
+        ranges: ranges,
+      );
+      while (_underlineCache.length > 12) {
+        _underlineCache.remove(_underlineCache.keys.first);
+      }
+    } catch (_) {
+      // Marks are decoration; the on-screen load retries when opened.
+    }
+  }
+
+  String _replacementSignature(TextReplacementResult? result) {
+    if (result == null) return 'null';
+    final out = StringBuffer()
+      ..write(result.displayTitle ?? '')
+      ..write('\u0000');
+    for (final block in result.source.blocks) {
+      out
+        ..write('\u0001')
+        ..write(block.readerText);
+    }
+    for (final block in result.content.blocks) {
+      out
+        ..write('\u0002')
+        ..write(block.readerText);
+    }
+    return out.toString();
+  }
+
+  /// Replacement for a chapter that is not the one on screen: the same
+  /// pipeline as [_replaceContent] without touching the live AI view.
+  Future<TextReplacementResult> _replaceContentQuiet(
+    Chapter chapter,
+    ChapterContent content,
+  ) async {
+    await _replacementStore.load();
+    final controller = AiReadingController.instance;
+    while (true) {
+      final storedSnapshot = _replacementStore.snapshot;
+      final snapshot =
+          ReaderStyleStore.instance
+              .book(widget.bookId)
+              .flag('useReplaceRule', true)
+          ? storedSnapshot
+          : TextReplacementSnapshot(
+              enabled: false,
+              rules: storedSnapshot.rules,
+              revision: storedSnapshot.revision,
+            );
+      final view = await controller.viewFor(
+        bookId: widget.bookId,
+        chapterId: chapter.itemId,
+        chapterTitle: chapter.title,
+        content: content,
+        customSnapshot: snapshot,
+        replacementEngine: widget.replacementEngine,
+        replacementContext: _replacementContext,
+      );
+      if (snapshot.revision != _replacementStore.snapshot.revision) continue;
+      return ReaderContentConfig.transformReplacement(
+        view.composition.replacement,
+        ReaderStyleStore.instance.book(widget.bookId),
+      );
+    }
+  }
+
+  /// Queues both neighbours of [index] for a sliced layout pre-build.
+  /// The next chapter goes first: it is the direction most readers take, and
+  /// going back one chapter must hit the cache as well.
+  /// Drops sliced pre-build work that no longer belongs to a neighbour of the
+  /// chapter now on screen. Work for the chapters on either side survives a
+  /// chapter switch instead of being discarded and started over.
+  void _prunePrebuildForCurrentChapter() {
+    if (_nativeEpub) return;
+    final count = _preferences.neighborChapterPrefetchCount;
+    bool isNeighbour(String chapterId) {
+      if (count <= 0) return false;
+      final first = (_index - count).clamp(0, _chapters.length - 1);
+      final last = (_index + count).clamp(0, _chapters.length - 1);
+      for (var i = first; i <= last; i++) {
+        if (i != _index && _chapters[i].itemId == chapterId) return true;
+      }
+      return false;
+    }
+
+    final job = _preparedLayoutJob;
+    if (job != null && !isNeighbour(job.chapterId)) {
+      _preparedLayoutJob = null;
+    }
+    _layoutPrebuildQueue.removeWhere((chapter) => !isNeighbour(chapter.itemId));
+  }
+
+  Future<void> _scheduleLayoutPrebuildAround(int index, int generation) async {
+    if (_nativeEpub) return;
+    // The spec of the chapter that just finished loading is usually available
+    // already; only wait for a frame when it is not.
+    var spec = _chapterLayout?.spec;
+    if (spec == null) {
+      await SchedulerBinding.instance.endOfFrame;
+      if (!mounted || generation != _chapterPrefetchGeneration) return;
+      spec = _chapterLayout?.spec;
+    }
+    if (spec == null) return;
+    final bubblesVisible = _preferences.showParagraphBubbles;
+    for (final candidate in <int>[index + 1, index - 1]) {
+      if (candidate < 0 || candidate >= _chapters.length) continue;
+      final chapter = _chapters[candidate];
+      final key = _preparedLayoutKey(chapter, spec, bubblesVisible);
+      if (_preparedLayouts.containsKey(key)) continue;
+      if (_preparedLayoutJob?.key == key) continue;
+      if (_layoutPrebuildQueue.any(
+        (queued) => queued.itemId == chapter.itemId,
+      )) {
+        continue;
+      }
+      _layoutPrebuildQueue.add(chapter);
+    }
+    _schedulePreparedLayoutPump();
+  }
+
+  Future<void> _startLayoutPrebuild(Chapter chapter) async {
+    if (!mounted || _nativeEpub) return;
+    final spec = _chapterLayout?.spec;
+    if (spec == null) return;
+    final bubblesVisible = _preferences.showParagraphBubbles;
+    final key = _preparedLayoutKey(chapter, spec, bubblesVisible);
+    if (_preparedLayouts.containsKey(key)) return;
+    String text;
+    try {
+      final loaded = await _chapterText(chapter);
+      if (!mounted) return;
+      text =
+          _editedChapterText(chapter.itemId) ??
+          _chapterCache[chapter.itemId] ??
+          loaded.text;
+    } catch (_) {
+      return;
+    }
+    final content = _parsedChapterBody(chapter, text);
+    TextReplacementResult replacement;
+    try {
+      replacement = await _replaceContentQuiet(chapter, content);
+    } catch (_) {
+      return;
+    }
+    if (!mounted || _preparedLayoutJob != null) return;
+    // A viewport/font change while the text was loading invalidates the spec.
+    // The 段评 switch may also have flipped while this pre-build was waiting.
+    if (_chapterLayout?.spec != spec ||
+        _preferences.showParagraphBubbles != bubblesVisible) {
+      return;
+    }
+    final cacheKey = '${widget.bookId}\u0000${chapter.itemId}';
+    final cachedIdeas = bubblesVisible ? _ideasCache[cacheKey] : null;
+    final ideas = cachedIdeas?.version == chapter.version
+        ? cachedIdeas!.ideas
+        : ChapterIdeas.empty;
+    final cachedUnderlines = _underlineCache[cacheKey];
+    final underlines = cachedUnderlines?.version == chapter.version
+        ? cachedUnderlines
+        : null;
+    final builder = ReaderChapterLayoutBuilder(
+      title: chapter.title,
+      content: content,
+      replacement: replacement,
+      spec: spec,
+      inlineImages: _readerSceneImages(chapter.itemId),
+      inlineImageHeight: _readerSceneHeight,
+      illustrationScope: _illustrationScopeFor(chapter),
+      paragraphBubbles: bubblesVisible ? ideas.bubbleCounts : const {},
+      paragraphBubbleVariants: bubblesVisible ? ideas.bubbleVariants : const {},
+      underlinedParagraphs: underlines?.ids ?? const {},
+      paragraphUnderlineColors: {
+        for (final entry
+            in (underlines?.paragraphColors ?? const <int, int>{}).entries)
+          entry.key: Color(entry.value),
+      },
+      defaultParagraphUnderlineColor: _effectivePreset.selectionUnderlineColor,
+      bubbleBuilder: bubblesVisible
+          ? (paraIndex, count, variant) => _buildParagraphBubble(
+              paraIndex,
+              count,
+              variant,
+              sourceChapter: chapter,
+              sourceIdeas: ideas,
+            )
+          : null,
     );
+    _preparedLayoutJob = _PreparedLayoutJob(
+      key: key,
+      chapterId: chapter.itemId,
+      version: chapter.version,
+      spec: spec,
+      bubblesVisible: bubblesVisible,
+      contentText: text,
+      replacement: replacement,
+      replacementSignature: _replacementSignature(replacement),
+      ideas: ideas,
+      underlines: underlines?.ids ?? const {},
+      paragraphUnderlineColors: underlines?.paragraphColors ?? const {},
+      builder: builder,
+    );
+  }
+
+  String _preparedLayoutKey(
+    Chapter chapter,
+    ReaderLayoutSpec spec,
+    bool bubblesVisible,
+  ) =>
+      '${chapter.itemId}@${chapter.version}@${spec.hashCode}@$bubblesVisible@$_readerSceneRevision';
+
+  void _schedulePreparedLayoutPump({bool requestFrame = true}) {
+    if (_preparedLayoutJob == null && _layoutPrebuildQueue.isEmpty) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _pumpPreparedLayout());
+    // A post-frame callback only runs when a frame is produced; an idle reader
+    // page would otherwise never advance the sliced pre-build. Callers waiting
+    // for an async prerequisite pass requestFrame: false — that prerequisite
+    // requests the next frame when it completes.
+    if (requestFrame) WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _pumpPreparedLayout() {
+    if (!mounted || _nativeEpub) {
+      _preparedLayoutJob = null;
+      _layoutPrebuildQueue.clear();
+      return;
+    }
+    final blocking =
+        _loading ||
+        !_progressReady ||
+        _changingChapter ||
+        _chapterTurnRequest != null ||
+        !_routeCurrent;
+    if (blocking) {
+      // Something else is driving frames (loading, turn animation, another
+      // route); do not request extra ones while waiting.
+      _schedulePreparedLayoutPump(requestFrame: false);
+      return;
+    }
+    // A page-turn animation still owns most of the frame budget, but the
+    // pre-build may keep advancing in small steps instead of stopping.
+    final turning = _pagedKey.currentState?.isTurning ?? false;
+    final job = _preparedLayoutJob;
+    if (job == null) {
+      if (_layoutPrebuildQueue.isEmpty) return;
+      if (!_prebuildStarting) {
+        _prebuildStarting = true;
+        final chapter = _layoutPrebuildQueue.removeAt(0);
+        unawaited(
+          _startLayoutPrebuild(chapter).whenComplete(() {
+            _prebuildStarting = false;
+            _schedulePreparedLayoutPump();
+          }),
+        );
+      }
+      // The start awaits text and replacement; no frames are needed meanwhile.
+      return;
+    }
+    final watch = Stopwatch()..start();
+    final budgetMs = turning ? 2 : 5;
+    final maxElements = turning ? 2 : 6;
+    while (!job.builder.isDone && watch.elapsedMilliseconds < budgetMs) {
+      job.builder.step(maxElements: maxElements);
+    }
+    if (job.builder.isDone) {
+      _preparedLayoutJob = null;
+      _preparedLayouts[job.key] = _PreparedChapterLayout.fromJob(
+        job,
+        job.builder.result!,
+      );
+      while (_preparedLayouts.length > 3) {
+        _preparedLayouts.remove(_preparedLayouts.keys.first);
+      }
+      _schedulePreparedLayoutPump();
+      return;
+    }
+    _schedulePreparedLayoutPump();
   }
 }

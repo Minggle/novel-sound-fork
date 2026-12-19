@@ -498,9 +498,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         'nativeTimestampMs': DateTime.now().millisecondsSinceEpoch,
       }),
     );
-    _loadTrace?.setAppActive(playbackAppIsActive(state));
+    _loadTrace?.setAppActive(_playbackActive(state));
     _syncWatchClock();
-    if (playbackAppIsActive(state)) {
+    if (_playbackActive(state)) {
       _resumePendingAutoplay();
     } else {
       unawaited(_persistProgress());
@@ -551,7 +551,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   bool get _appActive {
     final state = WidgetsBinding.instance.lifecycleState;
-    return playbackAppIsActive(state);
+    return _playbackActive(state);
   }
 
   void _resumePendingAutoplay() {
@@ -1284,7 +1284,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   void _syncWatchClock() {
     final state = WidgetsBinding.instance.lifecycleState;
-    final active = playbackAppIsActive(state);
+    final active = _playbackActive(state);
     if (active &&
         !_switchingSeries &&
         _hasDisplayed &&

@@ -38,7 +38,7 @@ class _ClassicTabButton extends StatelessWidget {
 
   /// The reserved width of the tab.
   ///
-  /// A tab label is 18sp when selected and 15sp otherwise. Without a
+  /// A tab label is 16sp when selected and 14sp otherwise. Without a
   /// reserved width the tab would change width the moment the selection
   /// moves, the whole row would shift under the finger, and the tabs would
   /// visibly jump on every swipe. The label is centred inside the reserved
@@ -57,7 +57,7 @@ class _ClassicTabButton extends StatelessWidget {
         child: Padding(
           // 上下 2 → 1、标签与下划线间距 5 → 4（issue #478）：只削掉浮量，
           // 下划线仍占固定 3dp，滑动时的高度基准不变。
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+          padding: const EdgeInsets.symmetric(horizontal: 1, vertical: 1),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -67,7 +67,7 @@ class _ClassicTabButton extends StatelessWidget {
                 child: Text(
                   label,
                   style: TextStyle(
-                    fontSize: selected ? 18 : 15,
+                    fontSize: selected ? 16 : 14,
                     fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                     letterSpacing: -.3,
                     color: selected ? palette.ink : palette.muted,
@@ -182,18 +182,26 @@ class _ClassicLayoutPicker extends StatelessWidget {
         Navigator.of(context).overlay!.context.findRenderObject()! as RenderBox;
     final rect =
         anchor.localToGlobal(Offset.zero, ancestor: overlay) & anchor.size;
-    final labelStyle = TextStyle(fontSize: 14, color: palette.ink);
+    final measureStyle = TextStyle(
+      fontSize: 14,
+      fontWeight: FontWeight.w600,
+      color: palette.ink,
+    );
     final labelPainter = TextPainter(
       text: TextSpan(
         text: labelOf(BookshelfLayout.doubleColumn),
-        style: labelStyle,
+        style: measureStyle,
       ),
       textDirection: Directionality.of(context),
       textScaler: MediaQuery.textScalerOf(context),
     )..layout();
-    // Padding + check lane + gap + icon lane + gap; labels are all two glyphs.
-    final menuWidth = 24 + 18 + 8 + 16 + 10 + labelPainter.width + 16;
+    // Item padding (6*2) + pill padding (10*2) + icon (16) + gap (10)
+    // + label + gap (12) + trailing check (16) + kerning buffer (4).
+    final menuWidth = 12 + 20 + 16 + 10 + labelPainter.width + 12 + 16 + 4;
     labelPainter.dispose();
+    final selectedBg = palette.eink
+        ? Colors.transparent
+        : palette.accentFill.withValues(alpha: palette.dark ? .16 : .10);
     final selected = await showMenu<BookshelfLayout>(
       context: context,
       position: RelativeRect.fromSize(rect, overlay.size),
@@ -211,26 +219,64 @@ class _ClassicLayoutPicker extends StatelessWidget {
             key: Key('shelf-layout-${layout.segmentKey}'),
             value: layout,
             height: 44,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
             child: Semantics(
               selected: layout == current,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SizedBox(
-                    width: 18,
-                    child: layout == current
-                        ? Icon(Icons.check, size: 18, color: palette.ink)
-                        : null,
-                  ),
-                  const SizedBox(width: 8),
-                  SizedBox(
-                    width: 16,
-                    child: Icon(layout.menuIcon, size: 16, color: palette.ink),
-                  ),
-                  const SizedBox(width: 10),
-                  Flexible(child: Text(labelOf(layout), style: labelStyle)),
-                ],
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 40),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: layout == current ? selectedBg : Colors.transparent,
+                  borderRadius: BorderRadius.circular(10),
+                  border: layout == current && palette.eink
+                      ? Border.all(color: palette.ink, width: 1)
+                      : null,
+                ),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 16,
+                      child: Icon(
+                        layout.menuIcon,
+                        size: 16,
+                        color: layout == current
+                            ? palette.accentText
+                            : palette.ink,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        labelOf(layout),
+                        maxLines: 1,
+                        softWrap: false,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: layout == current
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          color: layout == current
+                              ? palette.accentText
+                              : palette.ink,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    SizedBox(
+                      width: 16,
+                      child: layout == current
+                          ? Icon(
+                              Icons.check,
+                              size: 16,
+                              color: palette.accentText,
+                            )
+                          : null,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -246,27 +292,7 @@ class _ClassicLayoutPicker extends StatelessWidget {
       key: const Key('shelf-layout-picker'),
       palette: palette,
       onTap: () => unawaited(_showLayouts(context)),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            current.menuIcon,
-            size: ShelfTokens.iconInline,
-            color: palette.muted,
-          ),
-          const SizedBox(width: 5),
-          Text(
-            labelOf(current),
-            style: TextStyle(
-              fontSize: ShelfTokens.subtitle,
-              fontWeight: FontWeight.w500,
-              color: palette.ink,
-            ),
-          ),
-          const SizedBox(width: 2),
-          Icon(LucideIcons.chevron_down, size: 13, color: palette.muted),
-        ],
-      ),
+      child: Icon(current.menuIcon, size: 17, color: palette.muted),
     ),
   );
 }
@@ -281,6 +307,7 @@ class _ClassicGroupChip extends StatelessWidget {
     required this.active,
     required this.palette,
     required this.onTap,
+    this.count,
     this.showChevron = false,
   });
 
@@ -288,6 +315,7 @@ class _ClassicGroupChip extends StatelessWidget {
   final bool active;
   final HomePalette palette;
   final VoidCallback onTap;
+  final int? count;
 
   final bool showChevron;
 
@@ -328,6 +356,19 @@ class _ClassicGroupChip extends StatelessWidget {
                   ),
                 ),
               ),
+              if (count != null) ...[
+                const SizedBox(width: 4),
+                Text(
+                  '$count',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w500,
+                    color: accent
+                        ? HomePalette.accentOf(context)
+                        : palette.muted,
+                  ),
+                ),
+              ],
               if (showChevron) ...[
                 const SizedBox(width: 2),
                 Icon(

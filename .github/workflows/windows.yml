@@ -92,6 +92,8 @@ jobs:
         shell: pwsh
         run: |
           $testFiles = @(
+            'test/about_page_test.dart', 'test/about_version_test.dart',
+            'test/windows_update_check_test.dart',
             'test/desktop_detail_layout_test.dart', 'test/desktop_platform_test.dart',
             'test/desktop_video_layout_test.dart', 'test/player_page_test.dart',
             'test/drama_download_store_test.dart', 'test/player_connectivity_fallback_test.dart',
@@ -164,6 +166,7 @@ jobs:
           flutter build windows --release --target lib/main.dart
           --dart-define="FQAPP_BUILD_CHANNEL=$env:FQAPP_BUILD_CHANNEL"
           --dart-define="FQAPP_BUILD_SHA=$env:GITHUB_SHA"
+          --dart-define="FQAPP_BUILD_REPOSITORY=$env:GITHUB_REPOSITORY"
       - name: Verify Windows core proxy over real FFI
         shell: pwsh
         run: ./scripts/run_rust_host_tests.ps1
@@ -271,7 +274,7 @@ jobs:
           Get-FileHash fqapp-windows-x64-preview.zip -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fqapp-windows-x64-preview
+          name: novel-sound-windows-x64-preview
           retention-days: 14
           path: |
             fqapp-windows-x64-preview.zip

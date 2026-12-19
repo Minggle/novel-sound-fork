@@ -324,7 +324,9 @@ void main() {
       await pumpReaderAndSettle(tester);
       final saved = Map<String, dynamic>.of(store.entry!);
       await _swipe(tester, -1);
-      expect(find.textContaining('上一章暂时不可用'), findsOneWidget);
+      expect(find.text(_chapters.first.title).hitTestable(), findsOneWidget);
+      expect(find.text('加载失败，请稍后重试').hitTestable(), findsOneWidget);
+      expect(find.textContaining('上一章暂时不可用'), findsNothing);
       expect(store.entry?['chapterId'], saved['chapterId']);
       expect(store.entry?['textOffset'], saved['textOffset']);
       failPrevious = false;

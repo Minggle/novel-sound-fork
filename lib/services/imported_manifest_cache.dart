@@ -97,6 +97,10 @@ ImportedBook? _importedBookFromManifest(
 
   final rawSourceFile = optionalString('sourceFile');
   final sourceFile = rawSourceFile == 'source.txt' ? rawSourceFile : null;
+  final rawOriginalSourceFile = optionalString('originalSourceFile');
+  final originalSourceFile = rawOriginalSourceFile == 'original.txt'
+      ? rawOriginalSourceFile
+      : null;
   final rawLen = raw['sourceByteLength'];
   return ImportedBook._(
     id: expectedId,
@@ -109,6 +113,7 @@ ImportedBook? _importedBookFromManifest(
     directory: directory,
     coverFile: coverFile,
     sourceFile: sourceFile,
+    originalSourceFile: originalSourceFile,
     tocRuleId: optionalString('tocRuleId'),
     tocRuleName: optionalString('tocRuleName'),
     tocRulePattern: optionalString('tocRulePattern'),

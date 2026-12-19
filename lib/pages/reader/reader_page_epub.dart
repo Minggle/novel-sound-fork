@@ -68,6 +68,7 @@ extension _ReaderPageEpub on _ReaderPageState {
       _epubRenderError = null;
       _epubPreparedWindow = null;
       _epubProjectionLayout = null;
+      _epubWindowShape = '';
       _epubPreparedChapters.clear();
       ++_epubWindowGeneration;
       _chapterLayout = null;
@@ -79,6 +80,7 @@ extension _ReaderPageEpub on _ReaderPageState {
     _epubRenderError = null;
     _epubPreparedChapters.clear();
     _epubProjectionLayout = null;
+    _epubWindowShape = '';
   });
 
   Future<ReaderEpubProjection> _projectEpub(
@@ -123,6 +125,10 @@ extension _ReaderPageEpub on _ReaderPageState {
       layout,
       ideas: _ideas,
       underlines: _underlines,
+      paragraphUnderlineColors: {
+        for (final entry in _paragraphUnderlineColors.entries)
+          entry.key: Color(entry.value),
+      },
       rangeUnderlines: _rangeUnderlines,
       displayRevision: _aiRevision,
       sceneRevision: _readerSceneRevision,
@@ -205,6 +211,7 @@ extension _ReaderPageEpub on _ReaderPageState {
 
   Map<String, dynamic> _epubProjectionData(
     _ReaderEpubPreparedChapter prepared,
+    ReaderLayoutSpec visualSpec,
   ) {
     final layout = prepared.chapter.layout;
     return {
@@ -215,7 +222,7 @@ extension _ReaderPageEpub on _ReaderPageState {
             () {
               final count = block.bubbleCount!;
               final metrics = ReaderBubbleMetrics.forFontSize(
-                layout.spec.textScaler.scale(layout.spec.bodyStyle.fontSize!),
+                visualSpec.textScaler.scale(visualSpec.bodyStyle.fontSize!),
                 variant: block.bubbleVariant ?? ParagraphBubbleVariant.plain,
               ).forCount(count).configured();
               return {
@@ -238,7 +245,7 @@ extension _ReaderPageEpub on _ReaderPageState {
                 'color': _epubColor(
                   readerParagraphBubbleColor(
                     _effectivePreset,
-                    textColor: layout.spec.bodyStyle.color,
+                    textColor: visualSpec.bodyStyle.color,
                   ),
                 ),
               };
@@ -250,18 +257,20 @@ extension _ReaderPageEpub on _ReaderPageState {
   List<Map<String, dynamic>> _epubDecorations(
     ReaderChapterLayout layout, {
     JoinedReaderChapter? chapter,
+    ReaderLayoutSpec? visualSpec,
   }) {
+    final decorationSpec = visualSpec ?? layout.spec;
     final ranges = <Map<String, dynamic>>[];
     for (final block in layout.blocks.where((item) => !item.isImage)) {
       void resolve(String text, int offset, int sourceStart) {
         for (final decoration in resolveReaderRuleDecorations(
           text,
-          layout.spec.preferences,
+          decorationSpec.preferences,
           title: block.isTitle,
           sourceStart: sourceStart,
           documentText: block.documentText,
           assetUrlResolver: (path) => _epubMediaUrl(Uri.file(path).toString()),
-          scale: layout.spec.textScaler.scale(1),
+          scale: decorationSpec.textScaler.scale(1),
         )) {
           ranges.add({
             ...decoration,
@@ -315,7 +324,9 @@ extension _ReaderPageEpub on _ReaderPageState {
         add(
           mark.start,
           mark.end,
-          _effectivePreset.selectionUnderlineColor,
+          mark.payload == null && mark.color != null
+              ? Color(mark.color!)
+              : _effectivePreset.selectionUnderlineColor,
           underline: true,
           dashed: mark.dashed,
           deletion: mark.deletion,
@@ -327,7 +338,9 @@ extension _ReaderPageEpub on _ReaderPageState {
         add(
           layout.displayOffsetForSource(mark.start),
           layout.displayOffsetForSource(mark.end, bias: TextBoundaryBias.end),
-          _effectivePreset.selectionUnderlineColor,
+          mark.payload == null && mark.color != null
+              ? Color(mark.color!)
+              : _effectivePreset.selectionUnderlineColor,
           underline: true,
           dashed: mark.dashed,
           type: 'underline',
@@ -335,12 +348,11 @@ extension _ReaderPageEpub on _ReaderPageState {
       }
     }
     for (final block in layout.blocks) {
-      if (block.textId != null &&
-          (chapter?.underlines ?? _underlines).contains(block.textId)) {
+      if (block.textId != null && block.underlined) {
         add(
           block.start,
           block.end,
-          _effectivePreset.selectionUnderlineColor,
+          block.underlineColor ?? _effectivePreset.selectionUnderlineColor,
           underline: true,
           type: 'paragraph',
         );
@@ -364,6 +376,15 @@ extension _ReaderPageEpub on _ReaderPageState {
         location.end,
         _effectivePreset.selectionAccentColor,
         type: 'location',
+      );
+    }
+    final search = active ? _searchHighlight : null;
+    if (search != null) {
+      add(
+        search.start,
+        search.end,
+        _effectivePreset.selectionAccentColor,
+        type: 'search',
       );
     }
     if (_preferences.dialogueHighlight) {
@@ -390,8 +411,16 @@ extension _ReaderPageEpub on _ReaderPageState {
     EdgeInsets padding, {
     bool hold = false,
   }) {
-    if (!hold && !identical(_epubProjectionLayout, layout)) {
+    final firstWindowIndex = _joined ? math.max(0, _index - 1) : _index;
+    final lastWindowIndex = _joined
+        ? math.min(_chapters.length - 1, _index + 1)
+        : _index;
+    final windowShape = '$firstWindowIndex:$lastWindowIndex:${_joined ? 1 : 0}';
+    if (!hold &&
+        (!identical(_epubProjectionLayout, layout) ||
+            _epubWindowShape != windowShape)) {
       _epubProjectionLayout = layout;
+      _epubWindowShape = windowShape;
       _epubWindowFuture = _prepareEpubWindow(layout, ++_epubWindowGeneration);
     }
     final future = _epubWindowFuture!;
@@ -447,6 +476,7 @@ extension _ReaderPageEpub on _ReaderPageState {
         return LayoutBuilder(
           builder: (context, constraints) {
             _epubViewport = constraints.biggest;
+            final visualSpec = _readerLayoutSpec(constraints);
             return Stack(
               key: _selectionOverlayKey,
               fit: StackFit.expand,
@@ -465,10 +495,8 @@ extension _ReaderPageEpub on _ReaderPageState {
                       docKey: prepared.docKey,
                       contentRevision: prepared.revision,
                       preparedHtml: projection.html,
-                      projection: _epubProjectionData(prepared),
-                      privateAssets: _epubPrivateAssets(
-                        surfaceLayout.spec.preferences,
-                      ),
+                      projection: _epubProjectionData(prepared, visualSpec),
+                      privateAssets: _epubPrivateAssets(visualSpec.preferences),
                       windowDocuments: _joined
                           ? [
                               for (final item in window.chapters)
@@ -478,12 +506,16 @@ extension _ReaderPageEpub on _ReaderPageState {
                                   'docKey': item.docKey,
                                   'contentRevision': item.revision,
                                   'html': item.projection.html,
-                                  'projection': _epubProjectionData(item),
+                                  'projection': _epubProjectionData(
+                                    item,
+                                    visualSpec,
+                                  ),
                                   'sourceLength': item.projection
                                       .toJson()['sourceLength'],
                                   'decorations': _epubDecorations(
                                     item.chapter.layout,
                                     chapter: item.chapter,
+                                    visualSpec: visualSpec,
                                   ),
                                 },
                             ]
@@ -504,21 +536,19 @@ extension _ReaderPageEpub on _ReaderPageState {
                       ),
                       features: _epubFeatures,
                       layoutOptions: {
-                        'fontSize': surfaceLayout.spec.textScaler.scale(
-                          surfaceLayout.spec.bodyStyle.fontSize!,
+                        'fontSize': visualSpec.textScaler.scale(
+                          visualSpec.bodyStyle.fontSize!,
                         ),
-                        'titleSize': surfaceLayout.spec.textScaler.scale(
-                          surfaceLayout.spec.titleStyle.fontSize!,
+                        'titleSize': visualSpec.textScaler.scale(
+                          visualSpec.titleStyle.fontSize!,
                         ),
-                        'letterSpacing': surfaceLayout.spec.textScaler.scale(
-                          surfaceLayout.spec.bodyStyle.letterSpacing ?? 0,
+                        'letterSpacing': visualSpec.textScaler.scale(
+                          visualSpec.bodyStyle.letterSpacing ?? 0,
                         ),
-                        'titleLetterSpacing': surfaceLayout.spec.textScaler
-                            .scale(
-                              surfaceLayout.spec.titleStyle.letterSpacing ?? 0,
-                            ),
-                        'paragraphSpacingPx':
-                            surfaceLayout.spec.paragraphSpacing,
+                        'titleLetterSpacing': visualSpec.textScaler.scale(
+                          visualSpec.titleStyle.letterSpacing ?? 0,
+                        ),
+                        'paragraphSpacingPx': visualSpec.paragraphSpacing,
                         'doubleTap': _doubleTapArmed,
                         'pageTouchSlop': _menuSettings.integer('pageTouchSlop'),
                         'pageTouchClick': _menuSettings.integer(
@@ -532,6 +562,7 @@ extension _ReaderPageEpub on _ReaderPageState {
                       decorations: _epubDecorations(
                         surfaceLayout,
                         chapter: prepared.chapter,
+                        visualSpec: visualSpec,
                       ),
                       imageClick: _menuSettings.text('clickImgWay', '0') != '3',
                       onPosition: (_) {},
@@ -604,7 +635,18 @@ extension _ReaderPageEpub on _ReaderPageState {
       }
     });
     if (first) unawaited(_persistProgress(createHistory: true));
-    if (previous?.pageIndex != position.pageIndex) _recordEinkPageTurn();
+    if (_einkEpdActive && !first && previous != null) {
+      if (!_paged && _effectiveEinkRefreshMode != EinkRefreshMode.system) {
+        if (previous.scroll != position.scroll) {
+          _recordEinkScroll(
+            (position.scroll - previous.scroll).abs(),
+            position.viewportHeight,
+          );
+        }
+      } else if (previous.pageIndex != position.pageIndex) {
+        _recordEinkPageTurn();
+      }
+    }
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 500), () {
       if (!mounted) return;
@@ -799,16 +841,46 @@ extension _ReaderPageEpub on _ReaderPageState {
       _showMessage('本书中没有找到链接目标');
       return;
     }
-    final chapterId = _epubDocument!.sections[section].chapterId;
+    await _goToEpubSection(
+      _epubDocument!.sections[section].chapterId,
+      section,
+      uri.fragment,
+    );
+  }
+
+  Future<void> _openEpubNavigation(ReaderEpubNavigationNode entry) async {
+    final document = _epubDocument;
+    final section = entry.sectionIndex;
+    final chapterId = entry.chapterId;
+    if (document == null ||
+        section == null ||
+        section < 0 ||
+        section >= document.sections.length ||
+        chapterId == null) {
+      return;
+    }
+    await _goToEpubSection(chapterId, section, entry.fragment);
+  }
+
+  Future<void> _goToEpubSection(
+    String chapterId,
+    int section,
+    String? fragment,
+  ) async {
     final index = _chapters.indexWhere((item) => item.itemId == chapterId);
-    if (index < 0) return;
+    if (index < 0 || section < 0 || section >= _epubDocument!.sections.length) {
+      return;
+    }
     if (index != _index) await _jumpToChapter(index);
     await WidgetsBinding.instance.endOfFrame;
     if (!await _awaitEpubReady(chapterId)) return;
     try {
       await _epubController.command('goTo', {
         'section': section,
-        if (uri.fragment.isNotEmpty) 'fragment': uri.fragment else 'offset': 0,
+        if (fragment != null && fragment.isNotEmpty)
+          'fragment': fragment
+        else
+          'offset': 0,
       });
     } on PlatformException catch (error) {
       if (mounted) _showMessage('本书链接定位失败：${error.message}');

@@ -16,6 +16,7 @@ import 'reader_bookmark_store.dart';
 import 'reader_underline_store.dart';
 import 'shelf_group_store.dart';
 import 'shelf_store.dart';
+import 'text_replacement_engine.dart';
 import 'text_replacement_store.dart';
 
 /// Metadata for one local pre-restore / pre-sync rollback snapshot.
@@ -28,6 +29,7 @@ class BackupSnapshotMeta {
     required this.summary,
     required this.sha256Hex,
     required this.byteLength,
+    this.omittedDomains = const [],
   });
 
   final String id;
@@ -36,6 +38,7 @@ class BackupSnapshotMeta {
   final String summary;
   final String sha256Hex;
   final int byteLength;
+  final List<String> omittedDomains;
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -44,6 +47,7 @@ class BackupSnapshotMeta {
     'summary': summary,
     'sha256': sha256Hex,
     'byteLength': byteLength,
+    if (omittedDomains.isNotEmpty) 'omittedDomains': omittedDomains,
   };
 
   static BackupSnapshotMeta? fromJson(Object? raw) {
@@ -63,6 +67,10 @@ class BackupSnapshotMeta {
         byteLength is! int) {
       return null;
     }
+    final rawOmitted = raw['omittedDomains'];
+    final omitted = rawOmitted is List
+        ? List<String>.unmodifiable(rawOmitted.whereType<String>())
+        : const <String>[];
     return BackupSnapshotMeta(
       id: id,
       createdAt: DateTime.fromMillisecondsSinceEpoch(createdAt),
@@ -70,6 +78,7 @@ class BackupSnapshotMeta {
       summary: summary,
       sha256Hex: sha256Hex,
       byteLength: byteLength,
+      omittedDomains: omitted,
     );
   }
 }
@@ -80,12 +89,25 @@ class BackupSnapshotMeta {
 /// Captures full local library/shelf/stats/groups/marks/rules/themes/allowlisted
 /// settings (never credentials, tokens, passwords, or API keys).
 class BackupSnapshotStore {
-  BackupSnapshotStore({this.supportDirectoryProvider, this.maxSnapshots = 10});
+  BackupSnapshotStore({
+    this.supportDirectoryProvider,
+    this.maxSnapshots = 10,
+    this.preferencesProvider,
+    this.bookmarksReader,
+    this.underlinesReader,
+  });
 
   static final BackupSnapshotStore instance = BackupSnapshotStore();
 
   final Future<Directory> Function()? supportDirectoryProvider;
   final int maxSnapshots;
+  final Future<SharedPreferences> Function()? preferencesProvider;
+  final Future<List<ReaderBookmark>> Function()? bookmarksReader;
+  final Future<
+    ({List<ReaderUnderline> paragraphs, List<ReaderRangeUnderline> selections})
+  >
+  Function()?
+  underlinesReader;
   final ValueNotifier<int> changes = ValueNotifier<int>(0);
   Future<void>? _serial;
   static final _random = Random.secure();
@@ -127,21 +149,33 @@ class BackupSnapshotStore {
   Future<List<BackupSnapshotMeta>> _readIndex(Directory dir) async {
     final file = _indexFile(dir);
     if (!await file.exists()) return [];
+    final String content;
     try {
-      final raw = jsonDecode(await file.readAsString(encoding: utf8));
-      if (raw is! List) return [];
-      final items = <BackupSnapshotMeta>[];
-      for (final entry in raw) {
-        final meta = BackupSnapshotMeta.fromJson(entry);
-        if (meta != null && _idPattern.hasMatch(meta.id)) {
-          items.add(meta);
-        }
-      }
-      items.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      return items;
-    } catch (_) {
-      return [];
+      content = await file.readAsString(encoding: utf8);
+    } catch (error) {
+      throw FormatException('快照索引无法读取：$error');
     }
+    final Object? raw;
+    try {
+      raw = jsonDecode(content);
+    } catch (_) {
+      throw const FormatException('快照索引已损坏，无法读取历史快照列表');
+    }
+    if (raw is! List) {
+      throw const FormatException('快照索引格式无效，无法读取历史快照列表');
+    }
+    final items = <BackupSnapshotMeta>[];
+    for (final entry in raw) {
+      final meta = BackupSnapshotMeta.fromJson(entry);
+      if (meta != null && _idPattern.hasMatch(meta.id)) {
+        items.add(meta);
+      }
+    }
+    if (raw.isNotEmpty && items.isEmpty) {
+      throw const FormatException('快照索引内容已损坏，无法读取历史快照列表');
+    }
+    items.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    return items;
   }
 
   Future<void> _writeIndex(
@@ -171,10 +205,17 @@ class BackupSnapshotStore {
   });
 
   /// Captures a full-fidelity gzipped local snapshot and prunes beyond [maxSnapshots].
+  ///
+  /// Optional stores that are unready or unreadable are explicitly omitted
+  /// instead of recorded as empty collections so rollback never wipes live data
+  /// for unknown domains.
   Future<BackupSnapshotMeta> capture({
     required String reason,
   }) => _enqueue(() async {
     final dir = await _dir();
+    // Validate existing index before writing any payload so a corrupt index is
+    // never silently overwritten and existing snapshot files never lose pointers.
+    final existing = await _readIndex(dir);
     final library = LibraryStore.instance;
     final shelfStore = ShelfStore.instance;
     if (!library.isInitialized || !shelfStore.isReady) {
@@ -184,35 +225,88 @@ class BackupSnapshotStore {
     final readTimeDays = library.readTimeSnapshot();
     final readTimeKinds = library.readTimeKindSnapshot();
     final shelfRecords = shelfStore.records();
-    final groups = ShelfGroupStore.instance.isReady
-        ? ShelfGroupStore.instance.exportOrganization()
-        : const <String, dynamic>{};
 
-    var bookmarks = const <ReaderBookmark>[];
-    var paragraphs = const <ReaderUnderline>[];
-    var selections = const <ReaderRangeUnderline>[];
+    final omittedDomains = <String>[];
+    final omittedLabels = <String>[];
+
+    Map<String, dynamic>? groups;
+    if (ShelfGroupStore.instance.isReady) {
+      groups = ShelfGroupStore.instance.exportOrganization();
+    } else {
+      omittedDomains.add('groups');
+      omittedLabels.add('分组');
+    }
+
+    List<ReaderBookmark>? bookmarks;
     if (ReaderBookmarkStore.hiveReady) {
       try {
-        bookmarks = await ReaderBookmarkStore.instance.backupSnapshot();
-      } catch (_) {}
+        bookmarks =
+            await (bookmarksReader ??
+                ReaderBookmarkStore.instance.backupSnapshot)();
+      } catch (_) {
+        omittedDomains.add('bookmarks');
+        omittedLabels.add('书签');
+      }
+    } else {
+      omittedDomains.add('bookmarks');
+      omittedLabels.add('书签');
     }
+
+    List<ReaderUnderline>? paragraphs;
+    List<ReaderRangeUnderline>? selections;
     if (ReaderUnderlineStore.hiveReady) {
       try {
-        final underlines = await ReaderUnderlineStore.instance.backupSnapshot();
+        final underlines =
+            await (underlinesReader ??
+                ReaderUnderlineStore.instance.backupSnapshot)();
         paragraphs = underlines.paragraphs;
         selections = underlines.selections;
-      } catch (_) {}
+      } catch (_) {
+        omittedDomains.add('underlines');
+        omittedLabels.add('划线');
+      }
+    } else {
+      omittedDomains.add('underlines');
+      omittedLabels.add('划线');
     }
 
-    await TextReplacementStore.instance.load();
-    final replacements = TextReplacementsBackup(
-      enabled: TextReplacementStore.instance.snapshot.enabled,
-      rules: TextReplacementStore.instance.snapshot.rules,
-    );
+    TextReplacementsBackup? replacements;
+    try {
+      await TextReplacementStore.instance.load();
+      if (TextReplacementStore.instance.loadFailed) {
+        omittedDomains.add('textReplacements');
+        omittedLabels.add('替换规则');
+      } else {
+        replacements = TextReplacementsBackup(
+          enabled: TextReplacementStore.instance.snapshot.enabled,
+          rules: TextReplacementStore.instance.snapshot.rules,
+        );
+      }
+    } catch (_) {
+      omittedDomains.add('textReplacements');
+      omittedLabels.add('替换规则');
+    }
 
-    final sp = await SharedPreferences.getInstance();
-    final themes = PortableSettingsStore.captureTheme(sp);
-    final settings = PortableSettingsStore.captureSettings(sp);
+    ThemeBackup? themes;
+    PortableSettingsBackup? settings;
+    try {
+      final sp = await (preferencesProvider ?? SharedPreferences.getInstance)();
+      try {
+        themes = PortableSettingsStore.captureTheme(sp);
+      } catch (_) {
+        omittedDomains.add('themes');
+        omittedLabels.add('主题');
+      }
+      try {
+        settings = PortableSettingsStore.captureSettings(sp);
+      } catch (_) {
+        omittedDomains.add('settings');
+        omittedLabels.add('设置');
+      }
+    } catch (_) {
+      omittedDomains.addAll(const ['themes', 'settings']);
+      omittedLabels.addAll(const ['主题', '设置']);
+    }
 
     final now = DateTime.now();
     final id =
@@ -229,13 +323,17 @@ class BackupSnapshotStore {
       'watched': libSnap.watched,
       'readTimeDays': readTimeDays,
       'readTimeKinds': readTimeKinds,
-      'groups': groups,
-      'bookmarks': [for (final b in bookmarks) b.toMap()],
-      'paragraphs': [for (final p in paragraphs) p.toMap()],
-      'selections': [for (final s in selections) s.toMap()],
-      'textReplacements': replacements.toJson(),
-      'themes': themes.toJson(),
-      'settings': settings.toJson(),
+      'groups': ?groups,
+      if (bookmarks != null)
+        'bookmarks': [for (final b in bookmarks) b.toMap()],
+      if (paragraphs != null)
+        'paragraphs': [for (final p in paragraphs) p.toMap()],
+      if (selections != null)
+        'selections': [for (final s in selections) s.toMap()],
+      if (replacements != null) 'textReplacements': replacements.toJson(),
+      if (themes != null) 'themes': themes.toJson(),
+      if (settings != null) 'settings': settings.toJson(),
+      if (omittedDomains.isNotEmpty) 'omittedDomains': omittedDomains,
     };
 
     final jsonBytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
@@ -247,10 +345,15 @@ class BackupSnapshotStore {
     await tmp.writeAsBytes(compressed, flush: true);
     await tmp.rename(target.path);
 
+    final markCount =
+        (bookmarks?.length ?? 0) +
+        (paragraphs?.length ?? 0) +
+        (selections?.length ?? 0);
     final summary =
         '${shelfRecords.length} 收藏 · ${libSnap.history.length} 进度 · '
-        '${readTimeDays.length} 统计 · ${replacements.rules.length} 规则 · '
-        '${bookmarks.length + paragraphs.length + selections.length} 标记';
+        '${readTimeDays.length} 统计 · ${replacements?.rules.length ?? 0} 规则 · '
+        '$markCount 标记'
+        '${omittedLabels.isEmpty ? '' : ' · 未包含：${omittedLabels.join('、')}'}';
 
     final meta = BackupSnapshotMeta(
       id: id,
@@ -259,9 +362,9 @@ class BackupSnapshotStore {
       summary: summary,
       sha256Hex: digest,
       byteLength: compressed.length,
+      omittedDomains: List<String>.unmodifiable(omittedDomains),
     );
 
-    final existing = await _readIndex(dir);
     final next = [meta, ...existing];
     if (next.length > maxSnapshots) {
       final removed = next.sublist(maxSnapshots);
@@ -352,37 +455,72 @@ class BackupSnapshotStore {
       }
     }
 
-    final groups = decoded['groups'] is Map
+    final omitted =
+        (decoded['omittedDomains'] as List?)?.whereType<String>().toSet() ??
+        const <String>{};
+
+    final hasGroups = decoded['groups'] is Map && !omitted.contains('groups');
+    final groups = hasGroups
         ? Map<String, dynamic>.from(decoded['groups'] as Map)
         : const <String, dynamic>{};
 
-    final bookmarks = <ReaderBookmark>[
-      for (final raw in (decoded['bookmarks'] as List? ?? const []))
-        ?ReaderBookmark.fromMap(raw),
-    ];
-    final paragraphs = <ReaderUnderline>[
-      for (final raw in (decoded['paragraphs'] as List? ?? const []))
-        ?ReaderUnderline.fromMap(raw),
-    ];
-    final selections = <ReaderRangeUnderline>[
-      for (final raw in (decoded['selections'] as List? ?? const []))
-        ?ReaderRangeUnderline.fromMap(raw),
-    ];
+    final hasBookmarks =
+        decoded['bookmarks'] is List && !omitted.contains('bookmarks');
+    final bookmarks = hasBookmarks
+        ? <ReaderBookmark>[
+            for (final raw in decoded['bookmarks'] as List)
+              ?ReaderBookmark.fromMap(raw),
+          ]
+        : const <ReaderBookmark>[];
+    final hasUnderlines =
+        decoded['paragraphs'] is List &&
+        decoded['selections'] is List &&
+        !omitted.contains('underlines');
+    final paragraphs = hasUnderlines
+        ? <ReaderUnderline>[
+            for (final raw in decoded['paragraphs'] as List)
+              ?ReaderUnderline.fromMap(raw),
+          ]
+        : const <ReaderUnderline>[];
+    final selections = hasUnderlines
+        ? <ReaderRangeUnderline>[
+            for (final raw in decoded['selections'] as List)
+              ?ReaderRangeUnderline.fromMap(raw),
+          ]
+        : const <ReaderRangeUnderline>[];
 
-    final replacements = decoded['textReplacements'] != null
+    final hasReplacements =
+        decoded['textReplacements'] != null &&
+        !omitted.contains('textReplacements');
+    final replacements = hasReplacements
         ? TextReplacementsBackup.fromJson(decoded['textReplacements'])
         : const TextReplacementsBackup();
-    final themes = decoded['themes'] != null
+    final hasThemes = decoded['themes'] != null && !omitted.contains('themes');
+    final themes = hasThemes
         ? ThemeBackup.fromJson(decoded['themes'])
         : const ThemeBackup();
-    final settings = decoded['settings'] != null
+    final hasSettings =
+        decoded['settings'] != null && !omitted.contains('settings');
+    final settings = hasSettings
         ? PortableSettingsBackup.fromJson(
             decoded['settings'],
             allowlist: PortableSettingsStore.allowlist,
           )
         : const PortableSettingsBackup();
 
-    // Commit rollback across all local stores.
+    // Preflight core stores and optional payloads before committing rollback.
+    if (!LibraryStore.instance.isInitialized || !ShelfStore.instance.isReady) {
+      throw StateError('本机数据尚未初始化，无法回滚快照');
+    }
+    if (hasReplacements) {
+      await TextReplacementEngine.instance.validateRules(replacements.rules);
+    }
+    SharedPreferences? sp;
+    if (hasThemes || hasSettings) {
+      sp = await (preferencesProvider ?? SharedPreferences.getInstance)();
+    }
+
+    // Commit rollback only for domains that were actually captured cleanly.
     await ShelfStore.instance.replaceAllForRollback(shelf);
     await LibraryStore.instance.replaceAllForRollback(
       history: history,
@@ -390,23 +528,30 @@ class BackupSnapshotStore {
       readTimeDays: readTimeDays,
       readTimeKinds: readTimeKinds,
     );
-    if (ShelfGroupStore.instance.isReady) {
+    if (hasGroups && ShelfGroupStore.instance.isReady) {
       await ShelfGroupStore.instance.replaceOrganizationForRollback(groups);
     }
-    if (ReaderBookmarkStore.hiveReady) {
+    if (hasBookmarks && ReaderBookmarkStore.hiveReady) {
       await ReaderBookmarkStore.instance.replaceAllForRollback(bookmarks);
     }
-    if (ReaderUnderlineStore.hiveReady) {
+    if (hasUnderlines && ReaderUnderlineStore.hiveReady) {
       await ReaderUnderlineStore.instance.replaceAllForRollback(
         paragraphs: paragraphs,
         selections: selections,
       );
     }
-    await TextReplacementStore.instance.replaceForRollback(replacements);
-    final sp = await SharedPreferences.getInstance();
-    await PortableSettingsStore.applyTheme(sp, themes, replace: true);
-    await PortableSettingsStore.applySettings(sp, settings, replace: true);
-    await PortableSettingsStore.reloadAllInMemoryStores(sp);
+    if (hasReplacements) {
+      await TextReplacementStore.instance.replaceForRollback(replacements);
+    }
+    if (sp != null) {
+      if (hasThemes) {
+        await PortableSettingsStore.applyTheme(sp, themes, replace: true);
+      }
+      if (hasSettings) {
+        await PortableSettingsStore.applySettings(sp, settings, replace: true);
+      }
+      await PortableSettingsStore.reloadAllInMemoryStores(sp);
+    }
   });
 
   Future<void> delete(String snapshotId) => _enqueue(() async {

@@ -112,8 +112,146 @@ class ShelfStore {
     if (_openBox != null) return;
     final box = await Hive.openBox<dynamic>(boxName);
     await _migrateShuqiReaderEntries(box);
+    await _migrateDottedPluginEntries(box);
     _box = box;
     _revision.value++;
+  }
+
+  Future<void> _migrateDottedPluginEntries(Box<dynamic> box) async {
+    final additions = <String, dynamic>{};
+    final oldKeys = <dynamic>[];
+    for (final key in box.keys.toList(growable: false)) {
+      final rawValue = box.get(key);
+      if (key is! String || rawValue is! Map) continue;
+      final raw = Map<dynamic, dynamic>.from(rawValue);
+      final source = raw['source'];
+      final kind = raw['kind'];
+      final id = raw['id'];
+      if (source is! String ||
+          !source.contains('.') ||
+          !ShelfIdentity.isValidSource(source) ||
+          kind is! String ||
+          !ShelfIdentity.kinds.contains(kind) ||
+          id is! String ||
+          id.isEmpty) {
+        continue;
+      }
+
+      final seriesId = raw['seriesId'];
+      final contentId = seriesId is String && seriesId.isNotEmpty
+          ? seriesId
+          : id;
+      // Before dotted plugin IDs were accepted, these records were physically
+      // stored as Fanqie keys. Move only records whose old key proves that exact
+      // normalization path; unrelated or malformed records stay untouched.
+      if (key != keyFor(kind, contentId)) continue;
+      final target = keyFor(kind, contentId, source: source);
+      if (target == key) continue;
+
+      if (box.containsKey(target)) {
+        final canonicalValue = box.get(target);
+        if (canonicalValue is! Map ||
+            !_sameShelfIdentity(
+              canonicalValue,
+              target,
+              source: source,
+              kind: kind,
+              contentId: contentId,
+            )) {
+          // A conflicting physical record is ambiguous. Keep both originals;
+          // never delete or merge data solely because a key collides.
+          continue;
+        }
+        additions[target] = _mergePluginShelfRecords(
+          raw,
+          Map<dynamic, dynamic>.from(canonicalValue),
+          source,
+        );
+      } else {
+        additions[target] = raw;
+      }
+      oldKeys.add(key);
+    }
+
+    if (oldKeys.isEmpty) return;
+    if (additions.isNotEmpty) await box.putAll(additions);
+    // Flush the source-qualified copy before deleting any old physical key.
+    await box.flush();
+    await box.deleteAll(oldKeys);
+    await box.flush();
+  }
+
+  bool _sameShelfIdentity(
+    Map<dynamic, dynamic> raw,
+    String storageKey, {
+    required String source,
+    required String kind,
+    required String contentId,
+  }) {
+    final item = _itemFrom(raw, storageKey: storageKey);
+    if (item == null) return false;
+    final itemContentId = item.seriesId?.isNotEmpty == true
+        ? item.seriesId!
+        : item.id;
+    return item.source == source &&
+        item.kind == kind &&
+        itemContentId == contentId;
+  }
+
+  Map<dynamic, dynamic> _mergePluginShelfRecords(
+    Map<dynamic, dynamic> legacy,
+    Map<dynamic, dynamic> canonical,
+    String source,
+  ) {
+    final merged = <dynamic, dynamic>{...legacy, ...canonical};
+    final legacyEdited = _editedFields(legacy);
+    final canonicalEdited = _editedFields(canonical);
+    final allEdited = <String>{...legacyEdited, ...canonicalEdited};
+    for (final field in legacyEdited.difference(canonicalEdited)) {
+      if (legacy.containsKey(field)) {
+        merged[field] = legacy[field];
+      } else {
+        merged.remove(field);
+      }
+    }
+
+    final oldNote = legacy['note'];
+    final newNote = canonical['note'];
+    if (!canonicalEdited.contains('note') &&
+        oldNote is String &&
+        oldNote.isNotEmpty) {
+      if (newNote is! String || newNote.isEmpty) {
+        merged['note'] = oldNote;
+      } else if (newNote != oldNote) {
+        merged['note'] = '$oldNote\n$newNote';
+      }
+    }
+
+    final legacyPin = _pinnedAt(legacy);
+    final canonicalPin = _pinnedAt(canonical);
+    final pins = [?legacyPin, ?canonicalPin];
+    if (pins.isEmpty) {
+      merged.remove('pinnedAt');
+    } else {
+      merged['pinnedAt'] = pins.reduce((a, b) => a < b ? a : b);
+    }
+
+    final addedAt = [
+      if (_addedAt(legacy).millisecondsSinceEpoch > 0)
+        _addedAt(legacy).millisecondsSinceEpoch,
+      if (_addedAt(canonical).millisecondsSinceEpoch > 0)
+        _addedAt(canonical).millisecondsSinceEpoch,
+    ];
+    if (addedAt.isNotEmpty) {
+      merged['addedAt'] = addedAt.reduce((a, b) => a < b ? a : b);
+    }
+    if (allEdited.isNotEmpty) {
+      merged['editedFields'] = allEdited.toList()..sort();
+    } else {
+      merged.remove('editedFields');
+    }
+    merged['source'] = source;
+    return merged;
   }
 
   Future<void> _migrateShuqiReaderEntries(Box<dynamic> box) async {
@@ -339,45 +477,92 @@ class ShelfStore {
   Future<int> mergeFanqie(Iterable<ShelfRecord> records) async {
     final box = _openBox;
     if (box == null) throw StateError('书架尚未初始化');
-    var changed = 0;
-    try {
-      for (final record in records) {
-        final key = keyOf(record.item);
-        final old = box.get(key);
-        final next = _recordOfRecord(record);
-        if (old is Map) {
-          next['addedAt'] = old['addedAt'];
-          if (old['pinnedAt'] != null) next['pinnedAt'] = old['pinnedAt'];
-          if (old['note'] is String && (old['note'] as String).isNotEmpty) {
-            next['note'] = old['note'];
-          }
-          final edited = _editedFields(old);
-          if (edited.isNotEmpty) {
-            next['editedFields'] = edited.toList()..sort();
-            for (final field in edited) {
-              if (old.containsKey(field)) {
-                next[field] = old[field];
-              } else {
-                next.remove(field);
-              }
-            }
-          }
-          for (final field in ['title', 'cover', 'author', 'badge', 'ep']) {
-            if (!edited.contains(field) &&
-                next[field] == '' &&
-                old[field] is String) {
+    final writes = <String, dynamic>{};
+    for (final record in records) {
+      final key = keyOf(record.item);
+      final old = writes[key] ?? box.get(key);
+      final next = _recordOfRecord(record);
+      if (old is Map) {
+        next['addedAt'] = old['addedAt'];
+        if (old['pinnedAt'] != null) next['pinnedAt'] = old['pinnedAt'];
+        if (old['note'] is String && (old['note'] as String).isNotEmpty) {
+          next['note'] = old['note'];
+        }
+        final edited = _editedFields(old);
+        if (edited.isNotEmpty) {
+          next['editedFields'] = edited.toList()..sort();
+          for (final field in edited) {
+            if (old.containsKey(field)) {
               next[field] = old[field];
+            } else {
+              next.remove(field);
             }
           }
         }
-        await box.put(key, next);
-        changed++;
+        for (final field in ['title', 'cover', 'author', 'badge', 'ep']) {
+          if (edited.contains(field)) continue;
+          final nextVal = next[field];
+          final oldVal = old[field];
+          final nextMissing =
+              nextVal == '' || (field == 'title' && nextVal == '未知作品');
+          final oldUsable =
+              oldVal is String &&
+              oldVal.isNotEmpty &&
+              (field != 'title' || oldVal != '未知作品');
+          if (nextMissing && oldUsable) {
+            next[field] = oldVal;
+          }
+        }
       }
+      writes[key] = next;
+    }
+    if (writes.isEmpty) return 0;
+    try {
+      await box.putAll(writes);
       await box.flush();
     } finally {
       _revision.value++;
     }
-    return changed;
+    return writes.length;
+  }
+
+  /// Backfills missing title/cover/author on an existing shelf record (for
+  /// example, books imported without detail metadata) without overwriting
+  /// user-edited fields or already-populated real values.
+  Future<bool> backfillMetadata(
+    MediaItem item, {
+    String? title,
+    String? cover,
+    String? author,
+  }) async {
+    final box = _openBox;
+    if (box == null) return false;
+    final key = keyOf(item);
+    final old = box.get(key);
+    if (old is! Map) return false;
+    final edited = _editedFields(old);
+    final next = Map<String, dynamic>.from(old);
+    var changed = false;
+
+    void maybeFill(String field, String? incoming) {
+      if (edited.contains(field)) return;
+      final value = incoming?.trim() ?? '';
+      if (value.isEmpty || (field == 'title' && value == '未知作品')) return;
+      final current = next[field]?.toString().trim() ?? '';
+      final missing =
+          current.isEmpty || (field == 'title' && current == '未知作品');
+      if (!missing) return;
+      next[field] = value;
+      changed = true;
+    }
+
+    maybeFill('title', title);
+    maybeFill('cover', cover);
+    maybeFill('author', author);
+    if (!changed) return false;
+    await box.put(key, next);
+    _revision.value++;
+    return true;
   }
 
   /// One in-memory Hive batch: a user toggle after this starts wins naturally.

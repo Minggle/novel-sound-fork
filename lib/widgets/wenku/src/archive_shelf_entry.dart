@@ -127,9 +127,17 @@ class ArchiveShelfEntry {
 final RegExp _episodeCountPattern = RegExp(r'^[0-9]+$');
 
 /// The source/kinds label shown on the cover and in the wide information pane.
-String? archiveSourceLabel(MediaItem item, {required bool local}) {
+String? archiveSourceLabel(
+  MediaItem item, {
+  required bool local,
+  String? sourceLabel,
+}) {
   if (local) return '本地';
   if (item.source == 'shuqi') return '书旗';
+  if (item.kind == 'book' && item.source != ShelfIdentity.fanqie) {
+    if (sourceLabel?.trim().isNotEmpty ?? false) return sourceLabel!.trim();
+    return item.source.startsWith('legado_') ? 'Legado' : '书源';
+  }
   return switch (item.kind) {
     'video' => '短剧',
     'manju' => '漫剧',

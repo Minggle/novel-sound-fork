@@ -29,6 +29,13 @@ class LegadoSourceStore extends ChangeNotifier {
 
   String? _activeSourceUrl;
   bool _initialized = false;
+  Future<void>? _initFuture;
+
+  @visibleForTesting
+  Future<SharedPreferences> Function()? preferencesProviderForTest;
+
+  Future<SharedPreferences> _getPrefs() =>
+      (preferencesProviderForTest ?? SharedPreferences.getInstance)();
 
   List<LegadoBookSource> get sources => List.unmodifiable(_sources);
 
@@ -73,10 +80,13 @@ class LegadoSourceStore extends ChangeNotifier {
     return null;
   }
 
-  Future<void> init() async {
-    if (_initialized) return;
-    _initialized = true;
-    final prefs = await SharedPreferences.getInstance();
+  Future<void> init() {
+    if (_initialized) return Future<void>.value();
+    return _initFuture ??= _init().whenComplete(() => _initFuture = null);
+  }
+
+  Future<void> _init() async {
+    final prefs = await _getPrefs();
     final raw = prefs.getString(_sourcesPrefsKey);
     _activeSourceUrl = prefs.getString(_activeSourcePrefsKey);
     if (raw != null && raw.isNotEmpty) {
@@ -89,11 +99,12 @@ class LegadoSourceStore extends ChangeNotifier {
         // Keep empty list if corrupt rather than crashing startup.
       }
     }
+    _initialized = true;
     notifyListeners();
   }
 
   Future<void> _saveSources() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     final encoded = jsonEncode(
       _sources.map((s) => s.toJson()).toList(growable: false),
     );
@@ -258,19 +269,25 @@ class LegadoSourceStore extends ChangeNotifier {
   Future<Map<String, String>> _loadCookies(String sourceKey) async {
     final cached = _cookieCache[sourceKey];
     if (cached != null) return cached;
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('$_cookiesPrefsPrefix$sourceKey');
-    final map = <String, String>{};
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          decoded.forEach((k, v) => map[k.toString()] = v.toString());
-        }
-      } catch (_) {}
+    try {
+      final prefs = await _getPrefs();
+      final raw = prefs.getString('$_cookiesPrefsPrefix$sourceKey');
+      final map = <String, String>{};
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map) {
+            decoded.forEach((k, v) => map[k.toString()] = v.toString());
+          }
+        } catch (_) {}
+      }
+      _cookieCache[sourceKey] = map;
+      return map;
+    } catch (_) {
+      // Optional per-source cookie state failure must degrade to empty instead
+      // of crashing source requests or poisoning the in-memory cache.
+      return <String, String>{};
     }
-    _cookieCache[sourceKey] = map;
-    return map;
   }
 
   Future<String> getCookieHeader(String sourceKey, {String? key}) async {
@@ -344,10 +361,14 @@ class LegadoSourceStore extends ChangeNotifier {
   Future<String> getLoginHeader(String sourceKey) async {
     final cached = _loginHeaderCache[sourceKey];
     if (cached != null) return cached;
-    final prefs = await SharedPreferences.getInstance();
-    final val = prefs.getString('$_loginHeaderPrefsPrefix$sourceKey') ?? '';
-    _loginHeaderCache[sourceKey] = val;
-    return val;
+    try {
+      final prefs = await _getPrefs();
+      final val = prefs.getString('$_loginHeaderPrefsPrefix$sourceKey') ?? '';
+      _loginHeaderCache[sourceKey] = val;
+      return val;
+    } catch (_) {
+      return '';
+    }
   }
 
   String getLoginHeaderSync(String sourceKey) =>
@@ -355,17 +376,21 @@ class LegadoSourceStore extends ChangeNotifier {
 
   Future<void> putLoginHeader(String sourceKey, String headerJson) async {
     _loginHeaderCache[sourceKey] = headerJson;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setString('$_loginHeaderPrefsPrefix$sourceKey', headerJson);
   }
 
   Future<String> getSourceVariable(String sourceKey) async {
     final cached = _variableCache[sourceKey];
     if (cached != null) return cached;
-    final prefs = await SharedPreferences.getInstance();
-    final val = prefs.getString('$_variablePrefsPrefix$sourceKey') ?? '';
-    _variableCache[sourceKey] = val;
-    return val;
+    try {
+      final prefs = await _getPrefs();
+      final val = prefs.getString('$_variablePrefsPrefix$sourceKey') ?? '';
+      _variableCache[sourceKey] = val;
+      return val;
+    } catch (_) {
+      return '';
+    }
   }
 
   String getSourceVariableSync(String sourceKey) =>
@@ -373,16 +398,28 @@ class LegadoSourceStore extends ChangeNotifier {
 
   Future<void> setSourceVariable(String sourceKey, String value) async {
     _variableCache[sourceKey] = value;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     await prefs.setString('$_variablePrefsPrefix$sourceKey', value);
   }
 
   /// Hydrate per-source cookies, login headers, and variables into memory
-  /// before executing JS rules synchronously.
-  Future<void> hydrateSourceSession(String sourceKey) async {
-    await _loadCookies(sourceKey);
-    await getLoginHeader(sourceKey);
-    await getSourceVariable(sourceKey);
+  /// before executing JS rules synchronously. Optional state failures degrade
+  /// cleanly per field so one unreadable key never aborts JS evaluation.
+  Future<void> hydrateSourceSession(
+    String sourceKey, {
+    bool loadCookies = true,
+  }) async {
+    if (loadCookies) {
+      try {
+        await _loadCookies(sourceKey);
+      } catch (_) {}
+    }
+    try {
+      await getLoginHeader(sourceKey);
+    } catch (_) {}
+    try {
+      await getSourceVariable(sourceKey);
+    } catch (_) {}
   }
 
   /// Clear all isolated cookies, login headers, and custom variables for a
@@ -406,5 +443,7 @@ class LegadoSourceStore extends ChangeNotifier {
     _variableCache.clear();
     _activeSourceUrl = null;
     _initialized = false;
+    _initFuture = null;
+    preferencesProviderForTest = null;
   }
 }

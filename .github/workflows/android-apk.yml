@@ -499,7 +499,7 @@ jobs:
           # Artifacts expire after retention-days (14 days here, unchanged);
           # download promptly -- the name carries the ref and commit so a
           # tag build is distinguishable from a master build.
-          name: fqapp-arm64-${{ steps.artifact-ids.outputs.safe_ref }}-${{ steps.artifact-ids.outputs.short_sha }}-${{ github.run_number }}
+          name: novel-sound-arm64-${{ steps.artifact-ids.outputs.safe_ref }}-${{ steps.artifact-ids.outputs.short_sha }}-${{ github.run_number }}
           retention-days: 14
           if-no-files-found: error
           compression-level: 0
@@ -520,7 +520,7 @@ jobs:
           # Same retention as the ARM64 artifact. Older 32-bit devices
           # (including many e-readers) install this one; the ARM64 APK
           # refuses to install on them.
-          name: fqapp-armv7-${{ steps.artifact-ids.outputs.safe_ref }}-${{ steps.artifact-ids.outputs.short_sha }}-${{ github.run_number }}
+          name: novel-sound-armv7-${{ steps.artifact-ids.outputs.safe_ref }}-${{ steps.artifact-ids.outputs.short_sha }}-${{ github.run_number }}
           retention-days: 14
           if-no-files-found: error
           compression-level: 0
@@ -540,7 +540,7 @@ jobs:
         with:
           # Diagnostics expire after 7 days (unchanged); same ref/sha naming
           # as the main artifact so a failed run stays identifiable.
-          name: fqapp-apk-diagnostics-${{ steps.artifact-ids.outputs.safe_ref }}-${{ steps.artifact-ids.outputs.short_sha }}-${{ github.run_number }}
+          name: novel-sound-apk-diagnostics-${{ steps.artifact-ids.outputs.safe_ref }}-${{ steps.artifact-ids.outputs.short_sha }}-${{ github.run_number }}
           retention-days: 7
           if-no-files-found: ignore
           path: |

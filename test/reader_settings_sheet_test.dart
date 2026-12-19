@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -11,6 +12,7 @@ import 'package:fqapp/pages/reader_page.dart';
 import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
+import 'package:fqapp/services/eink_refresh.dart';
 import 'package:fqapp/services/reader_device.dart';
 import 'package:fqapp/services/reader_config_values.dart';
 import 'package:fqapp/services/reader_preferences.dart';
@@ -965,6 +967,202 @@ void main() {
       await openReaderSettingsCategory(tester, 'theme');
       expect(find.text('整屏刷新'), findsNothing);
     });
+
+    testWidgets('无厂商 EPD 服务时刷新模式选项隐藏', (tester) async {
+      EinkRefreshService.instance.setCapabilitiesForTest(
+        EinkCapabilities.unsupported,
+      );
+      addTearDown(EinkRefreshService.instance.resetForTest);
+
+      await _openSheet(
+        tester,
+        initial: const ReaderPreferences(themePreset: ReaderThemePreset.eink),
+      );
+      await openReaderSettingsCategory(tester, 'theme');
+      expect(find.text('刷新模式'), findsNothing);
+      expect(find.byKey(const ValueKey('einkRefreshMode')), findsNothing);
+      expect(find.text('整屏刷新'), findsOneWidget);
+    });
+
+    testWidgets('仅支持硬件全刷时只显示跟随系统与全刷清残影并可切换', (tester) async {
+      EinkRefreshService.instance.setCapabilitiesForTest(
+        const EinkCapabilities(
+          driver: 'hisense',
+          canFullRefresh: true,
+          canFastMode: false,
+        ),
+      );
+      addTearDown(EinkRefreshService.instance.resetForTest);
+
+      final changed = await _openSheet(
+        tester,
+        initial: const ReaderPreferences(themePreset: ReaderThemePreset.eink),
+      );
+      await openReaderSettingsCategory(tester, 'theme');
+      expect(find.text('刷新模式'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('einkRefreshMode-system')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('einkRefreshMode-full')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const ValueKey('einkRefreshMode-fast')), findsNothing);
+
+      final fullChip = find.byKey(const ValueKey('einkRefreshMode-full'));
+      await tester.ensureVisible(fullChip);
+      await tester.tap(fullChip);
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pumpAndSettle();
+
+      expect(changed.last.einkRefreshMode, EinkRefreshMode.full);
+    });
+
+    testWidgets('支持全刷与快刷时显示三项，非墨水屏下仍隐藏', (tester) async {
+      EinkRefreshService.instance.setCapabilitiesForTest(
+        const EinkCapabilities(
+          driver: 'onyx',
+          canFullRefresh: true,
+          canFastMode: true,
+        ),
+      );
+      addTearDown(EinkRefreshService.instance.resetForTest);
+
+      await _openSheet(tester);
+      await openReaderSettingsCategory(tester, 'theme');
+      expect(find.text('刷新模式'), findsNothing);
+      Navigator.of(tester.element(find.byType(ReaderAppearanceSheet))).pop();
+      await tester.pumpAndSettle();
+
+      final changed = await _openSheet(
+        tester,
+        initial: const ReaderPreferences(themePreset: ReaderThemePreset.eink),
+      );
+      await openReaderSettingsCategory(tester, 'theme');
+      expect(
+        find.byKey(const ValueKey('einkRefreshMode-system')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('einkRefreshMode-full')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('einkRefreshMode-fast')),
+        findsOneWidget,
+      );
+
+      final fastChip = find.byKey(const ValueKey('einkRefreshMode-fast'));
+      await tester.ensureVisible(fastChip);
+      await tester.tap(fastChip);
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pumpAndSettle();
+
+      expect(changed.last.einkRefreshMode, EinkRefreshMode.fast);
+    });
+  });
+
+  group('EPD 阅读页调度', () {
+    const channel = MethodChannel('fqapp/eink-refresh');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+
+    setUp(() {
+      calls.clear();
+      EinkRefreshService.instance.resetForTest();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(
+          call.method == 'setMode' ? call.arguments as String : call.method,
+        );
+        if (call.method == 'getCapabilities') {
+          return {
+            'driver': 'onyx',
+            'canFullRefresh': true,
+            'canFastMode': true,
+          };
+        }
+        return true;
+      });
+    });
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      EinkRefreshService.instance.resetForTest();
+      einkModeNotifier.value = false;
+    });
+
+    Future<void> nextPage(WidgetTester tester) async {
+      final rect = tester.getRect(
+        find.byKey(const ValueKey('reader-page-surface')),
+      );
+      await tester.tapAt(Offset(rect.left + rect.width * .9, rect.center.dy));
+      await pumpReaderAndSettle(tester);
+    }
+
+    testWidgets('普通主题不探测，快刷按页清残影，后台和退出时恢复', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'reader_eink_refresh_mode': 'fast',
+        'reader_eink_refresh_interval': 2,
+      });
+      await _mountReader(tester);
+      expect(calls, isEmpty);
+      einkModeNotifier.value = true;
+      await pumpReaderAndSettle(tester);
+      await nextPage(tester);
+      expect(calls, ['getCapabilities', 'fast']);
+      await nextPage(tester);
+      expect(calls.last, 'fullRefresh');
+      calls.clear();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await pumpReaderAndSettle(tester);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(calls, ['restore', 'fast', 'restore']);
+    });
+
+    for (final pageMode in ['paged', 'scroll']) {
+      testWidgets('全刷模式 $pageMode 每翻满两页才调用一次厂商全刷', (tester) async {
+        SharedPreferences.setMockInitialValues({
+          'reader_page_mode': pageMode,
+          'reader_theme_preset': 'eink',
+          'reader_eink_refresh_mode': 'full',
+          'reader_eink_refresh_interval': 2,
+        });
+        await _mountReader(tester, paragraphCount: 100);
+        expect(calls, ['getCapabilities', 'full']);
+        for (var turn = 1; turn <= 4; turn++) {
+          await nextPage(tester);
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(
+            calls.where((call) => call == 'fullRefresh'),
+            hasLength(turn ~/ 2),
+            reason: '第 $turn 次翻页后（含滚停等待）',
+          );
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(calls.last, 'restore');
+      });
+
+      testWidgets('全刷模式 $pageMode 关闭整屏刷新后翻页不触发全刷', (tester) async {
+        SharedPreferences.setMockInitialValues({
+          'reader_page_mode': pageMode,
+          'reader_theme_preset': 'eink',
+          'reader_eink_refresh_mode': 'full',
+          'reader_eink_refresh_interval': 0,
+        });
+        await _mountReader(tester);
+        expect(calls, ['getCapabilities', 'full']);
+        await nextPage(tester);
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(calls, ['getCapabilities', 'full']);
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(calls.last, 'restore');
+      });
+    }
   });
 
   group('layout', () {
@@ -1160,7 +1358,10 @@ void _sizeView(WidgetTester tester, Size size) {
   addTearDown(tester.view.resetDevicePixelRatio);
 }
 
-Future<void> _mountReader(WidgetTester tester) async {
+Future<void> _mountReader(
+  WidgetTester tester, {
+  int paragraphCount = 40,
+}) async {
   _sizeView(tester, const Size(390, 844));
   await pumpReaderWidget(
     tester,
@@ -1176,8 +1377,10 @@ Future<void> _mountReader(WidgetTester tester) async {
         readerDevice: _Device(),
         readerStore: MemoryReaderStore(),
         chapterCache: MemoryChapterCache(),
-        chapterLoader: (_) async =>
-            List.generate(40, (index) => '第 $index 段用于测试设置面板。').join('\n\n'),
+        chapterLoader: (_) async => List.generate(
+          paragraphCount,
+          (index) => '第 $index 段用于测试设置面板。',
+        ).join('\n\n'),
       ),
     ),
   );

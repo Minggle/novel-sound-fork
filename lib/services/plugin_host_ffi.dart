@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 typedef _InspectNative = Pointer<Utf8> Function(Pointer<Utf8> zipPath);
 typedef _InspectDart = Pointer<Utf8> Function(Pointer<Utf8> zipPath);
@@ -149,21 +151,55 @@ class PluginHostFfi {
 
   static PluginHostFfi? _instance;
 
+  @visibleForTesting
+  static List<String> libraryCandidates({
+    required String operatingSystem,
+    required String resolvedExecutable,
+  }) {
+    final exeDir = File(resolvedExecutable).parent;
+    switch (operatingSystem) {
+      case 'macos':
+        return [
+          '${exeDir.parent.path}/Frameworks/libfq_plugin_host.dylib',
+          'libfq_plugin_host.dylib',
+        ];
+      case 'linux':
+        return [
+          '${exeDir.path}/lib/libfq_plugin_host.so',
+          'libfq_plugin_host.so',
+        ];
+      case 'windows':
+        return ['${exeDir.path}/fq_plugin_host.dll', 'fq_plugin_host.dll'];
+      case 'android':
+        return const ['libfq_plugin_host.so'];
+      default:
+        return const [];
+    }
+  }
+
+  static DynamicLibrary? _openLibrary() {
+    if (Platform.isIOS) {
+      return DynamicLibrary.process();
+    }
+    final candidates = libraryCandidates(
+      operatingSystem: Platform.operatingSystem,
+      resolvedExecutable: Platform.resolvedExecutable,
+    );
+    for (final path in candidates) {
+      try {
+        return DynamicLibrary.open(path);
+      } catch (_) {
+        // Try the next candidate path (e.g. system/RPATH fallback).
+      }
+    }
+    return null;
+  }
+
   static PluginHostFfi? tryOpen() {
     if (_instance != null) return _instance;
     try {
-      final DynamicLibrary lib;
-      if (Platform.isAndroid || Platform.isLinux) {
-        lib = DynamicLibrary.open('libfq_plugin_host.so');
-      } else if (Platform.isWindows) {
-        lib = DynamicLibrary.open('fq_plugin_host.dll');
-      } else if (Platform.isMacOS) {
-        lib = DynamicLibrary.open('libfq_plugin_host.dylib');
-      } else if (Platform.isIOS) {
-        lib = DynamicLibrary.process();
-      } else {
-        return null;
-      }
+      final lib = _openLibrary();
+      if (lib == null) return null;
       _instance = PluginHostFfi._(lib);
       return _instance;
     } catch (_) {
@@ -309,4 +345,56 @@ class PluginHostFfi {
       malloc.free(pId);
     }
   }
+
+  /// Runs plugin load (when needed) and invocation on a background worker
+  /// isolate so synchronous Rust WASM execution & upstream HTTP never block
+  /// Flutter's main UI isolate.
+  static Future<Map<String, dynamic>> invokeInIsolate({
+    required String zipPath,
+    required String pluginId,
+    required String op,
+    required Map<String, dynamic> req,
+    required bool needsLoad,
+    String? coreProxyBaseUrl,
+  }) => Isolate.run(() {
+    final host = PluginHostFfi.tryOpen();
+    if (host == null) {
+      return const {
+        'stage': 'open',
+        'ok': false,
+        'error': 'WASM 插件宿主库（fq_plugin_host）未加载',
+      };
+    }
+    if (coreProxyBaseUrl != null && coreProxyBaseUrl.isNotEmpty) {
+      host.setCoreProxy(coreProxyBaseUrl);
+    }
+    var loadedNow = false;
+    if (needsLoad) {
+      final loaded = host.loadPlugin(zipPath);
+      if (loaded['ok'] != true) {
+        return {
+          'stage': 'load',
+          'ok': false,
+          'error': (loaded['error'] ?? '插件加载失败').toString(),
+        };
+      }
+      loadedNow = true;
+    }
+    var res = host.invoke(pluginId, op, req);
+    if (res['ok'] != true &&
+        !loadedNow &&
+        (res['error']?.toString().contains('plugin not loaded') ?? false)) {
+      final loaded = host.loadPlugin(zipPath);
+      if (loaded['ok'] != true) {
+        return {
+          'stage': 'load',
+          'ok': false,
+          'error': (loaded['error'] ?? '插件加载失败').toString(),
+        };
+      }
+      loadedNow = true;
+      res = host.invoke(pluginId, op, req);
+    }
+    return {'stage': 'invoke', 'loadedNow': loadedNow, ...res};
+  });
 }

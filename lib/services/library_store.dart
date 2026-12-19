@@ -22,20 +22,45 @@ String historySource(Map<String, dynamic> entry) =>
 
 /// Rebuilds the physical Hive key from a portable content ID.
 ///
-/// Fanqie books keep their historical bare key. Audio and manga retain their
-/// kind scope, while Shuqi books use a source prefix to avoid colliding with a
-/// Fanqie book that has the same numeric ID.
+/// Fanqie keeps its historical keys; other providers include a source scope.
+/// Shuqi keeps its existing `shuqi:<id>` format, and Legado's own book IDs
+/// already contain a source hash.
 String historyStorageKeyFor(
   String contentId,
   String kind, {
   String source = ShelfIdentity.fanqie,
 }) {
-  if (kind == 'audio' || kind == 'manga') return '$kind:$contentId';
-  if (ShelfIdentity.normalizeSource(source) == shuqiSourceId &&
-      kind == 'book') {
+  final normalized = ShelfIdentity.normalizeSource(source);
+  if (normalized == ShelfIdentity.fanqie) {
+    if (kind == 'audio' || kind == 'manga') return '$kind:$contentId';
+    return contentId;
+  }
+  // Keep the existing Shuqi key stable for old history and chapter caches.
+  if (normalized == shuqiSourceId && kind == 'book') {
     return 'shuqi:$contentId';
   }
-  return contentId;
+  // Legado's durable book IDs already include a hash of the source URL.
+  if (normalized.startsWith('legado_') && contentId.startsWith('legado:')) {
+    return contentId;
+  }
+  return '$normalized:$kind:$contentId';
+}
+
+({String source, String id}) bookIdentityFromReaderId(String readerId) {
+  if (readerId.startsWith('shuqi:')) {
+    return (source: shuqiSourceId, id: readerId.substring('shuqi:'.length));
+  }
+  final separator = readerId.indexOf(':book:');
+  if (separator > 0 && !readerId.startsWith('legado:')) {
+    return (
+      source: readerId.substring(0, separator),
+      id: readerId.substring(separator + ':book:'.length),
+    );
+  }
+  return (
+    source: readerId.startsWith('legado:') ? 'legado' : ShelfIdentity.fanqie,
+    id: readerId,
+  );
 }
 
 abstract interface class ReaderStore {
@@ -473,7 +498,7 @@ class LibraryStore implements ReaderStore {
           'id': key,
           'source': source,
           if (key != contentId) 'contentId': contentId,
-          if (source == shuqiSourceId && kind == 'book')
+          if (source != ShelfIdentity.fanqie && kind == 'book')
             if (entry['bookId'] != null) 'bookId': key,
         });
         identities.add(identity);
@@ -602,10 +627,10 @@ class LibraryStore implements ReaderStore {
     final guard = ReadingDataWriteGuard(this);
     return _serializeResult(() async {
       if (!guard.canWriteHistory) throw StateError('历史已清理，请重新导入');
-      var changed = 0;
+      final writes = <String, Map<String, dynamic>>{};
       for (final incoming in records) {
         final id = incoming['id'] as String;
-        final previous = _historyRecord(_histBox.get(id), id: id);
+        final previous = _historyRecord(writes[id] ?? _histBox.get(id), id: id);
         if (previous != null && previous['kind'] != 'book') continue;
         final next = <String, dynamic>{...?previous};
         final hasPosition =
@@ -645,12 +670,14 @@ class LibraryStore implements ReaderStore {
         }
         final clean = _historyRecord(next, id: id);
         if (clean == null) continue;
-        await _histBox.put(id, clean);
-        changed++;
+        writes[id] = clean;
       }
-      _localHistoryCount = null;
-      await _histBox.flush();
-      return changed;
+      if (writes.isNotEmpty) {
+        await _histBox.putAll(writes);
+        _localHistoryCount = null;
+        await _histBox.flush();
+      }
+      return writes.length;
     });
   }
 

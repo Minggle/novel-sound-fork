@@ -3,9 +3,9 @@ import 'package:material_ui/material_ui.dart';
 import '../models/media_item.dart';
 import '../pages/audio_page.dart';
 import '../pages/comic_reader_page.dart';
+import 'comic_downloads.dart';
 import '../pages/player_page.dart';
 import '../pages/plugin_novel_pages.dart';
-import 'api_client.dart';
 import 'plugin_manager.dart';
 
 /// Maps plugin media channel IDs to the app's native [MediaItem.kind] values.
@@ -15,6 +15,15 @@ String pluginChannelToKind(String channelId) => switch (channelId) {
   'motion_comic' => 'manju',
   'comic' => 'manga',
   _ => 'book',
+};
+
+/// Maps the app's native [MediaItem.kind] values back to plugin media channels.
+String kindToPluginChannel(String kind) => switch (kind) {
+  'audio' => 'audio',
+  'video' => 'drama',
+  'manju' => 'motion_comic',
+  'manga' => 'comic',
+  _ => 'novel',
 };
 
 /// Direct player & detail routing for WASM book source plugin cards:
@@ -81,29 +90,7 @@ Future<void> openPluginMediaCard(
             )
             .toList(growable: false);
       } catch (_) {
-        // Fall through to official core directory lookup when available.
-      }
-    }
-
-    // Official Fanqie core-signed plugin items (especially short drama / motion
-    // comic series IDs) can also resolve episodes via the local core directory
-    // endpoint when plugin `chapters` returns empty.
-    if (chapters.isEmpty && plugin.isOfficial) {
-      try {
-        final tab = switch (kind) {
-          'video' => '短剧',
-          'manju' => '漫剧',
-          'manga' => '漫画',
-          'audio' => '听书',
-          _ => '小说',
-        };
-        final vols = await ApiClient.instance.directoryChapters(
-          item.bookId,
-          tab: tab,
-        );
-        chapters = [for (final v in vols) ...v];
-      } catch (_) {
-        // Keep empty and fall back gracefully below.
+        // Keep empty and fall back gracefully below; never call direct Fanqie APIs.
       }
     }
   } finally {
@@ -163,6 +150,7 @@ Future<void> openPluginMediaCard(
       chapters: chapters,
       startIndex: 0,
       shelfItem: media,
+      downloads: ComicDownloads.instance,
     ),
     _ => PluginNovelDetailPage(
       plugin: plugin,

@@ -26,6 +26,44 @@ class ReaderTurnSettings extends StatelessWidget {
       children: [
         _turnRow(),
         ReaderSettingsRow(
+          label: '文字方向',
+          child: ReaderSettingsChipRow(
+            children: [
+              ReaderSettingsChip(
+                key: const ValueKey('reader-text-layout-horizontal'),
+                label: '横排',
+                selected:
+                    value.textLayoutMode == ReaderTextLayoutMode.horizontal,
+                onTap: () => onChanged(
+                  value.copyWith(
+                    textLayoutMode: ReaderTextLayoutMode.horizontal,
+                  ),
+                ),
+              ),
+              ReaderSettingsChip(
+                key: const ValueKey('reader-text-layout-vertical'),
+                label: '竖排',
+                selected: value.textLayoutMode == ReaderTextLayoutMode.vertical,
+                onTap: () => onChanged(
+                  value.copyWith(textLayoutMode: ReaderTextLayoutMode.vertical),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (value.textLayoutMode == ReaderTextLayoutMode.vertical)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            child: Text(
+              '按右至左分列。内嵌表格、代码、固定版 EPUB、RTL 与复杂混排保留原排版；英文字母和数字逐字横转。',
+              style: TextStyle(
+                color: preset.paletteOf(context).mutedTextColor,
+                fontSize: 12,
+                height: 1.45,
+              ),
+            ),
+          ),
+        ReaderSettingsRow(
           label: '特效',
           child: ReaderSettingsChipRow(
             children: [

@@ -5,6 +5,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:material_ui/material_ui.dart';
 
 import '../services/app_theme.dart';
+import '../services/renderer_capabilities.dart';
 import '../services/theme_package.dart';
 
 /// One background renderer shared by app surfaces, the reader and the editor.
@@ -66,7 +67,7 @@ class ThemeBackdrop extends StatelessWidget {
             fit: StackFit.expand,
             children: [
               ColoredBox(color: palette.background),
-              background.blur > 0
+              background.blur > 0 && !usesSoftwareGpuRendering
                   ? ImageFiltered(
                       imageFilter: ImageFilter.blur(
                         sigmaX: background.blur,
@@ -179,7 +180,7 @@ class ThemeContainerSurface extends StatelessWidget {
         if (bgImage != null)
           Positioned.fill(
             child: IgnorePointer(
-              child: spec.blur > 0
+              child: spec.blur > 0 && !usesSoftwareGpuRendering
                   ? ImageFiltered(
                       imageFilter: ImageFilter.blur(
                         sigmaX: spec.blur,
@@ -192,7 +193,7 @@ class ThemeContainerSurface extends StatelessWidget {
           ),
         Positioned.fill(
           child: IgnorePointer(
-            child: spec.glassBlur > 0
+            child: spec.glassBlur > 0 && !usesSoftwareGpuRendering
                 ? BackdropFilter(
                     key: ValueKey('theme-container-glass-$slot'),
                     filter: ImageFilter.blur(

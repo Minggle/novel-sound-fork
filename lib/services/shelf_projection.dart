@@ -125,16 +125,6 @@ abstract final class ShelfProjection {
         .toList(growable: false);
   }
 
-  static bool matchesSearch(
-    String query,
-    ShelfProjectable row, {
-    String? groupName,
-  }) {
-    final tokens = tokenizeSearch(query);
-    if (tokens.isEmpty) return true;
-    return matchesSearchTokens(tokens, row, groupName: groupName);
-  }
-
   static bool matchesSearchTokens(
     List<String> tokens,
     ShelfProjectable row, {
@@ -189,7 +179,6 @@ abstract final class ShelfProjection {
         !local &&
             facts.cacheScanComplete &&
             row.kind == 'book' &&
-            row.source == ShelfIdentity.fanqie &&
             facts.cachedContentKeys.contains(row.contentKey),
     };
   }

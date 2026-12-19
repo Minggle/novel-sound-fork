@@ -16,6 +16,7 @@ import 'dart:ui' show ColorFilter, ImageFilter;
 
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
@@ -34,12 +35,14 @@ import '../models/media_id.dart';
 import '../services/backend_transport.dart' show BackendRequest;
 import '../services/platform_capabilities.dart';
 import '../services/player_history.dart';
+import '../services/plugin_manager.dart';
 import '../services/video_catalogue.dart';
 import '../widgets/reader/reader_video_button.dart';
 import '../widgets/reader/reader_listen_button.dart';
 import '../widgets/reader/txt_toc_resplit_sheet.dart';
 import 'player_page.dart';
 import '../services/api_client.dart';
+import '../services/user_facing_error.dart';
 import '../services/app_theme.dart';
 import '../services/theme_package.dart';
 import '../widgets/theme_backdrop.dart';
@@ -55,6 +58,8 @@ import '../services/text_replacement_store.dart';
 import '../services/imported_book_store.dart';
 import '../services/local_txt_resplitter.dart';
 import '../services/library_store.dart';
+import '../services/legado_http_tts_rule.dart';
+import '../services/legado_http_tts_store.dart';
 import '../services/listening_session.dart';
 import '../services/reader_device.dart';
 import '../services/reader_background_store.dart';
@@ -72,6 +77,7 @@ import '../services/volume_key.dart';
 import '../services/reader_bookmark_store.dart';
 import '../services/playlet_share.dart';
 import '../services/reader_full_search.dart';
+import '../services/reader_search_options.dart';
 import '../services/reader_history.dart';
 import '../services/reader_chapter_order.dart';
 import '../services/audio_preferences.dart';
@@ -114,6 +120,7 @@ import '../widgets/reader/reader_joined_scroll.dart';
 import '../widgets/reader/cue_index.dart';
 import '../widgets/reader/reader_bookmarks_panel.dart';
 import '../widgets/reader/reader_book_notes.dart';
+import '../widgets/reader/reader_underline_editor.dart';
 import '../widgets/reader/reader_chrome.dart';
 import '../widgets/reader/reader_classic_chrome.dart';
 import '../widgets/reader/reader_classic_more_sheet.dart';
@@ -184,13 +191,6 @@ typedef ParagraphCommentResolver =
       String? cursor,
     );
 
-/// 朗读句高亮的底色要不要画。
-///
-/// 用户要求单独验证「双击 / 中键跳到那一段」这件事，先把暖黄底色关掉：
-/// 底色会盖住正文，也容易让人把"跳转生效"误认成"高亮亮了"。关掉之后
-/// 跳转链路（字幕 → 时间 → seek）完全不变，见 `_seekToTappedSentence`。
-const bool kReaderHighlightWash = false;
-
 class ReaderPage extends StatefulWidget {
   final String bookId;
   final String title;
@@ -204,6 +204,12 @@ class ReaderPage extends StatefulWidget {
   /// loader and source-scoped encrypted automatic cache.
   final bool localOnly;
   final ChapterTextLoader? chapterLoader;
+
+  /// Whether the current source loader can explicitly refetch online content.
+  /// Defaults to the built-in online reader policy. Other online sources opt
+  /// in independently from [localOnly], which controls Fanqie-only actions.
+  /// Offline entry points must pass false even if they reuse an online ID.
+  final bool? canRefreshChapter;
   final ReaderStore? readerStore;
   final ReaderBookmarkStore? bookmarkStore;
   final ChapterCache? chapterCache;
@@ -239,6 +245,7 @@ class ReaderPage extends StatefulWidget {
     required this.startIndex,
     this.localOnly = false,
     this.chapterLoader,
+    this.canRefreshChapter,
     this.readerStore,
     this.bookmarkStore,
     this.chapterCache,
@@ -298,6 +305,7 @@ class _ReaderPageState extends State<ReaderPage>
 
   Future<void> _onReplacementChanged() async {
     if (!mounted || _loading || _error != null) return;
+    _closeSearchSession();
     final generation = ++_replacementGeneration;
     final loadGeneration = _loadGeneration;
     final chapter = _chapter;
@@ -505,6 +513,7 @@ class _ReaderPageState extends State<ReaderPage>
     _followPoll.sync();
     _lastEinkRefreshChapterId = _chapters.isEmpty ? null : _chapter.itemId;
     EinkRefreshService.instance.flashRequest.addListener(_onEinkFlashRequest);
+    einkModeNotifier.addListener(_onEinkModeChanged);
     _scrollController.addListener(_onScroll);
     _bookmarkStore.changes.addListener(_refreshPageBookmarks);
     unawaited(_refreshPageBookmarks());
@@ -557,9 +566,14 @@ class _ReaderPageState extends State<ReaderPage>
       _dismissReaderNotice();
     }
     final current = ModalRoute.isCurrentOf(context) ?? true;
+    _device.updateOrientationRoute(context, (settings) {
+      if (settings != null) setState(() => _menuSettings = settings);
+      _syncOrientation();
+    });
     if (_routeCurrent != current) {
       _routeCurrent = current;
       if (!current) {
+        ++_chapterPrefetchGeneration;
         _pauseAutoTurn();
         _cancelVideoOpen();
         _dismissReaderNotice();
@@ -576,6 +590,7 @@ class _ReaderPageState extends State<ReaderPage>
       }
       _syncSystemBars();
       _syncVolumeKeyEnabled();
+      _syncEinkRefreshMode();
     }
     _syncDesktopShell();
   }
@@ -674,7 +689,9 @@ class _ReaderPageState extends State<ReaderPage>
     EinkRefreshService.instance.flashRequest.removeListener(
       _onEinkFlashRequest,
     );
+    einkModeNotifier.removeListener(_onEinkModeChanged);
     _einkFlashTimer?.cancel();
+    _releaseEinkRefreshMode();
     _scrollController.dispose();
     super.dispose();
   }
@@ -728,6 +745,7 @@ class _ReaderPageState extends State<ReaderPage>
       unawaited(_device.suspend());
     } else if (resumed && !_deviceActive) {
       _deviceActive = true;
+      _syncOrientation();
       // Actual backgrounding may restore Android's bars. Reacquire once;
       // temporary system-window focus loss must not resend immersive mode.
       _syncSystemBars(force: true);
@@ -740,12 +758,18 @@ class _ReaderPageState extends State<ReaderPage>
     // 无关），故此处无需重挂监听；仅同步一次状态即可。
     _followPoll.sync();
     _syncVolumeKeyEnabled();
+    _syncEinkRefreshMode();
+  }
+
+  void _onEinkModeChanged() {
+    if (!mounted) return;
+    _syncEinkRefreshMode();
   }
 
   /// 软件白闪：盖一张全屏白帧 150ms 再撤掉。白帧本身就是一次可见闪烁，
   /// 墨水屏上这正是全刷的观感；连续请求进来时重计时，不叠加多闪。
   void _onEinkFlashRequest() {
-    if (!mounted) return;
+    if (!mounted || !_einkEpdActive || !einkModeNotifier.value) return;
     _einkFlashTimer?.cancel();
     if (!_einkFlashVisible) setState(() => _einkFlashVisible = true);
     _einkFlashTimer = Timer(const Duration(milliseconds: 150), () {

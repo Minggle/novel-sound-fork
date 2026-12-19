@@ -317,15 +317,23 @@ class LegadoHttpClient {
     final headers = <String, String>{...spec.headers};
 
     if (source != null) {
-      final loginHdr = await _store.getLoginHeader(source.sourceKey);
-      if (loginHdr.isNotEmpty) {
-        headers.addAll(parseHeaderString(loginHdr));
+      try {
+        final loginHdr = await _store.getLoginHeader(source.sourceKey);
+        if (loginHdr.isNotEmpty) {
+          headers.addAll(parseHeaderString(loginHdr));
+        }
+      } catch (_) {
+        // Optional per-source login header storage failure must not fail requests.
       }
       if (source.enabledCookieJar) {
-        final cookie = await _store.getCookieHeader(source.sourceKey);
-        if (cookie.isNotEmpty &&
-            !headers.keys.any((k) => k.toLowerCase() == 'cookie')) {
-          headers['Cookie'] = cookie;
+        try {
+          final cookie = await _store.getCookieHeader(source.sourceKey);
+          if (cookie.isNotEmpty &&
+              !headers.keys.any((k) => k.toLowerCase() == 'cookie')) {
+            headers['Cookie'] = cookie;
+          }
+        } catch (_) {
+          // Optional cookie jar failure degrades to cookieless request.
         }
       }
     }
@@ -375,7 +383,11 @@ class LegadoHttpClient {
     if (source != null && source.enabledCookieJar) {
       final setCookie = respHeaders['set-cookie'];
       if (setCookie != null && setCookie.isNotEmpty) {
-        await _store.mergeCookiesFromHeader(source.sourceKey, setCookie);
+        try {
+          await _store.mergeCookiesFromHeader(source.sourceKey, setCookie);
+        } catch (_) {
+          // Cookie persistence failure must not discard a successful HTTP response.
+        }
       }
     }
 

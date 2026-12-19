@@ -1,14 +1,14 @@
 name: Release
 
-# Rolling preview release: once a day at 16:00 UTC (00:00 Beijing time),
-# resolve the latest master commit whose Android, Windows, and Linux builds are
-# all green (allowing an unchanged platform to reuse its latest green master
-# build when none of its watched paths changed since that commit, with per-
-# platform commit provenance explicitly recorded in the release notes and
-# VALIDATION.md) and refresh the single "preview" prerelease unless preview
-# already points to that commit. Maintainers can also dispatch this workflow
-# manually: leave tag blank to force-refresh preview, or provide an existing
-# v* tag for a formal single-commit release after its tag builds finish.
+# Rolling preview release: every push to master refreshes the single
+# "preview" prerelease to that latest commit (docs-only pushes are ignored,
+# and a newer push cancels an older in-flight preview assembly). The job
+# waits for that commit's Android, Windows, and Linux builds; a platform
+# whose watched paths did not change reuses its latest green master build,
+# with per-platform commit provenance recorded in the release notes and
+# VALIDATION.md. Maintainers can also dispatch this workflow manually:
+# leave tag blank to force-refresh preview, or provide an existing v* tag
+# for a formal single-commit release after its tag builds finish.
 # Assembly first reuses a passing ios.yml push run on the same commit when
 # available, falling back to the shared workflow_call iOS build otherwise; iOS
 # failure is reported in the release notes and validation without blocking the
@@ -17,9 +17,13 @@ name: Release
 # Re-running is safe: the preview release is rebuilt from scratch.
 
 on:
-  schedule:
-    # 每天 16:00 UTC（北京时间 00:00）检查并按需刷新预览版
-    - cron: '0 16 * * *'
+  push:
+    branches: [master]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.github/issue-assets/**'
+      - '.github/pr-assets/**'
   workflow_dispatch:
     inputs:
       tag:
@@ -34,13 +38,13 @@ permissions:
 
 concurrency:
   group: release-${{ inputs.tag || 'preview' }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ inputs.tag == '' }}
 
 jobs:
   runs:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 90
     outputs:
       ready: ${{ steps.runs.outputs.ready }}
       sha: ${{ steps.runs.outputs.sha }}
@@ -301,9 +305,63 @@ jobs:
                       return True
               return False
 
+
+          # On push, preview always targets the pushed (latest) commit: wait
+          # for its platform builds to finish instead of falling back to an
+          # older green commit. A platform with no run at this commit whose
+          # watched paths changed gets a grace period for its run to appear.
+          if event_name == 'push':
+              import time
+              deadline = time.time() + 75 * 60
+              appear_deadline = time.time() + 10 * 60
+              while True:
+                  pending = []
+                  for plat in ('android', 'windows', 'linux'):
+                      run = latest_runs[plat].get(latest_master_sha)
+                      if run is None:
+                          # No run at the tip (paths unchanged there): the
+                          # nearest earlier run is the one we will reuse, so
+                          # wait for it if it is still building.
+                          for sha_j in chain:
+                              if sha_j in latest_runs[plat]:
+                                  run = latest_runs[plat][sha_j]
+                                  break
+                      if run is not None:
+                          if run.get('status') != 'completed':
+                              pending.append(plat)
+                      elif time.time() < appear_deadline and platform_paths_changed(
+                          plat, chain[1] if len(chain) > 1 else latest_master_sha,
+                          latest_master_sha,
+                      ):
+                          pending.append(plat + '(awaiting run)')
+                  if not pending:
+                      break
+                  if time.time() > deadline:
+                      print(f'::error::Timed out waiting for builds of {latest_master_sha}: {pending}')
+                      raise SystemExit(1)
+                  print(f'Waiting for {latest_master_sha[:7]} builds: {pending}')
+                  time.sleep(30)
+                  for key, workflow in workflows.items():
+                      data = gh_api(
+                          f'repos/{repo}/actions/workflows/{workflow}/runs'
+                          '?branch=master&event=push&per_page=100'
+                      )
+                      by_sha = {}
+                      for run in data.get('workflow_runs', []):
+                          if run.get('head_branch') == 'master' and run.get('event') == 'push':
+                              sha = run['head_sha']
+                              prev = by_sha.get(sha)
+                              if prev is None or (run.get('created_at', ''), run['id']) > (
+                                  prev.get('created_at', ''), prev['id'],
+                              ):
+                                  by_sha[sha] = run
+                      latest_runs[key] = by_sha
+
           required = ('android', 'windows', 'linux')
           selected = None
-          for idx, candidate_sha in enumerate(chain):
+          # Preview selection is the latest master commit only; never fall
+          # back to an older green commit.
+          for idx, candidate_sha in enumerate(chain[:1]):
               resolved = {}
               ok = True
               for plat in required:
@@ -333,10 +391,7 @@ jobs:
                       break
               if not ok:
                   continue
-              # Snap release commit to the newest build commit among the three
-              # required platforms so docs-only commits never trigger refreshes.
-              target_idx = min(resolved[p]['idx'] for p in required)
-              target_sha = chain[target_idx]
+              target_sha = candidate_sha
               ios_run = latest_runs['ios'].get(target_sha)
               ios_id = (
                   str(ios_run['id'])
@@ -363,20 +418,15 @@ jobs:
                   'Android, Windows, and Linux push builds.'
               )
               print(msg)
-              if event_name == 'workflow_dispatch':
+              if event_name in ('push', 'workflow_dispatch'):
                   print(f'::error::{msg}')
                   raise SystemExit(1)
               with open(output_path, 'a', encoding='utf-8') as out:
                   out.write('ready=false\n')
               raise SystemExit(0)
 
-          if selected['sha'] != latest_master_sha:
-              print(
-                  f"Latest master commit {latest_master_sha} is not a newer all-green build commit; "
-                  f"selecting {selected['sha']}."
-              )
 
-          if event_name == 'schedule':
+          if event_name == 'push':
               existing_release = gh_api(
                   f'repos/{repo}/releases/tags/preview', allow_not_found=True
               )
@@ -390,7 +440,7 @@ jobs:
               )
               if current_preview_sha == selected['sha']:
                   print(
-                      f"Preview release already points to latest green master commit {selected['sha']}; skipping."
+                      f"Preview release already points to latest master commit {selected['sha']}; skipping."
                   )
                   with open(output_path, 'a', encoding='utf-8') as out:
                       out.write('ready=false\n')
@@ -467,33 +517,30 @@ jobs:
         run: |
           set -euo pipefail
           ios_run_id="${IOS_REUSED_ID:-$GITHUB_RUN_ID}"
-          gh run download "$ios_run_id" --name fqapp-ios-unsigned --dir artifacts/ios/package
-          gh run download "$ios_run_id" --name ios-validation --dir artifacts/ios/validation
+          gh run download "$ios_run_id" --name novel-sound-ios-unsigned --dir artifacts/ios/package
           pubspec_version=$(awk '/^version:/ {print $2}' pubspec.yaml)
           ipa="fqapp-$pubspec_version-ios-unsigned.ipa"
           (cd artifacts/ios/package && sha256sum --check "$ipa.sha256")
           test -s "artifacts/ios/package/$ipa"
-          python3 - "artifacts/ios/package/$ipa" <<'PY'
+          python3 - "artifacts/ios/package/$ipa" "$pubspec_version" <<'PY'
+          import plistlib
           import sys
           import zipfile
 
-          ipa = sys.argv[1]
+          ipa, expected_version = sys.argv[1:]
           with zipfile.ZipFile(ipa) as zf:
               bad = zf.testzip()
               if bad is not None:
                   raise SystemExit(f'Corrupt ZIP entry in iOS IPA: {bad}')
-              names = {name.replace('\\', '/') for name in zf.namelist()}
-          required = {'Payload/Runner.app/Runner', 'Payload/Runner.app/Info.plist'}
-          missing = sorted(required - names)
-          if missing:
-              raise SystemExit(f'iOS IPA missing required entries: {missing}')
+              required = {'Payload/Runner.app/Runner', 'Payload/Runner.app/Info.plist'}
+              missing = sorted(required.difference(zf.namelist()))
+              if missing:
+                  raise SystemExit(f'iOS IPA missing required entries: {missing}')
+              info = plistlib.loads(zf.read('Payload/Runner.app/Info.plist'))
+          version = f"{info['CFBundleShortVersionString']}+{info['CFBundleVersion']}"
+          if version != expected_version:
+              raise SystemExit(f'iOS IPA version {version} does not match pubspec {expected_version}')
           PY
-          jq -e --arg sha "$SHA" --arg version "$pubspec_version" '
-            .app_commit == $sha and .app_version == $version and
-            .handshake.backendHealthy == true and .handshake.rootShellRendered == true and
-            (.handshake.hash | type == "number") and (.handshake.version | type == "string") and
-            .physical_device_runtime_verified == false and .device_validation == "compile-and-link-only"
-          ' artifacts/ios/validation/build/validation/ios/validation.json
 
       - name: Record iOS availability and validation
         id: ios_status
@@ -525,9 +572,8 @@ jobs:
             if { [ -n "$IOS_REUSED_ID" ] || [ "$IOS_RESULT" = success ]; } && [ "$IOS_ASSETS_OUTCOME" = success ]; then
               echo 'available=true' >> "$GITHUB_OUTPUT"
               echo "- iOS：\`fqapp-ios-v$base_version-unsigned.ipa\`；$usage" > ios-release-note.md
-              echo "- IPA：fqapp-ios-v$base_version-unsigned.ipa；已核对上游 SHA256 与验证记录的提交和版本。"
-              echo "- 核心握手（模拟器实际启动）：$(jq -c '.handshake' artifacts/ios/validation/build/validation/ios/validation.json)"
-              echo '- 真机未验证：仅完成设备 App 编译与链接；安装、签名侧载和业务交互均未验证。'
+              echo "- IPA：fqapp-ios-v$base_version-unsigned.ipa；已核对上游 SHA256、包结构与包内版本 $pubspec_version。"
+              echo '- 仅验证构建产物，未验证签名、安装、启动或业务交互。'
             else
               echo 'available=false' >> "$GITHUB_OUTPUT"
               if [ -n "$IOS_REUSED_ID" ]; then
@@ -536,18 +582,16 @@ jobs:
                 reason='iOS artifact 下载或校验失败（Download and verify optional iOS artifacts 步骤）'
               else
                 detail=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
-                  --jq '.jobs[] | select((.name | startswith("ios / ")) or (.name | endswith("Build unsigned IPA and launch iOS simulator"))) | .name as $job | .steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\($job): \(.name) [\(.conclusion)]"' \
+                  --jq '.jobs[] | select(.name | startswith("ios / ")) | .name as $job | .steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\($job): \(.name) [\(.conclusion)]"' \
                   | paste -sd ';' -) || detail=''
                 reason="iOS job 结果为 $IOS_RESULT${detail:+；失败阶段：$detail}"
               fi
               echo "::warning::本次${release_kind}缺 IPA：$reason。$ios_run_url" >&2
               echo "- iOS：本次${release_kind}缺 IPA；原因：$reason（[CI 日志]($ios_run_url)）。$usage" > ios-release-note.md
               echo "- 本次${release_kind}缺 IPA；原因：$reason。其他平台继续发布。"
-              echo '- 核心握手：本次未取得完整且通过校验的 IPA 与握手记录，详见本次 CI 日志。'
-              echo '- 真机未验证。'
             fi
             echo
-          } > ios-validation.md
+          } > ios-build.md
 
       - name: Assemble and verify release assets
         id: assemble
@@ -838,7 +882,7 @@ jobs:
             echo '- 还需要基础 glibc / libgcc / libstdc++ 与 GTK/GLib 依赖闭包；图形与 D-Bus 会话、已解锁的 Secret Service 提供者、桌面对应的 portal 后端均由系统提供。系统朗读需用户配置 Speech Dispatcher 与语音后端。'
             echo '- Linux 仍属实验性产物；CI 构建、源码与校验值核对不代表真机、全新安装、升级/降级数据兼容、音频/桌面会话或许可验收已经完成。'
             echo
-            cat ios-validation.md
+            cat ios-build.md
             echo '```'
             cat out/SHA256SUMS
             echo '```'
@@ -939,7 +983,7 @@ jobs:
           ls -la out
 
       - name: Publish the rolling preview release
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')
         env:
           IOS_AVAILABLE: ${{ steps.ios_status.outputs.available }}
         run: |
@@ -958,7 +1002,7 @@ jobs:
           {
             echo "## 最新预览版（滚动更新）"
             echo
-            echo "这是 master 分支最新成功构建的**预览版**，每天北京时间 00:00 自动刷新（也可手动触发），不是正式发布。正式版请看 Releases 里的 Latest。"
+            echo "这是 master 分支最新提交的**预览版**，每次推送 master 后自动刷新（也可手动触发），不是正式发布。正式版请看 Releases 里的 Latest。"
             echo
             echo "- 包含版本：$base_version（提交 \`$short_sha\`，构建于 $built_at）"
             if [ "$mixed_commits" = true ]; then
@@ -1022,14 +1066,15 @@ jobs:
           PY
           git tag -f "$RELEASE_TAG" "$SHA"
           git push -f origin "refs/tags/$RELEASE_TAG"
-          if gh release view "$RELEASE_TAG" --json id; then
-            gh release upload "$RELEASE_TAG" out/* --clobber
-          else
-            gh release create "$RELEASE_TAG" out/* \
-              --title "最新预览版（$base_version @ $short_sha）" \
-              --notes-file notes.md \
-              --prerelease
+          # Recreate the release each refresh so its published date is the
+          # refresh time, not the first creation time. The tag is kept.
+          if gh release view "$RELEASE_TAG" --json id >/dev/null 2>&1; then
+            gh release delete "$RELEASE_TAG" --yes
           fi
+          gh release create "$RELEASE_TAG" out/* \
+            --title "最新预览版（$base_version @ $short_sha）" \
+            --notes-file notes.md \
+            --prerelease
           python3 - <<'PY'
           import json, os, subprocess
           from pathlib import Path

@@ -949,24 +949,47 @@ class DesktopPlatform with WindowListener {
         }
       case 'fqapp/downloads':
         if (method == 'saveText') {
-          final path = await _save(
-            args['fileName'] as String,
-            Uint8List.fromList(utf8.encode(args['text'] as String)),
-            [
-              switch ((args['fileName'] as String)
-                  .split('.')
-                  .last
-                  .toLowerCase()) {
-                'json' => 'json',
-                'md' => 'md',
-                _ => 'txt',
-              },
-            ],
-          );
+          final fileName = args['fileName'] as String;
+          final rawBytes = args['bytes'];
+          final bytes = rawBytes is Uint8List
+              ? rawBytes
+              : Uint8List.fromList(utf8.encode(args['text'] as String));
+          final path = await _save(fileName, bytes, [
+            switch (fileName.split('.').last.toLowerCase()) {
+              'json' => 'json',
+              'md' => 'md',
+              _ => 'txt',
+            },
+          ]);
           if (path == null) {
             throw PlatformException(code: 'cancelled', message: '已取消保存');
           }
           // iOS 的分享面板写的是应用私有临时目录,不能报成「下载目录」。
+          return {'path': path, 'public': !isIOSPlatform};
+        }
+        if (method == 'saveBytes') {
+          final fileName = args['fileName'];
+          final rawBytes = args['bytes'];
+          if (fileName is! String ||
+              fileName.trim().isEmpty ||
+              rawBytes is! Uint8List ||
+              rawBytes.isEmpty) {
+            throw PlatformException(
+              code: 'invalid_argument',
+              message: '导出文件名或内容无效',
+            );
+          }
+          final extension = fileName.split('.').last.toLowerCase();
+          if (extension != 'epub') {
+            throw PlatformException(
+              code: 'invalid_argument',
+              message: '仅允许保存 EPUB 文件',
+            );
+          }
+          final path = await _save(fileName, rawBytes, const ['epub']);
+          if (path == null) {
+            throw PlatformException(code: 'cancelled', message: '已取消保存');
+          }
           return {'path': path, 'public': !isIOSPlatform};
         }
         if (method == 'saveImage') {
@@ -1293,8 +1316,8 @@ class DesktopPlatform with WindowListener {
       );
       return;
     }
-    if (isIOSPlatform) {
-      // iOS 只有一个进程级亮屏开关,reader/player 两份投票已经在 _setAwake
+    if (isIOSPlatform || isMacOSDesktop) {
+      // iOS / macOS 只有一个进程级亮屏开关,reader/player 两份投票已经在 _setAwake
       // 里合成为一个值:某一方撤回自己的票,不能让另一方的常亮跟着一起没。
       if (_readerAwake || _playerAwake) {
         await WakelockPlus.enable();
@@ -1331,11 +1354,6 @@ class DesktopPlatform with WindowListener {
       }
       return;
     }
-    final call = DynamicLibrary.open('kernel32.dll')
-        .lookupFunction<Uint32 Function(Uint32), int Function(int)>(
-          'SetThreadExecutionState',
-        );
-    call(0x80000000 | (_readerAwake || _playerAwake ? 3 : 0));
   }
 
   String _safeName(String name) =>
@@ -1560,8 +1578,14 @@ class DesktopPlatform with WindowListener {
       acceptedTypeGroups: [
         _openTypeGroup(
           label: '本地书籍',
-          extensions: ['txt', 'epub'],
-          iosTypes: ['public.plain-text', 'org.idpf.epub-container'],
+          extensions: ['txt', 'epub', 'pdf', 'mobi', 'azw3'],
+          iosTypes: [
+            'public.plain-text',
+            'org.idpf.epub-container',
+            'com.adobe.pdf',
+            'com.amazon.mobipocket-ebook',
+            'com.amazon.azw3-ebook',
+          ],
         ),
       ],
     );
@@ -1574,8 +1598,14 @@ class DesktopPlatform with WindowListener {
       acceptedTypeGroups: [
         _openTypeGroup(
           label: '本地书籍',
-          extensions: ['txt', 'epub'],
-          iosTypes: ['public.plain-text', 'org.idpf.epub-container'],
+          extensions: ['txt', 'epub', 'pdf', 'mobi', 'azw3'],
+          iosTypes: [
+            'public.plain-text',
+            'org.idpf.epub-container',
+            'com.adobe.pdf',
+            'com.amazon.mobipocket-ebook',
+            'com.amazon.azw3-ebook',
+          ],
         ),
       ],
     );
@@ -1629,7 +1659,13 @@ class DesktopPlatform with WindowListener {
             }
           } else if (entity is File) {
             final lower = name.toLowerCase();
-            if (!lower.endsWith('.txt') && !lower.endsWith('.epub')) continue;
+            if (!lower.endsWith('.txt') &&
+                !lower.endsWith('.epub') &&
+                !lower.endsWith('.pdf') &&
+                !lower.endsWith('.mobi') &&
+                !lower.endsWith('.azw3')) {
+              continue;
+            }
             if (files.length >= 500) {
               truncated = true;
               break;
@@ -1679,16 +1715,7 @@ class DesktopPlatform with WindowListener {
       throw PlatformException(code: 'file_size', message: '书籍不能超过 32 MB');
     }
     final bytes = await file.readAsBytes();
-    final isTxt = entry.name.toLowerCase().endsWith('.txt');
-    final text = Platform.isLinux && isTxt
-        ? await decodeLinuxText(bytes)
-        : null;
-    return {
-      'name': entry.name,
-      'bytes': bytes,
-      'byteLength': bytes.length,
-      if (isTxt) 'text': text ?? decodeDesktopText(bytes),
-    };
+    return {'name': entry.name, 'bytes': bytes, 'byteLength': bytes.length};
   }
 
   Future<Map<String, dynamic>> _readPickedXFile(XFile file) async {
@@ -1696,16 +1723,7 @@ class DesktopPlatform with WindowListener {
       throw PlatformException(code: 'file_size', message: '书籍不能超过 32 MB');
     }
     final bytes = await file.readAsBytes();
-    final isTxt = file.name.toLowerCase().endsWith('.txt');
-    final text = Platform.isLinux && isTxt
-        ? await decodeLinuxText(bytes)
-        : null;
-    return {
-      'name': file.name,
-      'bytes': bytes,
-      'byteLength': bytes.length,
-      if (isTxt) 'text': text ?? decodeDesktopText(bytes),
-    };
+    return {'name': file.name, 'bytes': bytes, 'byteLength': bytes.length};
   }
 }
 

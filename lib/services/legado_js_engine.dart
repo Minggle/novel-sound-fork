@@ -274,7 +274,14 @@ class LegadoJsEngine {
     final code = rawCode.trim();
     if (code.isEmpty) return ctx.result;
 
-    await _store.hydrateSourceSession(ctx.source.sourceKey);
+    try {
+      await _store.hydrateSourceSession(
+        ctx.source.sourceKey,
+        loadCookies: ctx.source.enabledCookieJar || code.contains('cookie'),
+      );
+    } catch (_) {
+      // Optional session hydration failure must not crash JS rule evaluation.
+    }
 
     final interpreter = JSInterpreter();
     _registerHostChannels(interpreter, ctx);

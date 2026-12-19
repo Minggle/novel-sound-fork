@@ -60,6 +60,8 @@ final class SecureKeyBridge {
         default:
           result(FlutterMethodNotImplemented)
         }
+      } catch let error as KeychainError {
+        result(FlutterError(code: "KEYCHAIN", message: error.localizedDescription, details: Int(error.status)))
       } catch {
         result(FlutterError(code: "KEYCHAIN", message: error.localizedDescription, details: nil))
       }

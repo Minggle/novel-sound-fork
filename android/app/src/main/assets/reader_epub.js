@@ -13,7 +13,7 @@
   const paintImages = new Map();
   const publisherViewportStyles = new Map(), publisherViewportMedia = new Map();
   let pointerDown = false, downX = 0, downY = 0, downAt = 0, moved = false, suppressClick = false;
-  let lastTapAt = 0, lastTapX = 0, lastTapY = 0;
+  let lastTapAt = 0, lastTapX = 0, lastTapY = 0, applyTimer;
   const byText = new Map();
   const raf = () => new Promise(resolve => requestAnimationFrame(resolve));
   const number = (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
@@ -91,7 +91,7 @@
     return result;
   }
   function applyProjectedStyles() {
-    const f=options.features||{}, publisher=f.publisher!==false, off=key=>!publisher||f[key]===false;
+    const f=options.features||{}, publisher=f.publisher===true, off=key=>!publisher||f[key]===false;
     const allow=key=>!publisher||(key==='font-size'?off('size'):/^font/.test(key)?off('font'):/decoration|shadow|background|border/.test(key)?off('decoration'):/color/.test(key)?off('color'):off('paragraph'));
     const next=[];
     for (const entry of baseEntries) {
@@ -423,14 +423,17 @@
     }
   }
   function readerStyles() {
-    const o = options, f = o.features || {}, off = key => f.publisher === false || f[key] === false;
+    const o = options, f = o.features || {}, off = key => f.publisher !== true || f[key] === false;
+    const overrideColor = off('color') || o.forceColor === true;
     releasePaintBody();
     restoreProjectedStyles();
     for (const [el, value] of original) if (el.isConnected) { if (value === null) el.removeAttribute('style'); else el.setAttribute('style', value); }
     const set = (el, key, value) => el.style.setProperty(key, String(value), 'important');
     const root = document.documentElement, body = document.body;
     const family = o.fontPath ? 'fq-reader-body' : o.fontFamily || 'sans-serif', titleFamily = o.titleFontPath ? 'fq-reader-title' : family;
-    let css = '@font-face{font-family:fq-reader-body;src:url("/__reader_font/body")}@font-face{font-family:fq-reader-title;src:url("/__reader_font/title")}';
+    const bodyFontUrl = '/__reader_font/body?f=' + encodeURIComponent(o.fontPath || '');
+    const titleFontUrl = '/__reader_font/title?f=' + encodeURIComponent(o.titleFontPath || '');
+    let css = `@font-face{font-family:fq-reader-body;src:url(${JSON.stringify(bodyFontUrl)})}@font-face{font-family:fq-reader-title;src:url(${JSON.stringify(titleFontUrl)})}`;
     for(const [family,url] of projectionFonts)css+=`@font-face{font-family:${JSON.stringify(family)};src:url(${JSON.stringify(url)})}`;
     set(root, 'margin', 0); set(root, 'padding', 0); set(root, 'background-color', o.transparentBackground ? 'transparent' : o.background || 'transparent');
     set(body, 'box-sizing', 'border-box'); set(body, 'margin', 0);
@@ -438,13 +441,14 @@
     set(body, 'min-height', `${viewportHeight()}px`); set(body, 'overflow-wrap', 'anywhere');
     if (off('font')) set(root, 'font-family', family);
     if (off('size')) set(root, 'font-size', `${number(o.fontSize, 20)}px`);
-    if (off('color')) set(root, 'color', o.color || '#222');
+    if (overrideColor) set(root, 'color', o.color || '#222');
+    else if (o.color) root.style.setProperty('color', String(o.color));
     if (off('paragraph')) set(root, 'line-height', number(o.lineHeight, 1.5));
     for (const el of [body, ...body.querySelectorAll('*')]) {
       if(el.closest('[data-fq-reader-runtime]'))continue;
       if (off('font')) { set(el, 'font-family', family); set(el, 'font-weight', number(o.fontWeight, 400)); set(el, 'font-style', 'normal'); }
       if (off('size')) set(el, 'font-size', `${number(o.fontSize, 20)}px`);
-      if (off('color')) set(el, 'color', o.color || '#222');
+      if (overrideColor) set(el, 'color', el.tagName === 'A' ? (o.accentColor || '#5577bb') : (o.color || '#222'));
       if (off('decoration')) { for (const key of ['background-image','box-shadow','text-shadow','border','text-decoration']) set(el, key, 'none'); set(el, 'background-color', 'transparent'); }
       if (off('paragraph') && /^(P|DIV|SECTION|ARTICLE|LI|BLOCKQUOTE|H[1-6])$/.test(el.tagName)) {
         set(el, 'margin-top', 0); set(el, 'margin-bottom', `${number(o.paragraphSpacingPx, number(o.paragraphSpacing, 12))}px`); set(el, 'padding', 0);
@@ -457,6 +461,10 @@
       set(el, 'color', o.titleColor || o.color || '#222'); set(el, 'line-height', number(o.titleLineHeight, o.lineHeight || 1.5)); set(el, 'text-align', o.titleAlign || 'start');
       set(el, 'margin-top', `${number(o.titleTop, 0)}px`); set(el, 'margin-bottom', `${number(o.titleBottom, 0)}px`); set(el, 'text-indent', 0); set(el, 'letter-spacing', `${number(o.titleLetterSpacing, number(o.letterSpacing, 0))}px`);
       if (o.titleHidden) set(el, 'display', 'none');
+    } else if (overrideColor) {
+      for (const el of body.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+        set(el, 'color', o.titleColor || o.color || '#222');
+      }
     }
     if (off('initial')) {
       css += 'body *::first-letter{initial-letter:normal!important;float:none!important;font-size:inherit!important;font-family:inherit!important;font-weight:inherit!important;line-height:inherit!important;color:inherit!important;margin:0!important;padding:0!important;background:none!important;vertical-align:baseline!important}';
@@ -509,7 +517,7 @@
       readerStyles();adaptPublisherViewport();applyProjectedStyles();applyBubbles();
       try { await Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, 2500))]); } catch (_) {}
       if(document.fonts)for(const face of document.fonts)if(face.status==='error'&&(projectionFonts.has(face.family.replace(/^['"]|['"]$/g,''))||/^fq-reader-(body|title)$/.test(face.family.replace(/^['"]|['"]$/g,''))))throw new Error('阅读字体加载失败: '+face.family);
-      await Promise.all(Array.from(document.images).filter(image => !image.complete).map(image => new Promise(resolve => {
+      if (reason !== 'style') await Promise.all(Array.from(document.images).filter(image => !image.complete).map(image => new Promise(resolve => {
         image.addEventListener('load', resolve, { once: true }); image.addEventListener('error', resolve, { once: true }); setTimeout(resolve, 1500);
       })));
       await raf(); await raf(); if (mine !== generation) return;
@@ -693,7 +701,7 @@
         if(moved&&Math.abs(dx)>Math.max(24,number(options.pageTouchSlop,8)*3)&&Math.abs(dx)>Math.abs(dy)*1.5){suppressClick=true;send({type:'turnRequest',direction:dx<0?1:-1});setTimeout(()=>{suppressClick=false;},350);}
       },{passive:true});
       document.addEventListener('touchcancel',()=>{pointerDown=false;gesture(false);},{passive:true});
-      document.addEventListener('click',event=>{const target=event.target instanceof Element?event.target:null;if(target&&target.closest('a[href]'))event.preventDefault();clearTimeout(clickTimer);clickTimer=setTimeout(()=>clickAt(event,'tap'),310);});
+      document.addEventListener('click',event=>{const target=event.target instanceof Element?event.target:null;if(target&&target.closest('a[href]'))event.preventDefault();clearTimeout(clickTimer);if(options.doubleTap)clickTimer=setTimeout(()=>clickAt(event,'tap'),310);else clickAt(event,'tap');});
       document.addEventListener('dblclick',event=>{event.preventDefault();clearTimeout(clickTimer);clickAt(event,'doubleTap');});
       const offset = number(value.offset, 0);
       savedOffset = offset < 0 ? -1 : clamp(offset, 0, sourceLength);
@@ -898,8 +906,12 @@
       emit({type:'error',code:'UNSUPPORTED_COMMAND',message:'不支持的 EPUB 命令: '+value.name,requestId:value.requestId},item);
     }
     function applyWindow(next){
-      beginLayout(captureAnchor()||state.lastAnchor,'style');state.options=next||state.options;applyBackground();
-      for(const item of state.documents){if(child(item)){item.ready=false;child(item).apply(childOptions());}}
+      state.options=next||state.options;
+      clearTimeout(applyTimer);
+      applyTimer=setTimeout(()=>{
+        beginLayout(captureAnchor()||state.lastAnchor,'style');applyBackground();
+        for(const item of state.documents){if(child(item)){item.ready=false;child(item).apply(childOptions());}}
+      },24);
     }
     addEventListener('scroll',()=>{
       if(state.busy)return;
@@ -911,6 +923,12 @@
     prepareWindow(value);
   }
   window.__fqEpub={boot,bootWindow,prepareWindow:bootWindow,measure,view,fragmentSource,
-    apply(next){if(windowController)windowController.apply(next);else{options=next||options;settle(savedOffset,'style');}},
+    apply(next){
+      if(windowController)windowController.apply(next);
+      else{
+        options=next||options;clearTimeout(applyTimer);
+        applyTimer=setTimeout(()=>{applyTimer=null;settle(savedOffset,'style');},24);
+      }
+    },
     command(value){if(windowController)windowController.command(value);else command(value);}};
 })();

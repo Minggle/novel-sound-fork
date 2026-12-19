@@ -1374,7 +1374,7 @@ packages:
     source: hosted
     version: "7.0.1"
   xpath_selector:
-    dependency: "direct main"
+    dependency: transitive
     description:
       name: xpath_selector
       sha256: "6d8295565a34a6e2821a0721592e584c70421e52a0f54955e0c8e41963db7c90"

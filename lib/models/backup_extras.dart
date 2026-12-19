@@ -50,6 +50,7 @@ const Set<String> portableSettingsAllowlist = {
   'reader_continuous_reading',
   'reader_scroll_chapter_mode',
   'reader_eink_refresh_interval',
+  'reader_eink_refresh_mode',
   'reader_instant_swipe_turn',
   'reader_tap_left_turns_next',
   'reader_tap_zones',
@@ -72,6 +73,7 @@ const Set<String> portableSettingsAllowlist = {
   'shelfFeaturedCount',
   'shelfRepeatFill',
   'classic_bookshelf_layout',
+  'classic_shelf_header_style',
   // Startup & interaction preferences.
   'startup_default_page',
   'startup_auto_open_last_read',

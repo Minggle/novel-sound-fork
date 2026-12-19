@@ -2,12 +2,27 @@ part of 'player_page.dart';
 
 /// 播放页的 Android 画中画（PiP）生命周期。
 extension _PlayerPageWindowing on _PlayerPageState {
+  /// Whether playback still counts as foreground. Android PiP pauses the
+  /// Activity (Flutter sees inactive/paused) while the small window keeps
+  /// playing, so PiP must count as active — the same rule
+  /// [VideoPlayerChrome] already applies. A detached state still stops.
+  bool _playbackActive(AppLifecycleState? state) =>
+      playbackAppIsActive(state) ||
+      (state != AppLifecycleState.detached &&
+          PipService.instance.inPictureInPicture.value);
+
   void _onPictureInPictureChanged() {
     if (PipService.instance.inPictureInPicture.value) {
       _pipEntryPending = false;
       if (_externalPanelOpen) unawaited(Navigator.maybePop(context));
     }
     if (mounted) _setState(() {});
+    // Android may report the lifecycle change before or after the PiP flag,
+    // and episode completion can land in between. Reconcile here as well so
+    // the next episode starts in PiP without waiting for the user to expand.
+    _syncWatchClock();
+    _resumePendingAutoplay();
+    _updatePrefetch();
   }
 
   Future<void> _loadPictureInPictureSupport() async {

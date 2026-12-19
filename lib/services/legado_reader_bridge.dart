@@ -19,6 +19,12 @@ class LegadoReaderBridge {
 
   static const _savedBooksKey = 'fq_legado_saved_books_v1';
 
+  @visibleForTesting
+  static Future<SharedPreferences> Function()? preferencesProviderForTest;
+
+  static Future<SharedPreferences> _getPrefs() =>
+      (preferencesProviderForTest ?? SharedPreferences.getInstance)();
+
   static bool isLegadoBookId(String id) => id.startsWith('legado:');
 
   static bool isLegadoItem(MediaItem item) =>
@@ -42,30 +48,37 @@ class LegadoReaderBridge {
 
   /// Persist a Legado book's URL/source mapping so tapping it from Bookshelf or
   /// Reading History after a cold restart restores the full source & TOC.
-  static Future<void> rememberBook(
+  ///
+  /// Best-effort: returns `false` instead of throwing so an optional cold-start
+  /// mapping failure never blocks already-fetched details or opening the reader.
+  static Future<bool> rememberBook(
     LegadoBookSource source,
     LegadoBookItem book,
   ) async {
-    final prefs = await SharedPreferences.getInstance();
-    final map = _decodeSavedMap(prefs.getString(_savedBooksKey));
-    map[book.scopedBookId] = {
-      'sourceUrl': source.bookSourceUrl,
-      'sourceName': source.bookSourceName,
-      'bookUrl': book.bookUrl,
-      'name': book.name,
-      'author': book.author,
-      'intro': book.intro,
-      'kind': book.kind,
-      'lastChapter': book.lastChapter,
-      'coverUrl': book.coverUrl,
-      'wordCount': book.wordCount,
-      'tocUrl': book.tocUrl,
-    };
-    await prefs.setString(_savedBooksKey, jsonEncode(map));
+    try {
+      final prefs = await _getPrefs();
+      final map = _decodeSavedMap(prefs.getString(_savedBooksKey));
+      map[book.scopedBookId] = {
+        'sourceUrl': source.bookSourceUrl,
+        'sourceName': source.bookSourceName,
+        'bookUrl': book.bookUrl,
+        'name': book.name,
+        'author': book.author,
+        'intro': book.intro,
+        'kind': book.kind,
+        'lastChapter': book.lastChapter,
+        'coverUrl': book.coverUrl,
+        'wordCount': book.wordCount,
+        'tocUrl': book.tocUrl,
+      };
+      return await prefs.setString(_savedBooksKey, jsonEncode(map));
+    } catch (_) {
+      return false;
+    }
   }
 
   static Future<LegadoBookItem?> loadRememberedBook(String scopedBookId) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     final map = _decodeSavedMap(prefs.getString(_savedBooksKey));
     final raw = map[scopedBookId];
     if (raw is! Map) return null;
@@ -134,6 +147,7 @@ class LegadoReaderBridge {
           chapters: readerChapters,
           startIndex: safeIndex,
           localOnly: true,
+          canRefreshChapter: true,
           shelfItem: shelfItem,
           chapterLoader: (Chapter ch) async {
             final target = byId[ch.itemId];

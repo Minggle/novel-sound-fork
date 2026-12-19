@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -11,25 +10,28 @@ import '../models/media_item.dart';
 import 'backend_service.dart';
 import 'plugin_host_ffi.dart';
 
-/// Official plugin bundled inside the app assets and installed automatically
-/// on first run (can be disabled/uninstalled by the user and restored anytime).
-class BundledOfficialPlugin {
-  const BundledOfficialPlugin({required this.id, required this.assetPath});
+const legacyOfficialSources = {
+  'org.fqapp.novel_official',
+  'org.fqapp.short_drama_discover',
+};
 
-  final String id;
-  final String assetPath;
+/// Compares two dot-separated plugin version strings (`<0` if [a] < [b],
+/// `0` if equal, `>0` if [a] > [b]).
+int comparePluginSemver(String a, String b) {
+  List<int> parse(String v) => v
+      .split('.')
+      .map((s) => int.tryParse(s.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0)
+      .toList(growable: false);
+  final pa = parse(a);
+  final pb = parse(b);
+  final len = pa.length > pb.length ? pa.length : pb.length;
+  for (var i = 0; i < len; i++) {
+    final av = i < pa.length ? pa[i] : 0;
+    final bv = i < pb.length ? pb[i] : 0;
+    if (av != bv) return av.compareTo(bv);
+  }
+  return 0;
 }
-
-const List<BundledOfficialPlugin> kBundledOfficialPlugins = [
-  BundledOfficialPlugin(
-    id: 'org.fqapp.novel_official',
-    assetPath: 'assets/plugins/novel_official.zip',
-  ),
-  BundledOfficialPlugin(
-    id: 'org.fqapp.short_drama_discover',
-    assetPath: 'assets/plugins/short_drama_discover.zip',
-  ),
-];
 
 class PluginInspection {
   const PluginInspection({
@@ -63,7 +65,6 @@ class PluginInspection {
   final String publisher;
 
   bool get isOfficial => trustLevel == 'official';
-  bool get isBuiltIn => kBundledOfficialPlugins.any((b) => b.id == id);
   bool get isUnsignedThirdParty =>
       !isOfficial && (publisher.isEmpty || publisher == 'unsigned');
   bool get usesSignedRequests => signedRequestHosts.isNotEmpty;
@@ -141,7 +142,6 @@ class InstalledPlugin {
   }
 
   bool get isOfficial => trustLevel == 'official';
-  bool get isBuiltIn => kBundledOfficialPlugins.any((b) => b.id == id);
   bool hasCapability(String cap) => capabilities.contains(cap);
   bool get supportsDiscover => hasCapability('discover');
   bool get supportsHome => hasCapability('home') || hasCapability('discover');
@@ -303,6 +303,20 @@ class PluginDiscoverItem {
     );
   }
 
+  Map<String, dynamic> toJson() => {
+    'bookId': bookId,
+    'title': title,
+    'author': author,
+    'category': category,
+    'intro': intro,
+    'latestChapter': latestChapter,
+    'status': status,
+    'tags': tags,
+    'coverUrl': coverUrl,
+    'hot': hot,
+    'wordCount': wordCount,
+  };
+
   static PluginDiscoverItem fromJson(Map<String, dynamic> j) =>
       PluginDiscoverItem(
         bookId: (j['bookId'] ?? '').toString(),
@@ -453,12 +467,14 @@ class PluginCategoryItem {
     required this.name,
     this.count = 0,
     this.cover = '',
+    this.group = '',
   });
 
   final String id;
   final String name;
   final int count;
   final String cover;
+  final String group;
 
   static PluginCategoryItem fromJson(Map<String, dynamic> j) =>
       PluginCategoryItem(
@@ -466,6 +482,9 @@ class PluginCategoryItem {
         name: (j['name'] ?? j['title'] ?? '').toString(),
         count: (j['count'] as num?)?.toInt() ?? 0,
         cover: (j['cover'] ?? '').toString(),
+        group: (j['group'] ?? j['dimension'] ?? j['dim'] ?? '')
+            .toString()
+            .trim(),
       );
 }
 
@@ -565,21 +584,33 @@ class PluginManager extends ChangeNotifier {
       'fq_uninstalled_builtin_plugins_v1';
 
   final List<InstalledPlugin> _plugins = [];
-  final Set<String> _uninstalledBuiltInIds = {};
+  final Set<String> _corruptedPluginIds = {};
+  final Set<String> _loadedPluginKeys = {};
   String? _activeSourceId;
-  bool _initialized = false;
+  bool _ready = false;
+  Future<void>? _initFuture;
+
+  String _loadKeyFor(InstalledPlugin plugin) =>
+      '${plugin.id}@${plugin.version}:${plugin.zipPath}';
+
+  void _invalidateLoadedPlugin(String id) {
+    _loadedPluginKeys.removeWhere((k) => k.startsWith('$id@'));
+  }
+
+  bool get isInitialized => _ready;
+
+  bool usesCore(String source) {
+    final id = source.trim();
+    return id.isEmpty ||
+        id == 'fanqie' ||
+        (legacyOfficialSources.contains(id) && findById(id) == null);
+  }
 
   @visibleForTesting
   PluginInspection Function(String zipPath)? inspectZipOverride;
 
   @visibleForTesting
   Future<Directory> Function()? documentsDirOverride;
-
-  @visibleForTesting
-  Future<Uint8List> Function(String assetPath)? assetBytesLoaderOverride;
-
-  @visibleForTesting
-  bool allowBuiltInInstallInTest = false;
 
   List<InstalledPlugin> get plugins => List.unmodifiable(_plugins);
 
@@ -590,25 +621,50 @@ class PluginManager extends ChangeNotifier {
     return null;
   }
 
-  /// True when at least one bundled official plugin is currently not installed
-  /// (e.g. uninstalled by the user) and can be restored via [restoreDefaultPlugins].
-  bool get hasMissingBuiltInPlugins => kBundledOfficialPlugins.any(
-    (b) => !_plugins.any((installed) => installed.id == b.id),
-  );
+  /// True if [plugin] is known corrupted (missing/empty ZIP file on disk or
+  /// previously failed native ZIP/SHA-256/WASM verification).
+  bool isPluginCorrupted(InstalledPlugin plugin) {
+    if (_corruptedPluginIds.contains(plugin.id)) return true;
+    if (Platform.environment.containsKey('FLUTTER_TEST') &&
+        documentsDirOverride == null) {
+      return false;
+    }
+    try {
+      final f = File(plugin.zipPath);
+      return !f.existsSync() || f.lengthSync() <= 0;
+    } catch (_) {
+      return true;
+    }
+  }
 
-  /// Currently selected first-class book source plugin ID, or `null` for the
-  /// built-in default source.
   String? get activeSourceId => _activeSourceId;
 
-  /// Active enabled & non-revoked plugin source, or `null` when using the
-  /// built-in default source.
+  /// Explicitly selected enabled & healthy plugin source, or `null` when no
+  /// explicit plugin is chosen.
   InstalledPlugin? get activePlugin {
     final id = _activeSourceId;
     if (id == null || id.isEmpty) return null;
     for (final item in _plugins) {
-      if (item.id == id && item.enabled && !item.isRevoked) return item;
+      if (item.id == id &&
+          item.enabled &&
+          !item.isRevoked &&
+          !isPluginCorrupted(item)) {
+        return item;
+      }
     }
     return null;
+  }
+
+  InstalledPlugin? resolvePluginForItemSource(String source) {
+    if (usesCore(source)) return null;
+    final plugin = findById(source.trim());
+    if (plugin == null ||
+        !plugin.enabled ||
+        plugin.isRevoked ||
+        isPluginCorrupted(plugin)) {
+      return null;
+    }
+    return plugin;
   }
 
   /// Switch the active first-class book source. Pass `null` to return to the
@@ -650,13 +706,6 @@ class PluginManager extends ChangeNotifier {
     return getApplicationDocumentsDirectory();
   }
 
-  Future<Uint8List> _loadAssetBytes(String assetPath) async {
-    final override = assetBytesLoaderOverride;
-    if (override != null) return override(assetPath);
-    final data = await rootBundle.load(assetPath);
-    return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-  }
-
   Future<void> _configureStorageRoot() async {
     if (Platform.environment.containsKey('FLUTTER_TEST') &&
         documentsDirOverride == null) {
@@ -674,113 +723,85 @@ class PluginManager extends ChangeNotifier {
     }
   }
 
-  Future<void> init() async {
-    if (_initialized) return;
-    _initialized = true;
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_prefsKey);
-    _activeSourceId = prefs.getString(_activeSourcePrefsKey);
-    _uninstalledBuiltInIds
-      ..clear()
-      ..addAll(prefs.getStringList(_uninstalledBuiltInPrefsKey) ?? const []);
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        final list = jsonDecode(raw);
-        if (list is List) {
-          _plugins
-            ..clear()
-            ..addAll(
-              list.whereType<Map>().map(
-                (e) => InstalledPlugin.fromJson(e.cast<String, dynamic>()),
-              ),
-            );
+  Future<void> init() {
+    if (_ready) return Future<void>.value();
+    return _initFuture ??= _doInit();
+  }
+
+  Future<void> _doInit() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefsKey);
+      _activeSourceId = prefs.getString(_activeSourcePrefsKey);
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final list = jsonDecode(raw);
+          if (list is List) {
+            _plugins
+              ..clear()
+              ..addAll(
+                list.whereType<Map>().map(
+                  (e) => InstalledPlugin.fromJson(e.cast<String, dynamic>()),
+                ),
+              );
+          }
+        } catch (_) {
+          // Ignore corrupt cache
         }
-      } catch (_) {
-        // Ignore corrupt cache
+      }
+      await _retireOfficialPackages(prefs);
+      if (_plugins.isNotEmpty) await _configureStorageRoot();
+      _ready = true;
+      notifyListeners();
+    } finally {
+      if (!_ready) {
+        _initFuture = null;
       }
     }
-    await _configureStorageRoot();
-    await _ensureBuiltInPluginsInstalled();
-    notifyListeners();
   }
 
-  Future<void> _ensureBuiltInPluginsInstalled() async {
-    if (Platform.environment.containsKey('FLUTTER_TEST') &&
-        !allowBuiltInInstallInTest) {
-      return;
+  Future<void> _retireOfficialPackages(SharedPreferences prefs) async {
+    final retired = _plugins
+        .where(
+          (plugin) =>
+              legacyOfficialSources.contains(plugin.id) &&
+              plugin.isOfficial &&
+              plugin.publisher == 'official:org.fqapp',
+        )
+        .toList();
+    _plugins.removeWhere(retired.contains);
+    if (legacyOfficialSources.contains(_activeSourceId) &&
+        findById(_activeSourceId!) == null) {
+      _activeSourceId = null;
+      await prefs.remove(_activeSourcePrefsKey);
     }
-    var changed = false;
-    for (final bundled in kBundledOfficialPlugins) {
-      if (_uninstalledBuiltInIds.contains(bundled.id)) continue;
-      if (_plugins.any((e) => e.id == bundled.id)) continue;
-      try {
-        await _installBundledAsset(bundled);
-        changed = true;
-      } catch (_) {
-        // Non-fatal if native host or asset is unavailable on current runner.
+    if (prefs.containsKey(_uninstalledBuiltInPrefsKey)) {
+      await prefs.remove(_uninstalledBuiltInPrefsKey);
+    }
+    if (retired.isEmpty) return;
+    if (!await _save()) return;
+    try {
+      final docs = await _resolveDocsDir();
+      for (final plugin in retired) {
+        final file = File(
+          p.join(docs.path, 'plugins', plugin.id, 'plugin.zip'),
+        );
+        if (!p.equals(file.path, plugin.zipPath) || !await file.exists()) {
+          continue;
+        }
+        await file.delete();
+        if (await file.parent.list().isEmpty) await file.parent.delete();
       }
-    }
-    if (changed) {
-      await _save();
+    } on Exception catch (error) {
+      debugPrint('旧书源安装包清理未完成：${error.runtimeType}');
     }
   }
 
-  Future<InstalledPlugin> _installBundledAsset(
-    BundledOfficialPlugin bundled,
-  ) async {
-    final docsDir = await _resolveDocsDir();
-    final pluginDir = Directory(p.join(docsDir.path, 'plugins', bundled.id));
-    await pluginDir.create(recursive: true);
-    final targetZip = p.join(pluginDir.path, 'plugin.zip');
-    final bytes = await _loadAssetBytes(bundled.assetPath);
-    await File(targetZip).writeAsBytes(bytes, flush: true);
-
-    final inspection = inspectZip(targetZip);
-    final installed = InstalledPlugin(
-      id: inspection.id,
-      name: inspection.name,
-      version: inspection.version,
-      author: inspection.author,
-      description: inspection.description,
-      zipPath: targetZip,
-      capabilities: inspection.capabilities,
-      httpHosts: inspection.httpHosts,
-      signedRequestHosts: inspection.signedRequestHosts,
-      trustLevel: inspection.trustLevel,
-      enabled: true,
-      publisher: inspection.publisher,
-    );
-    _plugins.removeWhere((item) => item.id == installed.id);
-    _plugins.add(installed);
-    return installed;
-  }
-
-  /// Restore any missing built-in official plugins that the user previously
-  /// uninstalled, without overwriting already-installed or upgraded plugins.
-  /// Returns the list of newly restored plugins.
-  Future<List<InstalledPlugin>> restoreDefaultPlugins() async {
-    await init();
-    final restored = <InstalledPlugin>[];
-    for (final bundled in kBundledOfficialPlugins) {
-      _uninstalledBuiltInIds.remove(bundled.id);
-      if (_plugins.any((e) => e.id == bundled.id)) continue;
-      final item = await _installBundledAsset(bundled);
-      restored.add(item);
-    }
-    await _save();
-    notifyListeners();
-    return restored;
-  }
-
-  Future<void> _save() async {
+  Future<bool> _save() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
+    return prefs.setString(
       _prefsKey,
       jsonEncode(_plugins.map((e) => e.toJson()).toList(growable: false)),
-    );
-    await prefs.setStringList(
-      _uninstalledBuiltInPrefsKey,
-      _uninstalledBuiltInIds.toList(growable: false),
     );
   }
 
@@ -804,11 +825,17 @@ class PluginManager extends ChangeNotifier {
   Future<InstalledPlugin> installZip(String sourceZipPath) async {
     await init();
     final inspection = inspectZip(sourceZipPath);
+    if (legacyOfficialSources.contains(inspection.id) &&
+        inspection.publisher == 'official:org.fqapp') {
+      throw StateError('官方内容已由默认书源直接提供，无需安装旧版插件');
+    }
+    if (_plugins.isEmpty) await _configureStorageRoot();
     final existing = findById(inspection.id);
 
     // Unload any previously loaded WASM instance before replacing plugin.zip.
     if (existing != null) {
       PluginHostFfi.tryOpen()?.unloadPlugin(existing.id);
+      _invalidateLoadedPlugin(existing.id);
     }
 
     final docsDir = await _resolveDocsDir();
@@ -843,7 +870,7 @@ class PluginManager extends ChangeNotifier {
     } else {
       _plugins.add(installed);
     }
-    _uninstalledBuiltInIds.remove(installed.id);
+    _corruptedPluginIds.remove(installed.id);
     await _save();
     notifyListeners();
     return installed;
@@ -856,6 +883,12 @@ class PluginManager extends ChangeNotifier {
     _plugins[idx] = _plugins[idx].copyWith(enabled: enabled);
     if (!enabled) {
       PluginHostFfi.tryOpen()?.unloadPlugin(id);
+      _invalidateLoadedPlugin(id);
+      if (_activeSourceId == id) {
+        _activeSourceId = null;
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove(_activeSourcePrefsKey);
+      }
     }
     await _save();
     notifyListeners();
@@ -867,13 +900,11 @@ class PluginManager extends ChangeNotifier {
     if (idx < 0) return;
     final removed = _plugins.removeAt(idx);
     PluginHostFfi.tryOpen()?.unloadPlugin(id);
+    _invalidateLoadedPlugin(id);
     if (_activeSourceId == id) {
       _activeSourceId = null;
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_activeSourcePrefsKey);
-    }
-    if (kBundledOfficialPlugins.any((b) => b.id == id)) {
-      _uninstalledBuiltInIds.add(id);
     }
     try {
       final dir = File(removed.zipPath).parent;
@@ -888,13 +919,13 @@ class PluginManager extends ChangeNotifier {
   @visibleForTesting
   void resetForTest() {
     _plugins.clear();
-    _uninstalledBuiltInIds.clear();
+    _corruptedPluginIds.clear();
+    _loadedPluginKeys.clear();
     _activeSourceId = null;
-    _initialized = false;
+    _ready = false;
+    _initFuture = null;
     inspectZipOverride = null;
     documentsDirOverride = null;
-    assetBytesLoaderOverride = null;
-    allowBuiltInInstallInTest = false;
   }
 
   Future<PluginDiscoverResult> discover(
@@ -902,19 +933,7 @@ class PluginManager extends ChangeNotifier {
     String genre = '全部',
     int limit = 20,
   }) async {
-    final host = PluginHostFfi.tryOpen();
-    if (host == null) {
-      throw StateError('WASM 插件宿主库未加载');
-    }
-    final baseUrl = BackendService.instance.baseUrl;
-    if (baseUrl.isNotEmpty) {
-      host.setCoreProxy(baseUrl);
-    }
-    final loaded = host.loadPlugin(plugin.zipPath);
-    if (loaded['ok'] != true) {
-      throw StateError((loaded['error'] ?? '插件加载失败').toString());
-    }
-    final res = host.invoke(plugin.id, 'discover', {
+    final res = await _invokeRaw(plugin, 'discover', {
       'channel': 'short_drama',
       'category': 'all',
       'filters': {
@@ -928,9 +947,6 @@ class PluginManager extends ChangeNotifier {
       'cursor': null,
       'limit': limit,
     });
-    if (res['ok'] != true) {
-      throw StateError((res['error'] ?? '插件调用失败').toString());
-    }
     final envelope = jsonDecode((res['response'] ?? '{}').toString()) as Map;
     if (envelope['ok'] != true) {
       throw StateError((envelope['error'] ?? '插件返回错误').toString());
@@ -948,28 +964,60 @@ class PluginManager extends ChangeNotifier {
     );
   }
 
+  Future<Map<String, dynamic>> _invokeRaw(
+    InstalledPlugin plugin,
+    String op,
+    Map<String, dynamic> req,
+  ) async {
+    if (isPluginCorrupted(plugin)) {
+      PluginHostFfi.tryOpen()?.unloadPlugin(plugin.id);
+      _invalidateLoadedPlugin(plugin.id);
+      _corruptedPluginIds.add(plugin.id);
+      notifyListeners();
+      throw StateError('插件文件缺失或已损坏，请修复或恢复默认插件');
+    }
+    final host = PluginHostFfi.tryOpen();
+    if (host == null) {
+      throw StateError('WASM 插件宿主库未加载');
+    }
+    if (!Platform.environment.containsKey('FLUTTER_TEST') &&
+        plugin.signedRequestHosts.isNotEmpty &&
+        !BackendService.instance.isRunning) {
+      await BackendService.instance.start();
+    }
+    final baseUrl = BackendService.instance.baseUrl;
+    final loadKey = _loadKeyFor(plugin);
+    final needsLoad = !_loadedPluginKeys.contains(loadKey);
+    final res = await PluginHostFfi.invokeInIsolate(
+      zipPath: plugin.zipPath,
+      pluginId: plugin.id,
+      op: op,
+      req: req,
+      needsLoad: needsLoad,
+      coreProxyBaseUrl: baseUrl.isNotEmpty ? baseUrl : null,
+    );
+    if (res['stage'] == 'load' && res['ok'] != true) {
+      final err = (res['error'] ?? '插件加载失败').toString();
+      _invalidateLoadedPlugin(plugin.id);
+      _corruptedPluginIds.add(plugin.id);
+      notifyListeners();
+      throw StateError(err);
+    }
+    if (res['ok'] != true) {
+      throw StateError((res['error'] ?? '插件调用失败').toString());
+    }
+    _loadedPluginKeys.add(loadKey);
+    _corruptedPluginIds.remove(plugin.id);
+    return res;
+  }
+
   Future<Map<String, dynamic>> _invokeEnvelope(
     InstalledPlugin plugin,
     String op,
     Map<String, dynamic> req,
   ) async {
-    final host = PluginHostFfi.tryOpen();
-    if (host == null) {
-      throw StateError('WASM 插件宿主库未加载');
-    }
     for (var attempt = 0; attempt < 2; attempt++) {
-      final baseUrl = BackendService.instance.baseUrl;
-      if (baseUrl.isNotEmpty) {
-        host.setCoreProxy(baseUrl);
-      }
-      final loaded = host.loadPlugin(plugin.zipPath);
-      if (loaded['ok'] != true) {
-        throw StateError((loaded['error'] ?? '插件加载失败').toString());
-      }
-      final res = host.invoke(plugin.id, op, req);
-      if (res['ok'] != true) {
-        throw StateError((res['error'] ?? '插件调用失败').toString());
-      }
+      final res = await _invokeRaw(plugin, op, req);
       final envelope = jsonDecode((res['response'] ?? '{}').toString()) as Map;
       if (envelope['ok'] == true) {
         return (envelope['data'] as Map).cast<String, dynamic>();

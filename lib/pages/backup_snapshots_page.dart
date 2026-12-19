@@ -28,6 +28,7 @@ class _BackupSnapshotsPageState extends State<BackupSnapshotsPage> {
   List<BackupSnapshotMeta> _snapshots = const [];
   bool _loading = true;
   bool _busy = false;
+  String? _loadError;
   String? _message;
   bool _error = false;
 
@@ -50,11 +51,16 @@ class _BackupSnapshotsPageState extends State<BackupSnapshotsPage> {
       if (!mounted) return;
       setState(() {
         _snapshots = list;
+        _loadError = null;
         _loading = false;
       });
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
-      setState(() => _loading = false);
+      setState(() {
+        _snapshots = const [];
+        _loadError = e is FormatException ? e.message : '无法读取快照目录：$e';
+        _loading = false;
+      });
     }
   }
 
@@ -183,7 +189,22 @@ class _BackupSnapshotsPageState extends State<BackupSnapshotsPage> {
                       SettingsMessage(message: message, error: _error),
                     ],
                     const SizedBox(height: 18),
-                    if (_snapshots.isEmpty)
+                    if (_loadError case final loadError?)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 20),
+                        child: Column(
+                          children: [
+                            SettingsMessage(message: loadError, error: true),
+                            const SizedBox(height: 12),
+                            OutlinedButton(
+                              key: const Key('snapshot-reload-retry'),
+                              onPressed: _busy ? null : _reload,
+                              child: const Text('重试加载快照'),
+                            ),
+                          ],
+                        ),
+                      )
+                    else if (_snapshots.isEmpty)
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 32),
                         child: Center(

@@ -117,7 +117,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           include-hidden-files: true
-          name: fqapp-arch-x86_64-draft-${{ github.sha }}
+          name: novel-sound-arch-x86_64-draft-${{ github.sha }}
           retention-days: 14
           path: |
             /tmp/arch-package/*.pkg.tar.zst

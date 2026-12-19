@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../../services/app_theme.dart';
+import '../../services/platform_channel.dart';
 import '../../services/reader_device.dart';
 import '../../services/reader_highlight_rules.dart';
 import '../../services/reader_preferences.dart';
@@ -699,18 +700,15 @@ class _AdvancedStyleSheetState extends State<_AdvancedStyleSheet> {
     );
     if (save != true) return;
     try {
-      final location = await getSaveLocation(
-        suggestedName: 'highlightRule.json',
-        acceptedTypeGroups: [
-          const XTypeGroup(label: 'JSON', extensions: ['json']),
-        ],
-      );
-      if (location == null) return;
-      await XFile.fromData(
-        Uint8List.fromList(utf8.encode(source)),
-        name: 'highlightRule.json',
-        mimeType: 'application/json',
-      ).saveTo(location.path);
+      final saved =
+          await const AppMethodChannel(
+            'fqapp/library_backup',
+          ).invokeMethod<bool>('saveBackup', {
+            'name': 'highlightRule.json',
+            'bytes': Uint8List.fromList(utf8.encode(source)),
+          }) ??
+          false;
+      if (!saved) return;
       _message('规则已导出');
     } catch (error) {
       _message('此平台无法另存文件，JSON已保留在剪贴板：$error');

@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/media_item.dart';
 import '../services/desktop_platform.dart';
+import '../services/episode_source_cache.dart';
+import '../widgets/drama_batch_download_button.dart';
 import '../widgets/windows_hongguo_detail.dart';
 import 'search_page.dart';
 import '../models/playlet_comment.dart';
@@ -31,6 +33,7 @@ import '../widgets/series_detail/series_detail_theme.dart';
 import '../widgets/series_detail/series_detail_top_bar.dart';
 import '../widgets/theme_backdrop.dart';
 import 'detail_page.dart' show openBookDetail;
+import 'drama_download_sheet.dart';
 import 'player_page.dart' show PlayerPage;
 
 /// 短剧详情：版式照 PR #200（`feat/series-detail-redesign`，提交 `2c3a3e3`）
@@ -50,6 +53,7 @@ class SeriesDetailPage extends StatefulWidget {
     this.title = '',
     this.cover = '',
     this.episodes = const [],
+    this.qualities = const [],
     this.startIndex,
     this.initialDetail,
     this.hasPlaybackProgress = false,
@@ -73,6 +77,7 @@ class SeriesDetailPage extends StatefulWidget {
 
   /// 剧集目录：宿主已有，避免二次拉目录。
   final List<Chapter> episodes;
+  final List<EpisodeVariant> qualities;
 
   /// 宿主当前集优先；null 时从本地历史恢复。
   final int? startIndex;
@@ -612,6 +617,22 @@ class _SeriesDetailPageState extends State<SeriesDetailPage> {
     failed: _episodesFailed,
     onRetry: () => unawaited(_loadEpisodes()),
     onSelect: _play,
+    onDownload:
+        _historyDone &&
+            widget.seriesId.isNotEmpty &&
+            isVideoKind(widget.kind) &&
+            hasDownloadableEpisodes(_episodes)
+        ? () => DramaDownloadSheet.show(
+            context,
+            seriesId: widget.seriesId,
+            kind: widget.kind,
+            title: _titleText,
+            cover: _coverText,
+            episodes: _episodes,
+            currentIndex: _currentIndex,
+            qualities: widget.qualities,
+          )
+        : null,
   );
 
   Widget _introSection() => SeriesDetailIntroSection(

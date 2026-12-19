@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../services/reader_config_values.dart';
 import '../../services/reader_menu_settings.dart';
 import '../../services/reader_preferences.dart';
+import '../../services/renderer_capabilities.dart';
 import 'reader_theme.dart';
 
 class ReaderFloatingColors {
@@ -284,32 +285,33 @@ class _ReaderFloatingRailState extends State<ReaderFloatingRail> {
             : transparency / 100);
     final glass =
         widget.settings.flag('readFloatingLiquidGlass.v1') &&
-        !widget.preset.isEink;
+        !widget.preset.isEink &&
+        !usesSoftwareGpuRendering;
     final colors = _colors(context);
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(20),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(
-          sigmaX: glass ? 12 : 0,
-          sigmaY: glass ? 12 : 0,
-        ),
-        child: Material(
-          color: Colors.transparent,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  colors.top.withValues(alpha: opacity),
-                  colors.bottom.withValues(alpha: opacity),
-                ],
-              ),
-            ),
-            child: child,
+    final surface = Material(
+      color: Colors.transparent,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              colors.top.withValues(alpha: opacity),
+              colors.bottom.withValues(alpha: opacity),
+            ],
           ),
         ),
+        child: child,
       ),
+    );
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+      child: glass
+          ? BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+              child: surface,
+            )
+          : surface,
     );
   }
 

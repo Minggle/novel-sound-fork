@@ -8,6 +8,7 @@ import 'cloud_sync_page.dart';
 import '../services/sync/sync_settings_store.dart';
 import '../services/sync/sync_setup_session.dart';
 import '../services/sync/sync_transport.dart';
+import '../widgets/settings/settings_adaptive.dart';
 import '../widgets/settings/settings_widgets.dart';
 import 'backup_snapshots_page.dart';
 import 'sync_setup_page.dart';
@@ -53,7 +54,7 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
     if (store is MultiDeviceSyncService) initialize();
   }
 
-  Future<void> initialize() async {
+  Future<void> initialize({bool force = false}) async {
     setState(() {
       initializing = true;
       initializationError = null;
@@ -61,7 +62,7 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
     final service = store as MultiDeviceSyncService;
     String? failure;
     try {
-      await service.initialize();
+      await service.initialize(force: force);
     } catch (error) {
       failure = error is StateError ? '本机数据尚未准备好，请稍后重试' : service.status;
     }
@@ -181,6 +182,12 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
             ),
           );
         }
+        final secureStorageWarning = switch (store) {
+          final MultiDeviceSyncService service
+              when !service.secureStorageAvailable =>
+            service.secureStorageWarning ?? '系统安全存储暂不可用，当前未启用多端同步。',
+          _ => null,
+        };
         return ListView(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
           children: [
@@ -210,6 +217,18 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
               },
             ),
             const SizedBox(height: 16),
+            if (secureStorageWarning != null) ...[
+              SettingsMessage(message: secureStorageWarning, error: true),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  key: const ValueKey('sync-recheck-secure-storage'),
+                  onPressed: () => initialize(force: true),
+                  child: const Text('重新检测安全存储'),
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
             SettingsGroupCard(
               children: [
                 SettingsRow(
@@ -272,7 +291,13 @@ class _MultiDeviceSyncPageState extends State<MultiDeviceSyncPage> {
                       title: store.busy ? '正在同步…' : '立即同步',
                       icon: LucideIcons.refresh_cw,
                       iconTile: true,
-                      subtitle: store.status,
+                      subtitle:
+                          store is MultiDeviceSyncService &&
+                              (store as MultiDeviceSyncService)
+                                  .lastSkippedDomains
+                                  .isNotEmpty
+                          ? '${store.status}\n已跳过暂不可用的：${(store as MultiDeviceSyncService).lastSkippedDomains.join('、')}'
+                          : store.status,
                       onTap: store.busy ? null : store.sync,
                     ),
                     SettingsRow(

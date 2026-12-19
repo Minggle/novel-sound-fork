@@ -29,6 +29,7 @@ class LibraryBackupService {
     ImportedBookStore? importedBookStore,
     PendingLocalMarksStore? pendingLocalMarksStore,
     BackupSnapshotStore? snapshotStore,
+    this.preferencesProvider,
   }) : _aiBackupService = aiBackupService ?? AiBackupService.instance,
        _importedBookStore = importedBookStore ?? ImportedBookStore.instance,
        _pendingLocalMarksStore =
@@ -38,6 +39,7 @@ class LibraryBackupService {
   final ImportedBookStore _importedBookStore;
   final PendingLocalMarksStore _pendingLocalMarksStore;
   final BackupSnapshotStore _snapshotStore;
+  final Future<SharedPreferences> Function()? preferencesProvider;
   static const _channel = AppMethodChannel('fqapp/library_backup');
 
   AiBackupRestoreResult? lastAiRestore;
@@ -50,6 +52,7 @@ class LibraryBackupService {
   BackupSnapshotMeta? lastAutoSnapshot;
   String? lastReadingMarksExportNote;
   String? lastAiExportNote;
+  String? lastExtrasExportNote;
   AiExportStatus lastAiExportStatus = AiExportStatus.notRequested;
 
   Future<LibraryBackup> capture({
@@ -172,33 +175,60 @@ class LibraryBackupService {
       );
       if (!candidate.isEmpty) stats = candidate;
     }
+    lastExtrasExportNote = null;
+    final unavailableExtras = <String>[];
     TextReplacementsBackup? replacements;
     if (includeReplacements) {
       try {
         await TextReplacementStore.instance.load();
-        final snap = TextReplacementStore.instance.snapshot;
-        if (snap.rules.isNotEmpty) {
-          replacements = TextReplacementsBackup(
-            enabled: snap.enabled,
-            rules: snap.rules,
+        if (TextReplacementStore.instance.loadFailed) {
+          unavailableExtras.add(
+            '替换规则（${TextReplacementStore.instance.warning ?? '读取失败'}）',
           );
+        } else {
+          final snap = TextReplacementStore.instance.snapshot;
+          if (snap.rules.isNotEmpty) {
+            replacements = TextReplacementsBackup(
+              enabled: snap.enabled,
+              rules: snap.rules,
+            );
+          }
         }
-      } catch (_) {}
+      } catch (error) {
+        unavailableExtras.add('替换规则（$error）');
+      }
     }
     ThemeBackup? themes;
     PortableSettingsBackup? settings;
     if (includeThemes || includeSettings) {
+      SharedPreferences? sp;
       try {
-        final sp = await SharedPreferences.getInstance();
+        sp = await (preferencesProvider ?? SharedPreferences.getInstance)();
+      } catch (error) {
+        if (includeThemes) unavailableExtras.add('主题配置（$error）');
+        if (includeSettings) unavailableExtras.add('便携设置（$error）');
+      }
+      if (sp != null) {
         if (includeThemes) {
-          final candidate = PortableSettingsStore.captureTheme(sp);
-          if (!candidate.isEmpty) themes = candidate;
+          try {
+            final candidate = PortableSettingsStore.captureTheme(sp);
+            if (!candidate.isEmpty) themes = candidate;
+          } catch (error) {
+            unavailableExtras.add('主题配置（$error）');
+          }
         }
         if (includeSettings) {
-          final candidate = PortableSettingsStore.captureSettings(sp);
-          if (!candidate.isEmpty) settings = candidate;
+          try {
+            final candidate = PortableSettingsStore.captureSettings(sp);
+            if (!candidate.isEmpty) settings = candidate;
+          } catch (error) {
+            unavailableExtras.add('便携设置（$error）');
+          }
         }
-      } catch (_) {}
+      }
+    }
+    if (unavailableExtras.isNotEmpty) {
+      lastExtrasExportNote = '以下配置暂不可用，本次备份未包含：${unavailableExtras.join('、')}';
     }
     Future<({LibraryBackup backup, FormatException? sizeError})> build(
       String? data,
@@ -256,8 +286,7 @@ class LibraryBackupService {
     );
   }
 
-  Future<Set<String>> aiBookIds() =>
-      AiBackupService.instance.bookIdsWithAssets();
+  Future<Set<String>> aiBookIds() => _aiBackupService.bookIdsWithAssets();
 
   Future<bool> export(LibraryBackup backup) async {
     final bytes = await Isolate.run(backup.encode);
@@ -335,7 +364,7 @@ class LibraryBackupService {
     final ai = backup.aiData;
     if (ai != null && ai.isNotEmpty) {
       await AiReadingController.instance.init();
-      aiPlan = await AiBackupService.instance.prepareEncoded(ai);
+      aiPlan = await _aiBackupService.prepareEncoded(ai);
     }
     final groupStore = ShelfGroupStore.instance;
     // A backup that carries groups cannot be restored into a store that is
@@ -467,7 +496,7 @@ class LibraryBackupService {
       }
       lastAiRestore = aiPlan == null
           ? null
-          : await AiBackupService.instance.commit(aiPlan);
+          : await _aiBackupService.commit(aiPlan);
       if (marks != null && !marks.isEmpty) {
         final bookmarks = directBookmarks.isEmpty
             ? 0

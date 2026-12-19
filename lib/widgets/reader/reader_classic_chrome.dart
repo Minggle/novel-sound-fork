@@ -8,9 +8,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../services/reader_preferences.dart';
+import '../../services/renderer_capabilities.dart';
 import '../../services/reader_menu_settings.dart';
 import '../theme_backdrop.dart';
-import 'reader_listen_capsule.dart';
 import 'reader_theme.dart';
 
 class ReaderClassicToolbar extends StatelessWidget {
@@ -19,10 +19,11 @@ class ReaderClassicToolbar extends StatelessWidget {
     required this.preset,
     required this.showCache,
     required this.showComments,
+    required this.commentsEnabled,
     required this.inShelf,
     required this.onBack,
     required this.onCache,
-    required this.onComments,
+    required this.onToggleComments,
     required this.onShelf,
     required this.onShare,
     required this.onMore,
@@ -31,10 +32,11 @@ class ReaderClassicToolbar extends StatelessWidget {
   final ReaderThemePreset preset;
   final bool showCache;
   final bool showComments;
+  final bool commentsEnabled;
   final bool inShelf;
   final VoidCallback onBack;
   final VoidCallback onCache;
-  final VoidCallback onComments;
+  final VoidCallback onToggleComments;
   final VoidCallback onShelf;
   final VoidCallback? onShare;
   final VoidCallback onMore;
@@ -91,9 +93,11 @@ class ReaderClassicToolbar extends StatelessWidget {
                     _action(
                       context,
                       'reader-toolbar-chapter-comments',
-                      LucideIcons.message_circle,
-                      '本章评论',
-                      onComments,
+                      commentsEnabled
+                          ? LucideIcons.message_circle
+                          : LucideIcons.message_circle_off,
+                      commentsEnabled ? '段评开关：已开启' : '段评开关：已关闭',
+                      onToggleComments,
                     ),
                   if (onShare != null)
                     _action(
@@ -159,7 +163,7 @@ class ReaderClassicControls extends StatefulWidget {
     required this.onSettings,
     required this.onAi,
     this.autoTurnActive = false,
-    this.playback,
+    this.hasPlayback = false,
     this.aiLabel = 'AI 校对',
     this.menuSettings = const ReaderMenuSettings(),
     this.onToolSelected,
@@ -181,7 +185,7 @@ class ReaderClassicControls extends StatefulWidget {
   final VoidCallback? onListen;
   final VoidCallback onSettings;
   final bool autoTurnActive;
-  final ReaderMenuPlayback? playback;
+  final bool hasPlayback;
   final VoidCallback onAi;
   final String aiLabel;
   final ReaderMenuSettings menuSettings;
@@ -200,9 +204,7 @@ class _ReaderClassicControlsState extends State<ReaderClassicControls> {
   @override
   void didUpdateWidget(ReaderClassicControls oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.playback == null &&
-        widget.playback != null &&
-        _seek != null) {
+    if (!oldWidget.hasPlayback && widget.hasPlayback && _seek != null) {
       _seek = null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _bubble.hide();
@@ -335,10 +337,12 @@ class _ReaderClassicControlsState extends State<ReaderClassicControls> {
                 borderRadius: const BorderRadius.vertical(
                   top: Radius.circular(16),
                 ),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                  child: panelBody,
-                ),
+                child: usesSoftwareGpuRendering
+                    ? panelBody
+                    : BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                        child: panelBody,
+                      ),
               );
             }(),
           ),
@@ -548,8 +552,7 @@ class _ReaderClassicControlsState extends State<ReaderClassicControls> {
                   selected:
                       tool == ReaderBottomTool.scroll &&
                           widget.autoTurnActive ||
-                      tool == ReaderBottomTool.readAloud &&
-                          widget.playback != null,
+                      tool == ReaderBottomTool.readAloud && widget.hasPlayback,
                 ),
               for (
                 var empty = tools.skip(start).take(4).length;

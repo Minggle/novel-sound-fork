@@ -262,6 +262,7 @@ class _ShuqiDetailPageState extends State<ShuqiDetailPage> {
         chapters: toc.toReaderChapters(),
         startIndex: start,
         localOnly: true,
+        canRefreshChapter: true,
         // `localOnly` 关闭番茄在线功能，不禁止书旗独立作用域的自动缓存。
         readerStore: _readerStore,
         chapterLoader:

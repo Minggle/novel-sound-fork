@@ -61,18 +61,6 @@ class ShelfCoverStore {
     return normalizeCoverBytes(bytes);
   }
 
-  /// Picks an image and stores it under `<appSupport>/shelf_covers/`, returning
-  /// the saved absolute path.
-  Future<String?> pickAndSaveCover({required String contentKey}) async {
-    final normalized = await pickNormalizedCover();
-    if (normalized == null) return null;
-    return saveNormalizedCover(
-      contentKey: contentKey,
-      bytes: normalized.bytes,
-      extension: normalized.extension,
-    );
-  }
-
   Future<String> saveNormalizedCover({
     required String contentKey,
     required Uint8List bytes,

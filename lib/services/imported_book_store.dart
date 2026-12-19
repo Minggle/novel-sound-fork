@@ -1,4 +1,5 @@
 import 'platform_channel.dart';
+
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -7,6 +8,7 @@ import 'dart:math';
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:html/dom.dart' as html_dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
@@ -15,7 +17,11 @@ import 'package:xml/xml.dart';
 import '../models/media_item.dart';
 import '../models/txt_toc_rule.dart';
 import 'chapter_text_formatter.dart';
+import 'local_pdf_document.dart';
+import 'local_mobi_parser.dart';
+import 'local_azw3_parser.dart';
 import 'reader_epub_document.dart';
+import 'txt_text_pipeline.dart';
 import 'txt_toc_rule_store.dart';
 import 'txt_toc_splitter.dart';
 
@@ -25,6 +31,8 @@ const _maxBookFileBytes = 32 * 1024 * 1024;
 const _maxExpandedEpubBytes = 64 * 1024 * 1024;
 const _maxEpubEntries = 4000;
 const _maxImportedChapters = 20000;
+const _maxEpubNavigationNodes = 50000;
+const _maxEpubNavigationDepth = 64;
 const _bookIdPattern = r'^local_[0-9]+_[a-f0-9]+$';
 
 // Cover storage mirrors Legado: the artwork is read with a byte cap, sniffed by
@@ -36,6 +44,8 @@ const _maxCoverDocumentBytes = 1024 * 1024;
 const _maxCoverImageEdge = 1600;
 const _maxCoverAlphaScanPixels = 512 * 1000;
 const _coverJpegQuality = 90;
+
+typedef TxtEncodingSelector = Future<TxtEncoding?> Function(String fileName);
 const _coverFilePattern = r'^cover\.(?:png|jpg|svg)$';
 const _coverHint =
     r'(?:^|[/_.~\-])(cover|frontcover|titlepage|title-page)(?:$|[/_.~\-])';
@@ -58,6 +68,7 @@ class ImportedBook {
   final String directory;
   final String? coverFile;
   final String? sourceFile;
+  final String? originalSourceFile;
   final String? tocRuleId;
   final String? tocRuleName;
   final String? tocRulePattern;
@@ -77,6 +88,7 @@ class ImportedBook {
     required List<Chapter> chapters,
     required List<String> chapterFiles,
     this.sourceFile,
+    this.originalSourceFile,
     this.tocRuleId,
     this.tocRuleName,
     this.tocRulePattern,
@@ -118,6 +130,7 @@ class ImportedBook {
     'addedAt': addedAt.millisecondsSinceEpoch,
     'cover': coverFile,
     if (sourceFile != null) 'sourceFile': sourceFile,
+    if (originalSourceFile != null) 'originalSourceFile': originalSourceFile,
     if (tocRuleId != null) 'tocRuleId': tocRuleId,
     if (tocRuleName != null) 'tocRuleName': tocRuleName,
     if (tocRulePattern != null) 'tocRulePattern': tocRulePattern,
@@ -135,6 +148,14 @@ class ImportedBook {
         },
     ],
   };
+}
+
+@immutable
+class ImportedTxtOriginal {
+  const ImportedTxtOriginal({required this.bytes, required this.isExactBytes});
+
+  final Uint8List bytes;
+  final bool isExactBytes;
 }
 
 /// One parsed chapter before it is stored in the app-private directory.
@@ -298,6 +319,7 @@ class ImportedBookStore {
   Future<ImportedBook?> pickAndImport({
     TxtTocRule? tocRule,
     String? customTocPattern,
+    TxtEncodingSelector? selectTxtEncoding,
   }) async {
     final selected = await _picker.invokeMapMethod<Object?, Object?>(
       'pickBookFile',
@@ -307,6 +329,7 @@ class ImportedBookStore {
       selected,
       tocRule: tocRule,
       customTocPattern: customTocPattern,
+      selectTxtEncoding: selectTxtEncoding,
     );
   }
 
@@ -352,6 +375,7 @@ class ImportedBookStore {
     TxtTocRule? tocRule,
     String? customTocPattern,
     List<TxtTocRule>? enabledTocRules,
+    TxtEncodingSelector? selectTxtEncoding,
   }) async {
     final fileName = selected['name']?.toString() ?? '';
     final decodedText = selected['text'] is String
@@ -368,11 +392,11 @@ class ImportedBookStore {
         : null;
     final isTxt = fileName.toLowerCase().endsWith('.txt');
     if (fileName.isEmpty ||
-        (isTxt && (decodedText == null || sourceByteLength == null)) ||
+        (isTxt && (decodedText == null && bytes == null)) ||
         (!isTxt && bytes == null)) {
       throw const FormatException('无法读取所选文件');
     }
-    return importBytes(
+    return _importWithEncodingChoice(
       fileName: fileName,
       bytes: bytes ?? Uint8List(0),
       decodedText: decodedText,
@@ -380,7 +404,45 @@ class ImportedBookStore {
       tocRule: tocRule,
       customTocPattern: customTocPattern,
       enabledTocRules: enabledTocRules,
+      selectTxtEncoding: selectTxtEncoding,
     );
+  }
+
+  Future<ImportedBook> _importWithEncodingChoice({
+    required String fileName,
+    required Uint8List bytes,
+    String? decodedText,
+    int? sourceByteLength,
+    TxtTocRule? tocRule,
+    String? customTocPattern,
+    List<TxtTocRule>? enabledTocRules,
+    TxtEncodingSelector? selectTxtEncoding,
+  }) async {
+    try {
+      return await importBytes(
+        fileName: fileName,
+        bytes: bytes,
+        decodedText: decodedText,
+        sourceByteLength: sourceByteLength,
+        tocRule: tocRule,
+        customTocPattern: customTocPattern,
+        enabledTocRules: enabledTocRules,
+      );
+    } on TxtEncodingSelectionRequired {
+      final selected = await selectTxtEncoding?.call(fileName);
+      if (selected == null) {
+        throw const FormatException('已取消编码选择，未导入文件');
+      }
+      return importBytes(
+        fileName: fileName,
+        bytes: bytes,
+        txtEncoding: selected,
+        sourceByteLength: sourceByteLength,
+        tocRule: tocRule,
+        customTocPattern: customTocPattern,
+        enabledTocRules: enabledTocRules,
+      );
+    }
   }
 
   /// Imports a list of picked book descriptors sequentially (keeping peak
@@ -393,6 +455,7 @@ class ImportedBookStore {
     void Function(BatchImportProgress progress)? onProgress,
     bool Function()? isCancelled,
     Future<void> Function(ImportedBook book)? onBookImported,
+    TxtEncodingSelector? selectTxtEncoding,
   }) async {
     await TxtTocRuleStore.instance.load();
     final enabledRules = TxtTocRuleStore.instance.enabledRules;
@@ -473,7 +536,15 @@ class ImportedBookStore {
             );
             final legacyKey = (
               candidateTitle.trim().toLowerCase(),
-              isTxt ? 'txt' : 'epub',
+              isTxt
+                  ? 'txt'
+                  : fileName.toLowerCase().endsWith('.pdf')
+                  ? 'pdf'
+                  : fileName.toLowerCase().endsWith('.mobi')
+                  ? 'mobi'
+                  : fileName.toLowerCase().endsWith('.azw3')
+                  ? 'azw3'
+                  : 'epub',
             );
             if (knownHashes.contains(hash) ||
                 knownLegacyKeys.contains(legacyKey)) {
@@ -482,13 +553,14 @@ class ImportedBookStore {
             }
           }
 
-          final book = await importBytes(
+          final book = await _importWithEncodingChoice(
             fileName: fileName,
             bytes: bytes,
             decodedText: decodedText,
             sourceByteLength: sourceByteLength,
             tocRule: effectiveRule,
             enabledTocRules: enabledRules,
+            selectTxtEncoding: selectTxtEncoding,
           );
           if (book.sourceSha256 != null) knownHashes.add(book.sourceSha256!);
           knownLegacyKeys.add((book.title.trim().toLowerCase(), book.format));
@@ -520,6 +592,7 @@ class ImportedBookStore {
     String? decodedText,
   }) {
     if (isTxt) {
+      if (bytes.isNotEmpty) return sha256.convert(bytes).toString();
       final text = decodedText ?? _decodeText(bytes);
       return sha256.convert(utf8.encode(normalizeTxtSource(text))).toString();
     }
@@ -540,6 +613,7 @@ class ImportedBookStore {
     required String fileName,
     required Uint8List bytes,
     String? decodedText,
+    TxtEncoding? txtEncoding,
     int? sourceByteLength,
     TxtTocRule? tocRule,
     String? customTocPattern,
@@ -551,14 +625,23 @@ class ImportedBookStore {
     final byteLength = sourceByteLength ?? bytes.lengthInBytes;
     if (byteLength < 0) throw const FormatException('文件长度无效');
     if (byteLength > _maxBookFileBytes) {
-      throw const FormatException('请选择小于 32 MB 的 TXT 或 EPUB 文件');
+      throw const FormatException('请选择小于 32 MB 的 TXT、EPUB、PDF、MOBI 或 AZW3 文件');
+    }
+    final isTxt = fileName.toLowerCase().endsWith('.txt');
+    final sourceText = isTxt
+        ? bytes.isNotEmpty
+              ? decodeTxtBytes(bytes, encoding: txtEncoding)
+              : decodedText
+        : decodedText;
+    if (isTxt && sourceText == null) {
+      throw const FormatException('无法读取 TXT 正文');
     }
     final rulesForSplit = enabledTocRules ?? TxtTocRule.builtInRules;
     final parsedData = await Isolate.run<Map<String, Object?>>(() {
       final parsed = parseImportedBookBytes(
         fileName: fileName,
         bytes: bytes,
-        decodedText: decodedText,
+        decodedText: sourceText,
         tocRule: tocRule,
         customTocPattern: customTocPattern,
         enabledTocRules: rulesForSplit,
@@ -644,13 +727,40 @@ class ImportedBookStore {
       }
       String? sourceFile;
       String? sourceSha256;
+      String? originalSourceFile;
       if (parsed.format == 'txt' && parsed.normalizedTxtSource != null) {
         sourceFile = 'source.txt';
         final txtBytes = utf8.encode(parsed.normalizedTxtSource!);
-        sourceSha256 = sha256.convert(txtBytes).toString();
+        sourceSha256 = bytes.isNotEmpty
+            ? sha256.convert(bytes).toString()
+            : sha256.convert(txtBytes).toString();
         await File(
           '${staging.path}${Platform.pathSeparator}$sourceFile',
         ).writeAsBytes(txtBytes, flush: true);
+        if (bytes.isNotEmpty) {
+          originalSourceFile = 'original.txt';
+          await File(
+            '${staging.path}${Platform.pathSeparator}$originalSourceFile',
+          ).writeAsBytes(bytes, flush: true);
+        }
+      } else if (parsed.format == 'pdf') {
+        sourceFile = 'source.pdf';
+        sourceSha256 = sha256.convert(bytes).toString();
+        await File(
+          '${staging.path}${Platform.pathSeparator}$sourceFile',
+        ).writeAsBytes(bytes, flush: true);
+      } else if (parsed.format == 'mobi') {
+        sourceFile = 'source.mobi';
+        sourceSha256 = sha256.convert(bytes).toString();
+        await File(
+          '${staging.path}${Platform.pathSeparator}$sourceFile',
+        ).writeAsBytes(bytes, flush: true);
+      } else if (parsed.format == 'azw3') {
+        sourceFile = 'source.azw3';
+        sourceSha256 = sha256.convert(bytes).toString();
+        await File(
+          '${staging.path}${Platform.pathSeparator}$sourceFile',
+        ).writeAsBytes(bytes, flush: true);
       } else if (parsed.format == 'epub') {
         sourceSha256 = sha256.convert(bytes).toString();
         final source = File(
@@ -681,6 +791,7 @@ class ImportedBookStore {
         directory: target.path,
         coverFile: coverFile,
         sourceFile: sourceFile,
+        originalSourceFile: originalSourceFile,
         tocRuleId: parsed.tocRuleId,
         tocRuleName: parsed.tocRuleName,
         tocRulePattern: parsed.tocRulePattern,
@@ -732,6 +843,31 @@ class ImportedBookStore {
     final reconstructed = parts.join('\n\n').trim();
     if (reconstructed.isEmpty) throw const FormatException('本地 TXT 正文不可用');
     return reconstructed;
+  }
+
+  /// Returns the exact imported TXT bytes when this manifest retains them.
+  /// Older imports keep their historical normalized source and return null.
+  Future<Uint8List?> readTxtOriginalBytes(String id) async {
+    final record = await book(id);
+    if (record == null || record.format != 'txt') return null;
+    final fileName = record.originalSourceFile;
+    if (fileName == null) return null;
+    final file = File('${record.directory}${Platform.pathSeparator}$fileName');
+    if (!await file.exists()) return null;
+    return file.readAsBytes();
+  }
+
+  /// Preserves original bytes for new imports, with an explicit UTF-8
+  /// reconstruction path for pre-existing manifests that never retained them.
+  Future<ImportedTxtOriginal> readTxtOriginalForExport(String id) async {
+    final exact = await readTxtOriginalBytes(id);
+    if (exact != null) {
+      return ImportedTxtOriginal(bytes: exact, isExactBytes: true);
+    }
+    return ImportedTxtOriginal(
+      bytes: Uint8List.fromList(utf8.encode(await readTxtSource(id))),
+      isExactBytes: false,
+    );
   }
 
   /// Atomically rewrites a TXT book's chapter files and `book.json` using the
@@ -789,6 +925,19 @@ class ImportedBookStore {
           );
         }
       }
+      String? originalSourceFile = existing.originalSourceFile;
+      if (originalSourceFile != null) {
+        final oldOriginal = File(
+          '${bookDir.path}${Platform.pathSeparator}$originalSourceFile',
+        );
+        if (await oldOriginal.exists()) {
+          await oldOriginal.copy(
+            '${staging.path}${Platform.pathSeparator}$originalSourceFile',
+          );
+        } else {
+          originalSourceFile = null;
+        }
+      }
       final updated = ImportedBook._(
         id: existing.id,
         title: existing.title,
@@ -798,6 +947,7 @@ class ImportedBookStore {
         directory: bookDir.path,
         coverFile: existing.coverFile,
         sourceFile: 'source.txt',
+        originalSourceFile: originalSourceFile,
         tocRuleId: split.ruleId,
         tocRuleName: split.ruleName,
         tocRulePattern: split.rulePattern,
@@ -868,6 +1018,16 @@ class ImportedBookStore {
     }
     books.sort((a, b) => b.addedAt.compareTo(a.addedAt));
     return books;
+  }
+
+  /// Returns the untouched original PDF source file for an imported PDF book.
+  Future<File?> pdfSourceFile(String id) async {
+    final record = await book(id);
+    if (record == null || record.format != 'pdf') return null;
+    final source = File(
+      '${record.directory}${Platform.pathSeparator}${record.sourceFile ?? 'source.pdf'}',
+    );
+    return await source.exists() ? source : null;
   }
 
   /// The original EPUB is retained by current imports. Historical books that
@@ -1003,6 +1163,7 @@ class ImportedBookStore {
       directory: existing.directory,
       coverFile: nextCoverFile,
       sourceFile: existing.sourceFile,
+      originalSourceFile: existing.originalSourceFile,
       tocRuleId: existing.tocRuleId,
       tocRuleName: existing.tocRuleName,
       tocRulePattern: existing.tocRulePattern,
@@ -1027,10 +1188,10 @@ class ImportedBookStore {
 
   /// Deletes one imported book and its private directory.
   ///
-  /// Called when a locally imported book leaves the shelf: the chapters and the
-  /// extracted cover live only in that folder, so leaving it behind would leak
-  /// the whole text with no way to reach it again. A wrong-shaped id is refused
-  /// rather than resolved, so this can never walk out of the book root.
+  /// Used to roll back an import that never reached the shelf (for example a
+  /// failed LAN transfer); removing a book from the shelf deliberately keeps
+  /// the files so reading history can still open it. A wrong-shaped id is
+  /// refused rather than resolved, so this can never walk out of the book root.
   Future<bool> deleteBook(String id) async {
     if (!isLocalBookId(id)) return false;
     _chapterManifests.remove(id);
@@ -1073,6 +1234,7 @@ ParsedImportedBook parseImportedBookBytes({
   required String fileName,
   required Uint8List bytes,
   String? decodedText,
+  TxtEncoding? txtEncoding,
   TxtTocRule? tocRule,
   String? customTocPattern,
   List<TxtTocRule> enabledTocRules = TxtTocRule.builtInRules,
@@ -1080,7 +1242,7 @@ ParsedImportedBook parseImportedBookBytes({
   final extension = fileName.toLowerCase().split('.').last;
   final title = _fileTitle(fileName);
   if (extension == 'txt') {
-    final text = decodedText ?? _decodeText(bytes);
+    final text = decodedText ?? decodeTxtBytes(bytes, encoding: txtEncoding);
     return _parseTxt(
       title,
       text,
@@ -1090,7 +1252,74 @@ ParsedImportedBook parseImportedBookBytes({
     );
   }
   if (extension == 'epub') return _parseEpub(title, bytes);
-  throw const FormatException('仅支持 TXT 和 EPUB 文件');
+  if (extension == 'pdf') return _parsePdf(title, bytes);
+  if (extension == 'mobi') return _parseMobi(title, bytes);
+  if (extension == 'azw3') return _parseAzw3(title, bytes);
+  throw const FormatException('仅支持 TXT、EPUB、PDF、MOBI 和 AZW3 文件');
+}
+
+ParsedImportedBook _parsePdf(String fileTitle, Uint8List bytes) {
+  final metadata = inspectPdfBytes(bytes);
+  final rawTitle = metadata.title?.trim().isNotEmpty == true
+      ? metadata.title!.trim()
+      : fileTitle;
+  final (cleanedTitle, cleanedAuthor) = splitTitleAndAuthor(rawTitle, '');
+  final chapters = [
+    for (var page = 0; page < metadata.pageCount; page++)
+      ParsedBookChapter(title: '第 ${page + 1} 页', text: ''),
+  ];
+  return ParsedImportedBook(
+    title: cleanedTitle.isEmpty ? fileTitle : cleanedTitle,
+    author: cleanedAuthor,
+    format: 'pdf',
+    chapters: chapters,
+  );
+}
+
+ParsedImportedBook _parseMobi(String fileTitle, Uint8List bytes) {
+  final parsed = parseLocalMobiBytes(fallbackTitle: fileTitle, bytes: bytes);
+  return ParsedImportedBook(
+    title: parsed.title,
+    author: parsed.author,
+    format: 'mobi',
+    cover: parsed.coverBytes != null && parsed.coverExtension != null
+        ? ParsedBookCover(
+            bytes: parsed.coverBytes!,
+            extension: parsed.coverExtension!,
+          )
+        : null,
+    chapters: [
+      for (final ch in parsed.chapters)
+        ParsedBookChapter(
+          title: ch.title,
+          text: ch.text,
+          volumeName: ch.volumeName,
+        ),
+    ],
+  );
+}
+
+ParsedImportedBook _parseAzw3(String fileTitle, Uint8List bytes) {
+  final parsed = parseLocalAzw3Bytes(fallbackTitle: fileTitle, bytes: bytes);
+  return ParsedImportedBook(
+    title: parsed.title,
+    author: parsed.author,
+    format: 'azw3',
+    cover: parsed.coverBytes != null && parsed.coverExtension != null
+        ? ParsedBookCover(
+            bytes: parsed.coverBytes!,
+            extension: parsed.coverExtension!,
+          )
+        : null,
+    chapters: [
+      for (final ch in parsed.chapters)
+        ParsedBookChapter(
+          title: ch.title,
+          text: ch.text,
+          volumeName: ch.volumeName,
+        ),
+    ],
+  );
 }
 
 ParsedImportedBook _parseTxt(
@@ -1283,6 +1512,13 @@ ParsedImportedBook _parseEpub(String fileTitle, Uint8List bytes) {
     );
   }
   if (chapters.isEmpty) throw const FormatException('EPUB 中没有可阅读的章节');
+  final navigation = _parseEpubNavigation(
+    elements: elements,
+    manifest: manifest,
+    baseDirectory: baseDirectory,
+    resources: resources,
+    sections: sections,
+  );
   return ParsedImportedBook(
     title: title,
     author: author,
@@ -1293,9 +1529,284 @@ ParsedImportedBook _parseEpub(String fileTitle, Uint8List bytes) {
       sourceHash: readerEpubSourceHash(bytes),
       resources: resources,
       sections: sections,
+      navigation: navigation,
     ),
   );
 }
+
+List<ReaderEpubNavigationNode> _parseEpubNavigation({
+  required List<XmlElement> elements,
+  required Map<
+    String,
+    ({String href, String mediaType, Set<String> properties})
+  >
+  manifest,
+  required String baseDirectory,
+  required Map<String, Uint8List> resources,
+  required List<ParsedReaderEpubSection> sections,
+}) {
+  final sectionByPath = <String, int>{};
+  for (var index = 0; index < sections.length; index++) {
+    sectionByPath.putIfAbsent(sections[index].path, () => index);
+  }
+
+  // EPUB3's nav document is authoritative when present. If it is absent,
+  // malformed or contains no usable spine targets, try the EPUB2 NCX.
+  final navItem = manifest.values
+      .where((item) => item.properties.contains('nav'))
+      .firstOrNull;
+  if (navItem != null) {
+    final navPath = _resolveArchiveHref(baseDirectory, navItem.href);
+    final navBytes = resources[navPath];
+    if (navPath.isNotEmpty && navBytes != null) {
+      try {
+        final parsed = html_parser.parse(_decodeXmlBytes(navBytes));
+        final navs = parsed.querySelectorAll('nav');
+        final toc =
+            navs.where(_isEpubTocNavigation).firstOrNull ??
+            navs.where((nav) => nav.querySelector('ol') != null).firstOrNull;
+        final list = toc?.querySelector('ol');
+        if (list != null) {
+          var visited = 0;
+          final tree = _parseEpubHtmlNavigationList(
+            list,
+            navPath,
+            sectionByPath,
+            sections,
+            depth: 0,
+            visited: () => ++visited,
+          );
+          if (tree.isNotEmpty) return tree;
+        }
+      } catch (_) {
+        // Navigation is optional. A bad document must not break spine import.
+      }
+    }
+  }
+
+  final spineElement = elements
+      .where((element) => element.localName == 'spine')
+      .firstOrNull;
+  final ncxId = spineElement?.getAttribute('toc');
+  final ncxItem =
+      (ncxId == null ? null : manifest[ncxId]) ??
+      manifest.values
+          .where(
+            (item) =>
+                item.mediaType.split(';').first.trim().toLowerCase() ==
+                'application/x-dtbncx+xml',
+          )
+          .firstOrNull;
+  if (ncxItem == null) return const [];
+  final ncxPath = _resolveArchiveHref(baseDirectory, ncxItem.href);
+  final ncxBytes = resources[ncxPath];
+  if (ncxPath.isEmpty || ncxBytes == null) return const [];
+  try {
+    final ncx = XmlDocument.parse(_decodeXmlBytes(ncxBytes));
+    final navMap = _firstElement(ncx, 'navMap');
+    if (navMap == null) return const [];
+    var visited = 0;
+    return _parseEpubNcxNavigationPoints(
+      navMap,
+      ncxPath,
+      sectionByPath,
+      sections,
+      depth: 0,
+      visited: () => ++visited,
+    );
+  } catch (_) {
+    return const [];
+  }
+}
+
+bool _isEpubTocNavigation(html_dom.Element nav) {
+  final typeTokens = nav.attributes.entries
+      .where(
+        (entry) =>
+            entry.key.toString() == 'type' ||
+            entry.key.toString().endsWith(':type'),
+      )
+      .expand((entry) => entry.value.split(RegExp(r'\s+')))
+      .map((token) => token.toLowerCase().split(':').last);
+  return typeTokens.contains('toc') ||
+      nav.attributes['role']
+              ?.toLowerCase()
+              .split(RegExp(r'\s+'))
+              .contains('doc-toc') ==
+          true;
+}
+
+List<ReaderEpubNavigationNode> _parseEpubHtmlNavigationList(
+  html_dom.Element list,
+  String navigationPath,
+  Map<String, int> sectionByPath,
+  List<ParsedReaderEpubSection> sections, {
+  required int depth,
+  required int Function() visited,
+}) {
+  if (depth >= _maxEpubNavigationDepth) return const [];
+  final nodes = <ReaderEpubNavigationNode>[];
+  for (final item in list.children.where(
+    (element) => element.localName == 'li',
+  )) {
+    if (visited() > _maxEpubNavigationNodes) break;
+    html_dom.Element? labelElement;
+    html_dom.Element? linkElement;
+    html_dom.Element? nestedList;
+    for (final child in item.children) {
+      if (child.localName == 'ol' || child.localName == 'ul') {
+        nestedList ??= child;
+        continue;
+      }
+      if (labelElement != null) continue;
+      final anchor = child.localName == 'a' ? child : child.querySelector('a');
+      final span = child.localName == 'span'
+          ? child
+          : child.querySelector('span');
+      labelElement = anchor ?? span;
+      linkElement = anchor;
+    }
+    final label = _normalizeEpubNavigationLabel(labelElement?.text ?? '');
+    final children = nestedList == null
+        ? const <ReaderEpubNavigationNode>[]
+        : _parseEpubHtmlNavigationList(
+            nestedList,
+            navigationPath,
+            sectionByPath,
+            sections,
+            depth: depth + 1,
+            visited: visited,
+          );
+    final href = linkElement?.attributes['href'];
+    final target = _resolveEpubNavigationTarget(navigationPath, href);
+    final sectionIndex = target.path == null
+        ? null
+        : sectionByPath[target.path!];
+    if (label.isEmpty && sectionIndex == null && children.isEmpty) continue;
+    final resolvedLabel = label.isNotEmpty
+        ? label
+        : sectionIndex == null
+        ? ''
+        : sections[sectionIndex].title;
+    if (resolvedLabel.isEmpty || sectionIndex == null && children.isEmpty) {
+      continue;
+    }
+    nodes.add(
+      ReaderEpubNavigationNode(
+        label: resolvedLabel,
+        sectionIndex: sectionIndex,
+        fragment: sectionIndex == null ? null : target.fragment,
+        children: List.unmodifiable(children),
+      ),
+    );
+  }
+  return List.unmodifiable(nodes);
+}
+
+List<ReaderEpubNavigationNode> _parseEpubNcxNavigationPoints(
+  XmlElement parent,
+  String navigationPath,
+  Map<String, int> sectionByPath,
+  List<ParsedReaderEpubSection> sections, {
+  required int depth,
+  required int Function() visited,
+}) {
+  if (depth >= _maxEpubNavigationDepth) return const [];
+  final nodes = <ReaderEpubNavigationNode>[];
+  for (final point in parent.childElements.where(
+    (element) => element.localName == 'navPoint',
+  )) {
+    if (visited() > _maxEpubNavigationNodes) break;
+    final label = _normalizeEpubNavigationLabel(
+      point.childElements
+          .where((element) => element.localName == 'navLabel')
+          .expand((element) => element.descendants.whereType<XmlElement>())
+          .where((element) => element.localName == 'text')
+          .map((element) => element.innerText)
+          .join(' '),
+    );
+    final href = point.childElements
+        .where((element) => element.localName == 'content')
+        .map((element) => element.getAttribute('src'))
+        .firstOrNull;
+    final children = _parseEpubNcxNavigationPoints(
+      point,
+      navigationPath,
+      sectionByPath,
+      sections,
+      depth: depth + 1,
+      visited: visited,
+    );
+    final target = _resolveEpubNavigationTarget(navigationPath, href);
+    final sectionIndex = target.path == null
+        ? null
+        : sectionByPath[target.path!];
+    if (label.isEmpty && sectionIndex == null && children.isEmpty) continue;
+    final resolvedLabel = label.isNotEmpty
+        ? label
+        : sectionIndex == null
+        ? ''
+        : sections[sectionIndex].title;
+    if (resolvedLabel.isEmpty || sectionIndex == null && children.isEmpty) {
+      continue;
+    }
+    nodes.add(
+      ReaderEpubNavigationNode(
+        label: resolvedLabel,
+        sectionIndex: sectionIndex,
+        fragment: sectionIndex == null ? null : target.fragment,
+        children: List.unmodifiable(children),
+      ),
+    );
+  }
+  return List.unmodifiable(nodes);
+}
+
+({String? path, String? fragment}) _resolveEpubNavigationTarget(
+  String navigationPath,
+  String? rawHref,
+) {
+  if (rawHref == null || rawHref.trim().isEmpty) {
+    return (path: null, fragment: null);
+  }
+  final href = rawHref.trim();
+  Uri? uri;
+  try {
+    uri = Uri.parse(href);
+  } catch (_) {
+    return (path: null, fragment: null);
+  }
+  if (uri.hasScheme || uri.hasAuthority) {
+    return (path: null, fragment: null);
+  }
+  final fragmentAt = href.indexOf('#');
+  final beforeFragment = fragmentAt < 0 ? href : href.substring(0, fragmentAt);
+  final fragmentRaw = fragmentAt < 0 ? null : href.substring(fragmentAt + 1);
+  final queryAt = beforeFragment.indexOf('?');
+  final rawPath = queryAt < 0
+      ? beforeFragment
+      : beforeFragment.substring(0, queryAt);
+  final navigationDirectory = navigationPath.contains('/')
+      ? navigationPath.substring(0, navigationPath.lastIndexOf('/'))
+      : '';
+  final path = rawPath.isEmpty
+      ? navigationPath
+      : resolveReaderEpubArchiveHref(navigationDirectory, rawPath);
+  if (path.isEmpty) return (path: null, fragment: null);
+  String? fragment;
+  if (fragmentRaw != null && fragmentRaw.isNotEmpty) {
+    try {
+      fragment = Uri.decodeComponent(fragmentRaw);
+    } catch (_) {
+      return (path: null, fragment: null);
+    }
+    if (fragment.contains('\u0000')) return (path: null, fragment: null);
+  }
+  return (path: path, fragment: fragment);
+}
+
+String _normalizeEpubNavigationLabel(String source) =>
+    source.replaceAll(RegExp(r'[\s\u00A0]+'), ' ').trim();
 
 // ---------------------------------------------------------------------------
 // EPUB cover extraction.
@@ -1629,7 +2140,7 @@ String _resolveArchiveHref(String baseDirectory, String href) =>
 
 String _decodeXmlBytes(List<int> bytes) => decodeReaderEpubText(bytes);
 
-String _decodeText(Uint8List bytes) => _decodeXmlBytes(bytes);
+String _decodeText(Uint8List bytes) => decodeTxtBytes(bytes);
 
 String _fileTitle(String fileName) {
   final leaf = fileName.replaceAll('\\', '/').split('/').last;
