@@ -6,7 +6,7 @@ compatibility_date = "2026-04-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "novel_sound_sync"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "ed2b3f1a-d8e4-48aa-97be-78faaa250e8a"
 
 # 2. 绑定你托管在 Cloudflare 上的自定义域名（强烈推荐，国内可直连且自动 HTTPS）
 # 部署后也可直接在 Cloudflare 控制台 -> Workers -> Settings -> Domains & Routes 添加
