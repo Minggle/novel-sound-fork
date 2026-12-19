@@ -13,6 +13,7 @@ extension _PlayerPagePreload on _PlayerPageState {
   /// 限 Wi-Fi、限 5 集，并且只保留最近的一段（见 [_trimAutoCache]）。
   /// 用户手动下载的一律不碰：那批记录的 `auto` 是 false。
   void _scheduleAutoCache(NativePlayer player) {
+    if (TvModeService.instance.isTvMode.value) return;
     if (!widget.shortSeries || widget.bookId.isEmpty) return;
     if (_autoCacheFor == _index) return;
     // 同一集的首帧会来好几次（起播、换流、重试），别每次都把 2 秒推后。
@@ -135,6 +136,10 @@ extension _PlayerPagePreload on _PlayerPageState {
   /// 又不会早到让签名地址在预热的播放器里过期。
   static const _warmLead = Duration(seconds: 30);
 
+  /// TV 端片尾轻量预热窗口：仅在最后 5 秒悄悄预热下一集（暂停缓冲、不上屏），
+  /// 兼顾播中 95% 时间单硬解满帧 30fps 与连播切集秒切不卡顿。
+  static const _tvWarmLead = Duration(seconds: 5);
+
   /// 当前集快播完时，在后台把下一集的播放器建好：取地址、打开媒体、
   /// 暂停着缓冲，不上屏。自然播完或点「下一集」时 [_loadVideo] 直接接管
   /// 它，省掉取地址和 create 两段等待。只预热紧挨着的一集，最多一个。
@@ -144,7 +149,10 @@ extension _PlayerPagePreload on _PlayerPageState {
     final next = widget.eps[_index + 1];
     if (_warm?.itemId == next.itemId) return;
     final total = player.duration;
-    if (total <= Duration.zero || total - player.position > _warmLead) return;
+    final lead = TvModeService.instance.isTvMode.value
+        ? _tvWarmLead
+        : _warmLead;
+    if (total <= Duration.zero || total - player.position > lead) return;
     _dropWarm();
     final warm = _warm = _WarmEpisode(
       next.itemId,

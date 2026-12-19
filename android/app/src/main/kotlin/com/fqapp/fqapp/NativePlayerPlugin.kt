@@ -3,12 +3,14 @@ package com.fqapp.fqapp
 import android.Manifest
 import android.app.Activity
 import android.app.ForegroundServiceStartNotAllowedException
+import android.app.UiModeManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaCodec
@@ -173,7 +175,21 @@ class NativePlayerPlugin internal constructor(
         var playWhenReadyIntent: Boolean = false,
         var decoderReleaseReasonHint: String? = null,
         var latestVideoCodecError: Exception? = null,
+        var pendingPrepareForDirectSurface: Boolean = false,
     )
+
+    private fun isAndroidTvHost(): Boolean {
+        val ctx = flutterBinding.applicationContext
+        val uiModeManager = ctx.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        if (uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION) {
+            return true
+        }
+        val pm = ctx.packageManager
+        if (pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) return true
+        @Suppress("DEPRECATION")
+        if (pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)) return true
+        return !pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+    }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         attachedToEngine = true
@@ -1178,6 +1194,10 @@ class NativePlayerPlugin internal constructor(
         if (!attachedToEngine) return -1L
         val instance = players[playerId] ?: return -1L
         val generation = instance.videoOutput.attachPictureInPictureSurface(surface)
+        if (instance.pendingPrepareForDirectSurface) {
+            instance.pendingPrepareForDirectSurface = false
+            instance.player.prepare()
+        }
         try {
             publishVideoSize(instance, instance.player.videoSize)
         } catch (error: Throwable) {

@@ -1,13 +1,16 @@
 package com.fqapp.fqapp
 
+import android.app.PictureInPictureParams
+import android.app.UiModeManager
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.Build
+import android.os.Bundle
 import android.util.Rational
 import android.view.KeyEvent
-import android.app.PictureInPictureParams
-import android.content.pm.PackageManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterShellArgs
@@ -27,6 +30,7 @@ class MainActivity : FlutterActivity() {
     private var hapticsChannel: MethodChannel? = null
     private var coreRestartChannel: MethodChannel? = null
     private var pictureInPictureChannel: MethodChannel? = null
+    private var tvPlatformChannel: MethodChannel? = null
     private var pictureInPictureAutoEnter = false
     private var pictureInPictureParams: PictureInPictureParams? = null
     private var lastPictureInPictureUpdate: PictureInPictureUpdate? = null
@@ -39,6 +43,29 @@ class MainActivity : FlutterActivity() {
 
     /** Read by the AI foreground-service bridge; a FGS may only start while this is true. */
     internal var isResumed = false
+
+    private fun isAndroidTvDevice(): Boolean {
+        val uiModeManager = getSystemService(UI_MODE_SERVICE) as? UiModeManager
+        if (uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION) {
+            return true
+        }
+        val pm = packageManager
+        if (pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
+            return true
+        }
+        @Suppress("DEPRECATION")
+        if (pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)) {
+            return true
+        }
+        return !pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (isAndroidTvDevice()) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
 
     override fun getFlutterShellArgs(): FlutterShellArgs =
         super.getFlutterShellArgs().also {
@@ -141,6 +168,29 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        tvPlatformChannel =
+            MethodChannel(
+                flutterEngine.dartExecutor.binaryMessenger,
+                "fqapp/tv_platform",
+            ).also { channel ->
+                channel.setMethodCallHandler { call, result ->
+                    when (call.method) {
+                        "isTv" -> result.success(isAndroidTvDevice())
+                        "setLandscape" -> {
+                            val lock = call.arguments as? Boolean ?: true
+                            requestedOrientation =
+                                if (lock) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                } else {
+                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                }
+                            result.success(true)
+                        }
+                        else -> result.notImplemented()
+                    }
+                }
+            }
+
         // 音量键翻页通道：Dart -> 原生 setEnabled 控制是否拦截；原生 -> Dart
         // volumeKey 回调翻页方向（+1 下一页 / -1 上一页）。
         volumeChannel =
@@ -174,6 +224,8 @@ class MainActivity : FlutterActivity() {
         hapticsChannel = null
         coreRestartChannel?.setMethodCallHandler(null)
         coreRestartChannel = null
+        tvPlatformChannel?.setMethodCallHandler(null)
+        tvPlatformChannel = null
         pictureInPictureChannel?.setMethodCallHandler(null)
         pictureInPictureChannel = null
         super.cleanUpFlutterEngine(flutterEngine)

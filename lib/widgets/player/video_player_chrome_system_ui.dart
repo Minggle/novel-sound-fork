@@ -5,6 +5,10 @@ const _portraitTopBarHeight = 44.0;
 
 extension _VideoPlayerChromeSystemUi on _VideoPlayerChromeState {
   Future<void> _back() async {
+    if (TvModeService.instance.isTvMode.value) {
+      Navigator.of(context).pop();
+      return;
+    }
     if (_panelOpen) {
       await _closePanel();
     } else if (_fullScreen) {
@@ -53,13 +57,21 @@ extension _VideoPlayerChromeSystemUi on _VideoPlayerChromeState {
         // edge-to-edge (target SDK 36); the Android host hides the bars with
         // WindowInsetsController instead (#176).
         await PlayerSystemUi.hide();
-        // 全屏方向跟片源走：竖版片源铺满竖屏（点「全屏」不该把 9:16 的画面
-        // 转成横屏、留一圈黑边），横版片源沿用官方 `ShortSeriesLandActivity`
-        // 的 `userLandscape`。尺寸未知（连播切集的新播放器）时不发请求，
-        // 免得把正在看的方向翻一下（issue #59）。
-        final orientations = _fullScreenOrientationsForSource;
-        if (orientations != null) {
-          await SystemChrome.setPreferredOrientations(orientations);
+        // TV 模式下始终保持横屏，绝不因 9:16 短剧片源强行锁竖屏。
+        if (TvModeService.instance.isTvMode.value) {
+          await SystemChrome.setPreferredOrientations(const [
+            DeviceOrientation.landscapeLeft,
+            DeviceOrientation.landscapeRight,
+          ]);
+        } else {
+          // 全屏方向跟片源走：竖版片源铺满竖屏（点「全屏」不该把 9:16 的画面
+          // 转成横屏、留一圈黑边），横版片源沿用官方 `ShortSeriesLandActivity`
+          // 的 `userLandscape`。尺寸未知（连播切集的新播放器）时不发请求，
+          // 免得把正在看的方向翻一下（issue #59）。
+          final orientations = _fullScreenOrientationsForSource;
+          if (orientations != null) {
+            await SystemChrome.setPreferredOrientations(orientations);
+          }
         }
       } else if (pinPortrait) {
         _portraitPinned = true;
@@ -127,11 +139,18 @@ extension _VideoPlayerChromeSystemUi on _VideoPlayerChromeState {
   Future<void> _restoreSystemUi({bool releasePin = false}) async {
     if (releasePin) _portraitPinned = false;
     try {
-      await SystemChrome.setPreferredOrientations(
-        _portraitPinned
-            ? const [DeviceOrientation.portraitUp]
-            : const <DeviceOrientation>[],
-      );
+      if (TvModeService.instance.isTvMode.value) {
+        await SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]);
+      } else {
+        await SystemChrome.setPreferredOrientations(
+          _portraitPinned
+              ? const [DeviceOrientation.portraitUp]
+              : const <DeviceOrientation>[],
+        );
+      }
       await PlayerSystemUi.show();
     } catch (_) {}
   }

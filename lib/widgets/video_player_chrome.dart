@@ -23,6 +23,7 @@ import '../services/player_load_diagnostics.dart';
 import '../services/player_preferences.dart';
 import '../services/player_style_config.dart';
 import '../services/player_system_ui.dart';
+import '../services/tv_mode.dart';
 import '../services/short_series_font_scale.dart';
 import '../models/playlet_comment.dart';
 import 'home/home_design.dart';
@@ -1122,10 +1123,19 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     final scaledScaler = TextScaler.linear(
       outerScaler.scale(14) * ShortSeriesFontScale.scale / 14,
     );
+    final tvMode = TvModeService.instance.isTvMode.value;
+    if (tvMode) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: SizedBox.expand(child: widget.child),
+      );
+    }
     return PopScope(
       canPop: !_panelOpen && !_fullScreen,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop && (_panelOpen || _fullScreen)) unawaited(_back());
+        if (!didPop && (_panelOpen || _fullScreen)) {
+          unawaited(_back());
+        }
       },
       child: MediaQuery(
         data: MediaQuery.of(context).copyWith(textScaler: scaledScaler),

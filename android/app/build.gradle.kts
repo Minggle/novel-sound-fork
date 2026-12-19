@@ -117,6 +117,7 @@ android {
             providers.environmentVariable("FQAPP_DEBUG_KEYSTORE").orNull?.let { keystorePath ->
                 storeFile = file(keystorePath)
             }
+            enableV4Signing = true
         }
         if (hasReleaseSigning) {
             create("release") {
@@ -129,6 +130,10 @@ android {
                 // still verify it.
                 enableV1Signing = true
                 enableV2Signing = true
+                // V4 (.apk.idsig) enables `adb install --incremental` on
+                // Android 11+ TVs (e.g. TCL) whose OEM verifier blocks
+                // ordinary ADB installs via INSTALL_FROM_ADB PmStrategy.
+                enableV4Signing = true
             }
         }
     }
@@ -298,6 +303,21 @@ tasks.configureEach {
     if (name.startsWith("merge") &&
         (name.endsWith("JniLibFolders") || name.endsWith("NativeLibs"))) {
         dependsOn(verifyRequiredNativeLibraries)
+    }
+    if (name == "assembleRelease" || name == "assembleDebug") {
+        val variantDirName = if (name == "assembleRelease") "release" else "debug"
+        val apkVariantDir = layout.buildDirectory.dir("outputs/apk/$variantDirName")
+        val flutterApkDir = layout.buildDirectory.dir("outputs/flutter-apk")
+        doLast {
+            val srcDir = apkVariantDir.get().asFile
+            val dstDir = flutterApkDir.get().asFile
+            if (srcDir.isDirectory && dstDir.isDirectory) {
+                srcDir.listFiles { file -> file.isFile && file.name.endsWith(".apk.idsig") }
+                    ?.forEach { idsig ->
+                        idsig.copyTo(dstDir.resolve(idsig.name), overwrite = true)
+                    }
+            }
+        }
     }
 }
 
