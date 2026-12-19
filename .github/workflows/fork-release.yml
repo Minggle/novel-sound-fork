@@ -74,6 +74,7 @@ jobs:
               echo "Signed OK: $(basename "$apk")"
             done < <(find release-assets/android -type f -name "*.apk" -print0)
             rm -f "$KS_FILE"
+            rm -rf release-assets/android/*/verification
           else
             echo "::warning::FORK_KEYSTORE_BASE64 not set; APKs will remain unsigned."
           fi
