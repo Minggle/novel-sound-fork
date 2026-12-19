@@ -249,4 +249,56 @@ void main() {
     final afterSecondDown = FocusManager.instance.primaryFocus;
     expect(afterSecondDown, isNot(equals(afterFirstDown)));
   });
+
+  testWidgets(
+    'showSyncProgressPromptDialog TV layout toggles with Up/Down and confirms with Select',
+    (tester) async {
+      bool? choice;
+      const conflict = RemoteProgressConflict(
+        entityKey: 'fanqie/video:777',
+        kind: 'video',
+        contentId: '777',
+        source: 'fanqie',
+        title: '短剧测试',
+        remoteDeviceId: 'dev-iphone',
+        remoteDeviceName: 'iPhone',
+        remoteServerTime: 1700000000000,
+        localEntry: {'kind': 'video', 'ep': '第1集', 'position': 10.0},
+        remoteEntry: {'kind': 'video', 'ep': '第8集', 'position': 95.0},
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: ElevatedButton(
+                onPressed: () async {
+                  choice = await showSyncProgressPromptDialog(
+                    context,
+                    conflict: conflict,
+                    forceTvLayout: true,
+                  );
+                },
+                child: const Text('OpenTV'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('OpenTV'));
+      await tester.pumpAndSettle();
+
+      // Default focus is on "跳转到云端进度"; ArrowDown moves to "保留本机进度",
+      // ArrowUp moves back to "跳转到云端进度", Select confirms jump (true).
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+
+      expect(choice, isTrue);
+    },
+  );
 }
