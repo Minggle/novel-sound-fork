@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.0.207-fork.1)'
+        description: 'Release tag name (use fork-* prefix to avoid upstream v* monotonicity gate)'
         required: true
-        default: 'v1.0.207-fork.1'
+        default: 'fork-1.0.207-2'
         type: string
       android_run_id:
         description: 'Optional Android APK run ID (leave blank to pick latest successful master run)'
