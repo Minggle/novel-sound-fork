@@ -27,12 +27,14 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Download latest Android/TV & iPhone artifacts and publish Release
+      - name: Download latest Android/TV & iPhone artifacts, sign APKs, and publish Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           ANDROID_RUN_ID: ${{ inputs.android_run_id }}
           IOS_RUN_ID: ${{ inputs.ios_run_id }}
+          FORK_KEYSTORE_BASE64: ${{ secrets.FORK_KEYSTORE_BASE64 }}
+          FORK_KEYSTORE_PASS: ${{ secrets.FORK_KEYSTORE_PASS }}
         run: |
           set -euo pipefail
           mkdir -p release-assets/android release-assets/ios
@@ -50,7 +52,33 @@ jobs:
           gh run download "$ANDROID_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*arm*" -D release-assets/android
           gh run download "$IOS_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*ios-unsigned*" -D release-assets/ios
 
-          mapfile -t FILES < <(find release-assets -type f \( -name "*.apk" -o -name "*.ipa" -o -name "*.sha256" \) | sort)
+          # Sign unsigned Android APKs with the personal fork PKCS#12 keystore (V2 + V3 + V4 .idsig)
+          if [ -n "${FORK_KEYSTORE_BASE64:-}" ] && [ -n "${FORK_KEYSTORE_PASS:-}" ]; then
+            KS_FILE="$RUNNER_TEMP/fork-release.p12"
+            printf '%s' "$FORK_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+            APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)
+            echo "Signing APKs with $APKSIGNER"
+            while IFS= read -r -d '' apk; do
+              "$APKSIGNER" sign \
+                --ks "$KS_FILE" \
+                --ks-type PKCS12 \
+                --ks-pass "pass:$FORK_KEYSTORE_PASS" \
+                --v1-signing-enabled true \
+                --v2-signing-enabled true \
+                --v3-signing-enabled true \
+                --v4-signing-enabled true \
+                --out "$apk" \
+                "$apk"
+              "$APKSIGNER" verify --verbose "$apk" >/dev/null
+              sha256sum "$apk" | awk '{print $1}' > "${apk}.sha256"
+              echo "Signed OK: $(basename "$apk")"
+            done < <(find release-assets/android -type f -name "*.apk" -print0)
+            rm -f "$KS_FILE"
+          else
+            echo "::warning::FORK_KEYSTORE_BASE64 not set; APKs will remain unsigned."
+          fi
+
+          mapfile -t FILES < <(find release-assets -type f \( -name "*.apk" -o -name "*.idsig" -o -name "*.ipa" -o -name "*.sha256" \) | sort)
           printf 'Publishing %d files:\n' "${#FILES[@]}"
           ls -lh "${FILES[@]}"
 
@@ -61,9 +89,10 @@ jobs:
           - **跨端进度冲突弹窗询问跳转**：换设备打开小说、短剧/漫剧、听书、漫画时，若发现另一台设备有新进度，自动弹窗对比并询问是否跳转（全面支持触屏与 Android TV 遥控器 D-Pad）。
           - **Android TV 极简剧场版**：同一 Android APK 原生支持手机完整版与 Android TV 剧场版（自动识别硬件，也可在设置中手动切换）。
 
-          ## 安装包说明
-          - **iPhone (iOS)**：`*.ipa`（使用 Sideloadly 原位覆盖签名安装，可无损保留手机现有数据）
-          - **Android 手机 / Android TV**：现代设备下载 `arm64-v8a` APK；老旧 32 位电视盒子下载 `armeabi-v7a` APK。
+          ## 安装包说明（Android APK 已自动完成个人固定证书 V2/V3/V4 签名，可直接安装并支持后续覆盖升级）
+          - **iPhone (iOS)**：`fqapp-1.0.207+219-ios-unsigned.ipa`（使用 Sideloadly 原位覆盖签名安装，可无损保留手机现有数据）
+          - **Android 手机（64 位）**：`app-arm64-v8a-release.apk`
+          - **Android TV 电视（32 位）**：`app-armeabi-v7a-release.apk`（配套提供 `.apk.idsig` 支持 3 秒 ADB 增量安装）
           EOF
 
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
