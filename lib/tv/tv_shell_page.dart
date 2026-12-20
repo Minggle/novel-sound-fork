@@ -61,6 +61,9 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
   final FocusScopeNode _contentScope = FocusScopeNode(
     debugLabel: 'tv-content-scope',
   );
+  final FocusNode _contentEntryFocus = FocusNode(
+    debugLabel: 'tv-content-entry',
+  );
 
   static const _navItems = <(IconData, String)>[
     (LucideIcons.clapperboard, '短剧'),
@@ -86,7 +89,21 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
       node.dispose();
     }
     _contentScope.dispose();
+    _contentEntryFocus.dispose();
     super.dispose();
+  }
+
+  void _focusLeftRail() {
+    _lastBackAt = null;
+    _navFocusNodes[_selectedNav].requestFocus();
+  }
+
+  void _focusRightContent() {
+    if (_contentEntryFocus.canRequestFocus && _contentEntryFocus.context != null) {
+      _contentEntryFocus.requestFocus();
+    } else {
+      _contentScope.requestFocus();
+    }
   }
 
   bool get _isFocusInRail => _navFocusNodes.any((n) => n.hasFocus);
@@ -246,7 +263,9 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
                   autofocus: i == 0,
                   onActivate: () {
                     _selectNav(i);
-                    _contentScope.requestFocus();
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted) _focusRightContent();
+                    });
                   },
                   onFocusChange: (focused) {
                     if (focused) {
@@ -256,7 +275,7 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
                   onKeyEvent: (node, event) {
                     if (event is KeyDownEvent &&
                         event.logicalKey == LogicalKeyboardKey.arrowRight) {
-                      _contentScope.requestFocus();
+                      _focusRightContent();
                       return KeyEventResult.handled;
                     }
                     return KeyEventResult.ignored;
@@ -309,7 +328,7 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
             const Padding(
               padding: EdgeInsets.symmetric(horizontal: 6),
               child: Text(
-                '方向键选片 · OK播放\n返回键退回导航栏',
+                '方向键选片 · OK播放\n左键/返回键回导航栏',
                 style: TextStyle(
                   color: TvPalette.textMuted,
                   fontSize: 12.5,
@@ -331,6 +350,8 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
         isManju: false,
         provider: _tvDramaFeedProvider,
         onOpenItem: _openItem,
+        onRequestLeftRail: _focusLeftRail,
+        entryFocusNode: _contentEntryFocus,
       ),
       1 => _TvFeedGridView(
         key: const ValueKey('tv-feed-manju'),
@@ -338,10 +359,24 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
         isManju: true,
         provider: _tvManjuFeedProvider,
         onOpenItem: _openItem,
+        onRequestLeftRail: _focusLeftRail,
+        entryFocusNode: _contentEntryFocus,
       ),
-      2 => TvSearchView(onOpenItem: _openItem),
-      3 => _TvRecordsView(onOpenItem: _openItem),
-      _ => _TvSettingsView(onExitApp: widget.onExitApp),
+      2 => TvSearchView(
+        onOpenItem: _openItem,
+        onRequestLeftRail: _focusLeftRail,
+        entryFocusNode: _contentEntryFocus,
+      ),
+      3 => _TvRecordsView(
+        onOpenItem: _openItem,
+        onRequestLeftRail: _focusLeftRail,
+        entryFocusNode: _contentEntryFocus,
+      ),
+      _ => _TvSettingsView(
+        onExitApp: widget.onExitApp,
+        onRequestLeftRail: _focusLeftRail,
+        entryFocusNode: _contentEntryFocus,
+      ),
     };
   }
 }
@@ -353,12 +388,25 @@ class _TvFeedGridView extends ConsumerWidget {
     required this.isManju,
     required this.provider,
     required this.onOpenItem,
+    required this.onRequestLeftRail,
+    required this.entryFocusNode,
   });
 
   final String title;
   final bool isManju;
   final NotifierProvider<HomeNotifier, HomeState> provider;
   final ValueChanged<MediaItem> onOpenItem;
+  final VoidCallback onRequestLeftRail;
+  final FocusNode entryFocusNode;
+
+  KeyEventResult _leftToRail(FocusNode _, KeyEvent event) {
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+      onRequestLeftRail();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -394,6 +442,7 @@ class _TvFeedGridView extends ConsumerWidget {
                 compact: true,
                 icon: LucideIcons.refresh_cw,
                 label: state.pagination.isLoading ? '刷新中…' : '换一批 / 刷新',
+                onKeyEvent: _leftToRail,
                 onPressed: state.pagination.isLoading
                     ? null
                     : () => unawaited(
@@ -485,11 +534,13 @@ class _TvFeedGridView extends ConsumerWidget {
                       ? item.categories.take(2).join(' · ')
                       : item.badge);
             return TvPosterCard(
+              focusNode: index == 0 ? entryFocusNode : null,
               title: item.title,
               coverUrl: item.cover,
               subtitle: subtitle,
               badge: itemIsManju ? '漫剧' : (item.tag?.text ?? '短剧'),
               isManju: itemIsManju,
+              onKeyEvent: index % cols == 0 ? _leftToRail : null,
               onTap: () => onOpenItem(item),
               onFocusChange: (focused) {
                 if (focused &&
@@ -509,9 +560,15 @@ class _TvFeedGridView extends ConsumerWidget {
 
 /// 电视端「最近观看」与「我的收藏」视图。
 class _TvRecordsView extends StatefulWidget {
-  const _TvRecordsView({required this.onOpenItem});
+  const _TvRecordsView({
+    required this.onOpenItem,
+    required this.onRequestLeftRail,
+    required this.entryFocusNode,
+  });
 
   final ValueChanged<MediaItem> onOpenItem;
+  final VoidCallback onRequestLeftRail;
+  final FocusNode entryFocusNode;
 
   @override
   State<_TvRecordsView> createState() => _TvRecordsViewState();
@@ -527,12 +584,27 @@ class _TvRecordsViewState extends State<_TvRecordsView> {
     super.initState();
     _reload();
     ShelfStore.instance.listenable.addListener(_reload);
+    if (LibraryStore.instance.isInitialized) {
+      LibraryStore.instance.historyListenable.addListener(_reload);
+    }
   }
 
   @override
   void dispose() {
     ShelfStore.instance.listenable.removeListener(_reload);
+    if (LibraryStore.instance.isInitialized) {
+      LibraryStore.instance.historyListenable.removeListener(_reload);
+    }
     super.dispose();
+  }
+
+  KeyEventResult _leftToRail(FocusNode _, KeyEvent event) {
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+      widget.onRequestLeftRail();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _reload() {
@@ -592,10 +664,12 @@ class _TvRecordsViewState extends State<_TvRecordsView> {
               ),
               const SizedBox(width: 24),
               TvActionButton(
+                focusNode: list.isEmpty ? widget.entryFocusNode : null,
                 compact: true,
                 selected: !_showShelf,
                 icon: LucideIcons.clock,
                 label: '最近观看 (${_historyItems.length})',
+                onKeyEvent: _leftToRail,
                 onPressed: () => setState(() => _showShelf = false),
               ),
               const SizedBox(width: 12),
@@ -649,6 +723,7 @@ class _TvRecordsViewState extends State<_TvRecordsView> {
                           final item = list[index];
                           final isManju = item.kind == 'manju';
                           return TvPosterCard(
+                            focusNode: index == 0 ? widget.entryFocusNode : null,
                             title: item.title,
                             coverUrl: item.cover,
                             subtitle: item.ep.isNotEmpty
@@ -656,6 +731,7 @@ class _TvRecordsViewState extends State<_TvRecordsView> {
                                 : (isManju ? '漫剧' : '短剧'),
                             badge: isManju ? '漫剧' : '短剧',
                             isManju: isManju,
+                            onKeyEvent: index % cols == 0 ? _leftToRail : null,
                             onTap: () => widget.onOpenItem(item),
                           );
                         },
@@ -671,15 +747,29 @@ class _TvRecordsViewState extends State<_TvRecordsView> {
 
 /// 电视端精简设置视图。
 class _TvSettingsView extends StatefulWidget {
-  const _TvSettingsView({this.onExitApp});
+  const _TvSettingsView({
+    this.onExitApp,
+    required this.onRequestLeftRail,
+    required this.entryFocusNode,
+  });
 
   final VoidCallback? onExitApp;
+  final VoidCallback onRequestLeftRail;
+  final FocusNode entryFocusNode;
 
   @override
   State<_TvSettingsView> createState() => _TvSettingsViewState();
 }
 
 class _TvSettingsViewState extends State<_TvSettingsView> {
+  KeyEventResult _leftToRail(FocusNode _, KeyEvent event) {
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+      widget.onRequestLeftRail();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
   @override
   Widget build(BuildContext context) {
     final tv = TvModeService.instance;
@@ -707,9 +797,11 @@ class _TvSettingsViewState extends State<_TvSettingsView> {
                 runSpacing: 12,
                 children: [
                   TvActionButton(
+                    focusNode: widget.entryFocusNode,
                     compact: true,
                     selected: tv.override == TvModeOverride.auto,
                     label: '自动识别',
+                    onKeyEvent: _leftToRail,
                     onPressed: () async {
                       await tv.setOverride(TvModeOverride.auto);
                       if (mounted) setState(() {});
@@ -755,6 +847,7 @@ class _TvSettingsViewState extends State<_TvSettingsView> {
                         compact: true,
                         icon: LucideIcons.cloud,
                         label: cs.enabled ? '同步配置与设备' : '配置云端同步',
+                        onKeyEvent: _leftToRail,
                         onPressed: () => Navigator.of(context).push(
                           MaterialPageRoute<void>(
                             builder: (_) => const CloudSyncPage(),
@@ -787,6 +880,7 @@ class _TvSettingsViewState extends State<_TvSettingsView> {
                     compact: true,
                     icon: LucideIcons.server,
                     label: '本地服务状态',
+                    onKeyEvent: _leftToRail,
                     onPressed: () => Navigator.of(context).push(
                       MaterialPageRoute<void>(
                         builder: (_) => const ApiServicePage(),
@@ -819,6 +913,7 @@ class _TvSettingsViewState extends State<_TvSettingsView> {
                     primary: true,
                     icon: LucideIcons.power,
                     label: '退出应用',
+                    onKeyEvent: _leftToRail,
                     onPressed: () => (widget.onExitApp ?? SystemNavigator.pop)(),
                   ),
                 ],

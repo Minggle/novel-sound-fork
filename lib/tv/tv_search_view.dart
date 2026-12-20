@@ -12,9 +12,16 @@ import 'tv_focus_widgets.dart';
 
 /// 电视端极简短剧 / 漫剧搜索视图（兼容电视输入法 + 遥控器顺畅选历史）。
 class TvSearchView extends StatefulWidget {
-  const TvSearchView({super.key, required this.onOpenItem});
+  const TvSearchView({
+    super.key,
+    required this.onOpenItem,
+    this.onRequestLeftRail,
+    this.entryFocusNode,
+  });
 
   final ValueChanged<MediaItem> onOpenItem;
+  final VoidCallback? onRequestLeftRail;
+  final FocusNode? entryFocusNode;
 
   @override
   State<TvSearchView> createState() => _TvSearchViewState();
@@ -33,10 +40,11 @@ class _TvSearchViewState extends State<TvSearchView> {
   ];
 
   final TextEditingController _controller = TextEditingController();
-  late final FocusNode _inputFocus = FocusNode(
+  late final FocusNode _ownedInputFocus = FocusNode(
     debugLabel: 'tv-search-input',
     onKeyEvent: _handleInputKey,
   );
+  FocusNode get _inputFocus => widget.entryFocusNode ?? _ownedInputFocus;
   final FocusNode _searchBtnFocus = FocusNode(debugLabel: 'tv-search-btn');
   final FocusNode _firstHistoryFocus = FocusNode(
     debugLabel: 'tv-search-first-history',
@@ -58,6 +66,9 @@ class _TvSearchViewState extends State<TvSearchView> {
   @override
   void initState() {
     super.initState();
+    if (widget.entryFocusNode != null) {
+      widget.entryFocusNode!.onKeyEvent = _handleInputKey;
+    }
     _inputFocus.addListener(_onInputFocusChanged);
     unawaited(_loadHistory());
   }
@@ -65,8 +76,11 @@ class _TvSearchViewState extends State<TvSearchView> {
   @override
   void dispose() {
     _inputFocus.removeListener(_onInputFocusChanged);
+    if (widget.entryFocusNode != null) {
+      widget.entryFocusNode!.onKeyEvent = null;
+    }
     _controller.dispose();
-    _inputFocus.dispose();
+    _ownedInputFocus.dispose();
     _searchBtnFocus.dispose();
     _firstHistoryFocus.dispose();
     _firstQuickFocus.dispose();
@@ -119,6 +133,19 @@ class _TvSearchViewState extends State<TvSearchView> {
     if (key == LogicalKeyboardKey.arrowDown) {
       _focusDownFromTopBar();
       return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      final sel = _controller.selection;
+      final atStart =
+          _controller.text.isEmpty ||
+          !sel.isValid ||
+          (sel.isCollapsed && sel.baseOffset <= 0);
+      if (atStart && widget.onRequestLeftRail != null) {
+        SystemChannels.textInput.invokeMethod<void>('TextInput.hide');
+        widget.onRequestLeftRail!();
+        return KeyEventResult.handled;
+      }
     }
 
     if (key == LogicalKeyboardKey.arrowRight) {
@@ -353,6 +380,7 @@ class _TvSearchViewState extends State<TvSearchView> {
                       focusNode: i == 0 ? _firstHistoryFocus : null,
                       compact: true,
                       label: _history[i],
+                      onKeyEvent: i == 0 ? _leftToRailKey : null,
                       onPressed: () => unawaited(_search(_history[i])),
                     ),
                 ],
@@ -418,6 +446,7 @@ class _TvSearchViewState extends State<TvSearchView> {
                     compact: true,
                     icon: LucideIcons.flame,
                     label: _quickKeywords[i],
+                    onKeyEvent: i == 0 ? _leftToRailKey : null,
                     onPressed: () => unawaited(_search(_quickKeywords[i])),
                   ),
               ],
@@ -461,11 +490,22 @@ class _TvSearchViewState extends State<TvSearchView> {
                         : item.badge),
               badge: isManju ? '漫剧' : '短剧',
               isManju: isManju,
+              onKeyEvent: index % cols == 0 ? _leftToRailKey : null,
               onTap: () => widget.onOpenItem(item),
             );
           },
         );
       },
     );
+  }
+
+  KeyEventResult _leftToRailKey(FocusNode _, KeyEvent event) {
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.arrowLeft &&
+        widget.onRequestLeftRail != null) {
+      widget.onRequestLeftRail!();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 }

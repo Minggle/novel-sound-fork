@@ -4,6 +4,7 @@ import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/services/tv_mode.dart';
 import 'package:fqapp/tv/tv_focus_widgets.dart';
 import 'package:fqapp/tv/tv_player_overlay.dart';
+import 'package:fqapp/tv/tv_search_view.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -108,6 +109,41 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       expect(find.text('画面与清晰度'), findsNothing);
+
+      // 长按 OK (Select >= 450ms) 呼出选集菜单（兼容无菜单键的极简电视遥控器）
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(find.text('选集 (5)'), findsOneWidget);
+    });
+  });
+
+  group('TvSearchView', () {
+    testWidgets('搜索框为空时按左键可将焦点退回左侧导航栏', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      var returnedLeft = false;
+      final entryFocus = FocusNode();
+      addTearDown(entryFocus.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TvSearchView(
+              onOpenItem: (_) {},
+              entryFocusNode: entryFocus,
+              onRequestLeftRail: () => returnedLeft = true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      entryFocus.requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(returnedLeft, isTrue);
     });
   });
 }

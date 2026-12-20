@@ -54,6 +54,9 @@ class TvPlayerControlLayer extends StatefulWidget {
 class _TvPlayerControlLayerState extends State<TvPlayerControlLayer> {
   static const _rates = <double>[0.75, 1.0, 1.25, 1.5, 2.0];
   static const _seekStep = Duration(seconds: 10);
+  static const _fastSeekStep = Duration(seconds: 15);
+  static const _seekCommitDelay = Duration(milliseconds: 350);
+  static const _okLongPressDuration = Duration(milliseconds: 450);
   static const _episodeGroupSize = 30;
 
   final FocusNode _rootFocus = FocusNode(debugLabel: 'tv-player-root');
@@ -65,11 +68,17 @@ class _TvPlayerControlLayerState extends State<TvPlayerControlLayer> {
   int _episodeGroup = 0;
   double _rate = 1.0;
   Duration _position = Duration.zero;
+  Duration? _pendingSeekTarget;
+  int _seekStreak = 0;
   String? _statusBanner;
+  bool _okPressed = false;
+  bool _okLongPressFired = false;
 
   StreamSubscription<Duration>? _posSub;
   Timer? _hudTimer;
   Timer? _bannerTimer;
+  Timer? _seekCommitTimer;
+  Timer? _okLongPressTimer;
 
   @override
   void initState() {
@@ -101,6 +110,8 @@ class _TvPlayerControlLayerState extends State<TvPlayerControlLayer> {
     _posSub?.cancel();
     _hudTimer?.cancel();
     _bannerTimer?.cancel();
+    _seekCommitTimer?.cancel();
+    _okLongPressTimer?.cancel();
     _rootFocus.dispose();
     super.dispose();
   }
@@ -157,23 +168,37 @@ class _TvPlayerControlLayerState extends State<TvPlayerControlLayer> {
     _revealHud();
   }
 
-  Future<void> _seekBy(Duration delta) async {
+  void _queueSeekBy(bool forward) {
     final player = widget.player;
     if (player == null) return;
     final total = widget.duration > Duration.zero
         ? widget.duration
         : player.duration;
-    final current = player.position;
-    var target = current + delta;
+    _seekStreak = (_seekCommitTimer?.isActive ?? false) ? _seekStreak + 1 : 1;
+    final step = _seekStreak >= 3 ? _fastSeekStep : _seekStep;
+    final delta = forward ? step : -step;
+    final base = _pendingSeekTarget ?? player.position;
+    var target = base + delta;
     if (target < Duration.zero) target = Duration.zero;
     if (total > Duration.zero && target > total) target = total;
-    await player.seek(target);
+
+    _pendingSeekTarget = target;
     if (mounted) {
       setState(() => _position = target);
     }
-    final sign = delta.isNegative ? '快退 10 秒' : '快进 10 秒';
-    _showBanner('$sign · ${_formatDuration(target)}');
+    final label = forward ? '快进至' : '快退至';
+    _showBanner('$label ${_formatDuration(target)}');
     _revealHud();
+
+    _seekCommitTimer?.cancel();
+    _seekCommitTimer = Timer(_seekCommitDelay, () {
+      final commitTarget = _pendingSeekTarget;
+      _pendingSeekTarget = null;
+      _seekStreak = 0;
+      if (commitTarget != null && mounted) {
+        unawaited(player.seek(commitTarget));
+      }
+    });
   }
 
   void _stepEpisode(int delta) {
@@ -212,7 +237,15 @@ class _TvPlayerControlLayerState extends State<TvPlayerControlLayer> {
       key == LogicalKeyboardKey.contextMenu ||
       key == LogicalKeyboardKey.settings ||
       key == LogicalKeyboardKey.info ||
+      key == LogicalKeyboardKey.guide ||
       key == LogicalKeyboardKey.keyM;
+
+  bool _isOkKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.select ||
+      key == LogicalKeyboardKey.enter ||
+      key == LogicalKeyboardKey.numpadEnter ||
+      key == LogicalKeyboardKey.space ||
+      key == LogicalKeyboardKey.gameButtonA;
 
   bool get _canPopRoute {
     if (_menuOpen) return false;
@@ -226,10 +259,41 @@ class _TvPlayerControlLayerState extends State<TvPlayerControlLayer> {
   }
 
   KeyEventResult _handleRootKey(FocusNode node, KeyEvent event) {
+    final key = event.logicalKey;
+
+    // 兼容长按 OK 键呼出菜单：需要处理 KeyUpEvent 以区分短按暂停 vs 长按菜单
+    if (!_menuOpen && _isOkKey(key)) {
+      if (event is KeyDownEvent) {
+        _okPressed = true;
+        _okLongPressFired = false;
+        _okLongPressTimer?.cancel();
+        _okLongPressTimer = Timer(_okLongPressDuration, () {
+          if (mounted && _okPressed && !_menuOpen) {
+            _okLongPressFired = true;
+            _openMenu(tab: 0);
+          }
+        });
+        return KeyEventResult.handled;
+      }
+      if (event is KeyRepeatEvent) {
+        return KeyEventResult.handled;
+      }
+      if (event is KeyUpEvent) {
+        _okLongPressTimer?.cancel();
+        final shouldToggle = _okPressed && !_okLongPressFired;
+        _okPressed = false;
+        _okLongPressFired = false;
+        if (shouldToggle) {
+          unawaited(_togglePlayPause());
+        }
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
-    final key = event.logicalKey;
 
     // 菜单开启时让菜单内部自由处理方向键与确认键；
     // Android 遥控器返回键（goBack）交由外层 PopScope 统一处理，避免先关菜单后被
@@ -244,11 +308,7 @@ class _TvPlayerControlLayerState extends State<TvPlayerControlLayer> {
       return KeyEventResult.ignored;
     }
 
-    if (key == LogicalKeyboardKey.select ||
-        key == LogicalKeyboardKey.enter ||
-        key == LogicalKeyboardKey.numpadEnter ||
-        key == LogicalKeyboardKey.space ||
-        key == LogicalKeyboardKey.mediaPlayPause) {
+    if (key == LogicalKeyboardKey.mediaPlayPause) {
       if (event is KeyDownEvent) {
         unawaited(_togglePlayPause());
       }
@@ -275,13 +335,13 @@ class _TvPlayerControlLayerState extends State<TvPlayerControlLayer> {
 
     if (key == LogicalKeyboardKey.arrowLeft ||
         key == LogicalKeyboardKey.mediaRewind) {
-      unawaited(_seekBy(-_seekStep));
+      _queueSeekBy(false);
       return KeyEventResult.handled;
     }
 
     if (key == LogicalKeyboardKey.arrowRight ||
         key == LogicalKeyboardKey.mediaFastForward) {
-      unawaited(_seekBy(_seekStep));
+      _queueSeekBy(true);
       return KeyEventResult.handled;
     }
 
@@ -501,7 +561,7 @@ class _TvPlayerControlLayerState extends State<TvPlayerControlLayer> {
                         ),
                         const SizedBox(height: 12),
                         const Text(
-                          'OK 暂停/播放 · ←/→ 快退/快进10秒 · ↑/↓ 上/下一集 · 菜单键 倍速与选集 · 返回 退出',
+                          '短按OK 暂停/播放 · 长按OK或菜单键 选集/倍速 · ←/→ 快退/快进 · ↑/↓ 上/下一集 · 返回 退出',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           textAlign: TextAlign.center,

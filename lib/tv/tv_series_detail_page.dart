@@ -48,6 +48,7 @@ class _TvSeriesDetailPageState extends State<TvSeriesDetailPage> {
   bool _loading = true;
   String? _error;
   bool _inShelf = false;
+  final FocusNode _playBtnFocus = FocusNode(debugLabel: 'tv-detail-play');
 
   @override
   void initState() {
@@ -60,6 +61,7 @@ class _TvSeriesDetailPageState extends State<TvSeriesDetailPage> {
   @override
   void dispose() {
     ShelfStore.instance.listenable.removeListener(_syncShelf);
+    _playBtnFocus.dispose();
     super.dispose();
   }
 
@@ -202,8 +204,15 @@ class _TvSeriesDetailPageState extends State<TvSeriesDetailPage> {
       ),
     );
     if (!mounted) return;
-    // 从播放页返回后刷新上次观看进度与已看标记
+    // 从播放页返回后刷新上次观看进度与已看标记，并自动把焦点还给「继续播放」按钮
     await _refreshProgressOnly();
+    if (mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _playBtnFocus.canRequestFocus) {
+          _playBtnFocus.requestFocus();
+        }
+      });
+    }
   }
 
   Future<void> _refreshProgressOnly() async {
@@ -388,6 +397,7 @@ class _TvSeriesDetailPageState extends State<TvSeriesDetailPage> {
                               runSpacing: 12,
                               children: [
                                 TvActionButton(
+                                  focusNode: _playBtnFocus,
                                   autofocus: true,
                                   primary: true,
                                   icon: LucideIcons.play,
@@ -445,6 +455,11 @@ class _TvSeriesDetailPageState extends State<TvSeriesDetailPage> {
                                       selected: g == currentGroup,
                                       label:
                                           '${g * _pageSize + 1}-${((g + 1) * _pageSize).clamp(1, total)}',
+                                      onFocusChange: (focused) {
+                                        if (focused && _selectedGroup != g) {
+                                          setState(() => _selectedGroup = g);
+                                        }
+                                      },
                                       onPressed: () =>
                                           setState(() => _selectedGroup = g),
                                     ),

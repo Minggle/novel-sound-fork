@@ -51,6 +51,7 @@ class TvFocusable extends StatefulWidget {
     this.focusBorderWidth = 3.0,
     this.ensureVisible = true,
     this.alignment = 0.45,
+    this.canRequestFocus = true,
   });
 
   final VoidCallback? onActivate;
@@ -65,6 +66,7 @@ class TvFocusable extends StatefulWidget {
   final double focusBorderWidth;
   final bool ensureVisible;
   final double alignment;
+  final bool canRequestFocus;
 
   @override
   State<TvFocusable> createState() => _TvFocusableState();
@@ -108,6 +110,7 @@ class _TvFocusableState extends State<TvFocusable> {
         child: Focus(
           focusNode: widget.focusNode,
           autofocus: widget.autofocus,
+          canRequestFocus: widget.canRequestFocus,
           onFocusChange: _handleFocusChange,
           onKeyEvent: widget.onKeyEvent,
           child: GestureDetector(
@@ -159,6 +162,7 @@ class TvActionButton extends StatelessWidget {
     this.focusNode,
     this.compact = false,
     this.onFocusChange,
+    this.onKeyEvent,
   });
 
   final String label;
@@ -170,16 +174,22 @@ class TvActionButton extends StatelessWidget {
   final FocusNode? focusNode;
   final bool compact;
   final ValueChanged<bool>? onFocusChange;
+  final FocusOnKeyEventCallback? onKeyEvent;
 
   @override
   Widget build(BuildContext context) {
-    return TvFocusable(
-      focusNode: focusNode,
-      autofocus: autofocus,
-      onActivate: onPressed,
-      onFocusChange: onFocusChange,
-      focusScale: 1.04,
-      borderRadius: BorderRadius.circular(12),
+    final enabled = onPressed != null;
+    return Opacity(
+      opacity: enabled ? 1.0 : 0.45,
+      child: TvFocusable(
+        focusNode: focusNode,
+        autofocus: autofocus,
+        canRequestFocus: enabled,
+        onActivate: onPressed,
+        onFocusChange: onFocusChange,
+        onKeyEvent: onKeyEvent,
+        focusScale: 1.04,
+        borderRadius: BorderRadius.circular(12),
       builder: (context, focused) {
         final bg = primary
             ? TvPalette.accent
@@ -230,6 +240,7 @@ class TvActionButton extends StatelessWidget {
           ),
         );
       },
+      ),
     );
   }
 }
@@ -247,6 +258,7 @@ class TvPosterCard extends StatelessWidget {
     this.autofocus = false,
     this.focusNode,
     this.onFocusChange,
+    this.onKeyEvent,
   });
 
   final String title;
@@ -258,6 +270,7 @@ class TvPosterCard extends StatelessWidget {
   final bool autofocus;
   final FocusNode? focusNode;
   final ValueChanged<bool>? onFocusChange;
+  final FocusOnKeyEventCallback? onKeyEvent;
 
   @override
   Widget build(BuildContext context) {
@@ -269,6 +282,7 @@ class TvPosterCard extends StatelessWidget {
       autofocus: autofocus,
       onActivate: onTap,
       onFocusChange: onFocusChange,
+      onKeyEvent: onKeyEvent,
       borderRadius: BorderRadius.circular(16),
       focusScale: 1.05,
       builder: (context, focused) {
