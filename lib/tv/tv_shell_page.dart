@@ -61,9 +61,6 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
   final FocusScopeNode _contentScope = FocusScopeNode(
     debugLabel: 'tv-content-scope',
   );
-  final FocusNode _contentEntryFocus = FocusNode(
-    debugLabel: 'tv-content-entry',
-  );
 
   static const _navItems = <(IconData, String)>[
     (LucideIcons.clapperboard, '短剧'),
@@ -89,7 +86,6 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
       node.dispose();
     }
     _contentScope.dispose();
-    _contentEntryFocus.dispose();
     super.dispose();
   }
 
@@ -98,12 +94,26 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
     _navFocusNodes[_selectedNav].requestFocus();
   }
 
+  /// Moves D-Pad focus from the left rail into the currently visible right-hand
+  /// content pane without relying on a shared FocusNode across tabs.
   void _focusRightContent() {
-    if (_contentEntryFocus.canRequestFocus && _contentEntryFocus.context != null) {
-      _contentEntryFocus.requestFocus();
-    } else {
+    final candidates = _contentScope.traversalDescendants
+        .where((node) => node.canRequestFocus && node.context != null)
+        .toList(growable: false);
+    if (candidates.isEmpty) {
       _contentScope.requestFocus();
+      return;
     }
+    // Prefer an explicit content entry (e.g. search box, settings first button)
+    // or the first visible poster card over top-right toolbar buttons.
+    final preferred = candidates.cast<FocusNode?>().firstWhere(
+      (n) =>
+          n?.debugLabel == 'tv-entry' ||
+          n?.debugLabel == 'tv-poster-card' ||
+          n?.debugLabel == 'tv-search-input',
+      orElse: () => null,
+    );
+    (preferred ?? candidates.first).requestFocus();
   }
 
   bool get _isFocusInRail => _navFocusNodes.any((n) => n.hasFocus);
@@ -351,7 +361,6 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
         provider: _tvDramaFeedProvider,
         onOpenItem: _openItem,
         onRequestLeftRail: _focusLeftRail,
-        entryFocusNode: _contentEntryFocus,
       ),
       1 => _TvFeedGridView(
         key: const ValueKey('tv-feed-manju'),
@@ -360,22 +369,18 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
         provider: _tvManjuFeedProvider,
         onOpenItem: _openItem,
         onRequestLeftRail: _focusLeftRail,
-        entryFocusNode: _contentEntryFocus,
       ),
       2 => TvSearchView(
         onOpenItem: _openItem,
         onRequestLeftRail: _focusLeftRail,
-        entryFocusNode: _contentEntryFocus,
       ),
       3 => _TvRecordsView(
         onOpenItem: _openItem,
         onRequestLeftRail: _focusLeftRail,
-        entryFocusNode: _contentEntryFocus,
       ),
       _ => _TvSettingsView(
         onExitApp: widget.onExitApp,
         onRequestLeftRail: _focusLeftRail,
-        entryFocusNode: _contentEntryFocus,
       ),
     };
   }
@@ -389,7 +394,6 @@ class _TvFeedGridView extends ConsumerWidget {
     required this.provider,
     required this.onOpenItem,
     required this.onRequestLeftRail,
-    required this.entryFocusNode,
   });
 
   final String title;
@@ -397,7 +401,6 @@ class _TvFeedGridView extends ConsumerWidget {
   final NotifierProvider<HomeNotifier, HomeState> provider;
   final ValueChanged<MediaItem> onOpenItem;
   final VoidCallback onRequestLeftRail;
-  final FocusNode entryFocusNode;
 
   KeyEventResult _leftToRail(FocusNode _, KeyEvent event) {
     if (event is KeyDownEvent &&
@@ -534,7 +537,6 @@ class _TvFeedGridView extends ConsumerWidget {
                       ? item.categories.take(2).join(' · ')
                       : item.badge);
             return TvPosterCard(
-              focusNode: index == 0 ? entryFocusNode : null,
               title: item.title,
               coverUrl: item.cover,
               subtitle: subtitle,
@@ -563,12 +565,10 @@ class _TvRecordsView extends StatefulWidget {
   const _TvRecordsView({
     required this.onOpenItem,
     required this.onRequestLeftRail,
-    required this.entryFocusNode,
   });
 
   final ValueChanged<MediaItem> onOpenItem;
   final VoidCallback onRequestLeftRail;
-  final FocusNode entryFocusNode;
 
   @override
   State<_TvRecordsView> createState() => _TvRecordsViewState();
@@ -664,7 +664,6 @@ class _TvRecordsViewState extends State<_TvRecordsView> {
               ),
               const SizedBox(width: 24),
               TvActionButton(
-                focusNode: list.isEmpty ? widget.entryFocusNode : null,
                 compact: true,
                 selected: !_showShelf,
                 icon: LucideIcons.clock,
@@ -723,7 +722,6 @@ class _TvRecordsViewState extends State<_TvRecordsView> {
                           final item = list[index];
                           final isManju = item.kind == 'manju';
                           return TvPosterCard(
-                            focusNode: index == 0 ? widget.entryFocusNode : null,
                             title: item.title,
                             coverUrl: item.cover,
                             subtitle: item.ep.isNotEmpty
@@ -750,12 +748,10 @@ class _TvSettingsView extends StatefulWidget {
   const _TvSettingsView({
     this.onExitApp,
     required this.onRequestLeftRail,
-    required this.entryFocusNode,
   });
 
   final VoidCallback? onExitApp;
   final VoidCallback onRequestLeftRail;
-  final FocusNode entryFocusNode;
 
   @override
   State<_TvSettingsView> createState() => _TvSettingsViewState();
@@ -797,7 +793,6 @@ class _TvSettingsViewState extends State<_TvSettingsView> {
                 runSpacing: 12,
                 children: [
                   TvActionButton(
-                    focusNode: widget.entryFocusNode,
                     compact: true,
                     selected: tv.override == TvModeOverride.auto,
                     label: '自动识别',

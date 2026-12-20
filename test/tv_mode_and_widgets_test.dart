@@ -146,4 +146,130 @@ void main() {
       expect(returnedLeft, isTrue);
     });
   });
+
+  group('TvFocusable cross-tab scope entry', () {
+    testWidgets('反复切换 Tab 后通过 scope 遍历仍可多次进入右侧海报', (tester) async {
+      final scope = FocusScopeNode(debugLabel: 'test-content-scope');
+      final rail0 = FocusNode(debugLabel: 'rail-0');
+      final rail1 = FocusNode(debugLabel: 'rail-1');
+      addTearDown(() {
+        scope.dispose();
+        rail0.dispose();
+        rail1.dispose();
+      });
+
+      var tab = 0;
+      void enterRight() {
+        final candidates = scope.traversalDescendants
+            .where((n) => n.canRequestFocus && n.context != null)
+            .toList();
+        final preferred = candidates.cast<FocusNode?>().firstWhere(
+          (n) => n?.debugLabel == 'tv-poster-card',
+          orElse: () => null,
+        );
+        (preferred ?? candidates.first).requestFocus();
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StatefulBuilder(
+            builder: (context, setState) => Scaffold(
+              body: Row(
+                children: [
+                  Column(
+                    children: [
+                      TvActionButton(
+                        focusNode: rail0,
+                        autofocus: true,
+                        label: '短剧',
+                        onFocusChange: (f) {
+                          if (f) setState(() => tab = 0);
+                        },
+                        onKeyEvent: (_, e) {
+                          if (e is KeyDownEvent &&
+                              e.logicalKey == LogicalKeyboardKey.arrowRight) {
+                            enterRight();
+                            return KeyEventResult.handled;
+                          }
+                          return KeyEventResult.ignored;
+                        },
+                        onPressed: enterRight,
+                      ),
+                      TvActionButton(
+                        focusNode: rail1,
+                        label: '漫剧',
+                        onFocusChange: (f) {
+                          if (f) setState(() => tab = 1);
+                        },
+                        onKeyEvent: (_, e) {
+                          if (e is KeyDownEvent &&
+                              e.logicalKey == LogicalKeyboardKey.arrowRight) {
+                            enterRight();
+                            return KeyEventResult.handled;
+                          }
+                          return KeyEventResult.ignored;
+                        },
+                        onPressed: enterRight,
+                      ),
+                    ],
+                  ),
+                  Expanded(
+                    child: FocusScope(
+                      node: scope,
+                      child: SizedBox(
+                        width: 220,
+                        height: 320,
+                        child: TvPosterCard(
+                          key: ValueKey('poster-$tab'),
+                          title: tab == 0 ? '短剧A' : '漫剧B',
+                          coverUrl: '',
+                          onKeyEvent: (_, e) {
+                            if (e is KeyDownEvent &&
+                                e.logicalKey == LogicalKeyboardKey.arrowLeft) {
+                              (tab == 0 ? rail0 : rail1).requestFocus();
+                              return KeyEventResult.handled;
+                            }
+                            return KeyEventResult.ignored;
+                          },
+                          onTap: () {},
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 第 1 轮：短剧 -> 右侧海报 -> 左回导航栏
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'tv-poster-card');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(rail0.hasFocus, isTrue);
+
+      // 第 2 轮：下切漫剧 -> 右侧海报 -> 左回导航栏
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(rail1.hasFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'tv-poster-card');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(rail1.hasFocus, isTrue);
+
+      // 第 3 轮：上切回短剧 -> 再次进入右侧海报
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(rail0.hasFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'tv-poster-card');
+    });
+  });
 }

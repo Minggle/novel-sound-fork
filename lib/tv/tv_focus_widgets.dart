@@ -52,6 +52,7 @@ class TvFocusable extends StatefulWidget {
     this.ensureVisible = true,
     this.alignment = 0.45,
     this.canRequestFocus = true,
+    this.debugLabel,
   });
 
   final VoidCallback? onActivate;
@@ -67,6 +68,7 @@ class TvFocusable extends StatefulWidget {
   final bool ensureVisible;
   final double alignment;
   final bool canRequestFocus;
+  final String? debugLabel;
 
   @override
   State<TvFocusable> createState() => _TvFocusableState();
@@ -109,6 +111,7 @@ class _TvFocusableState extends State<TvFocusable> {
         },
         child: Focus(
           focusNode: widget.focusNode,
+          debugLabel: widget.debugLabel,
           autofocus: widget.autofocus,
           canRequestFocus: widget.canRequestFocus,
           onFocusChange: _handleFocusChange,
@@ -279,6 +282,7 @@ class TvPosterCard extends StatelessWidget {
         : ApiClient.instance.absoluteUrl(coverUrl);
     return TvFocusable(
       focusNode: focusNode,
+      debugLabel: 'tv-poster-card',
       autofocus: autofocus,
       onActivate: onTap,
       onFocusChange: onFocusChange,
