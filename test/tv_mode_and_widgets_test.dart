@@ -1,12 +1,22 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/media_item.dart';
+import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/tv_mode.dart';
 import 'package:fqapp/tv/tv_focus_widgets.dart';
 import 'package:fqapp/tv/tv_player_overlay.dart';
 import 'package:fqapp/tv/tv_search_view.dart';
+import 'package:fqapp/widgets/video_player_chrome.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _TvPortraitPlayer extends NativePlayer {
+  @override
+  int get videoWidth => 1080;
+
+  @override
+  int get videoHeight => 1920;
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -270,6 +280,56 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump();
       expect(FocusManager.instance.primaryFocus?.debugLabel, 'tv-poster-card');
+    });
+  });
+
+  group('VideoPlayerChrome TV aspect ratio', () {
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      await TvModeService.instance.initialize(prefs);
+      await TvModeService.instance.setOverride(TvModeOverride.on);
+    });
+
+    tearDown(() async {
+      await TvModeService.instance.setOverride(TvModeOverride.off);
+    });
+
+    testWidgets('TV 模式下竖屏视频默认保持 9:16 原始比例居中，不被拉伸为 16:9', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1920, 1080);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final player = _TvPortraitPlayer();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: VideoPlayerChrome(
+            player: player,
+            title: '测试竖屏短剧',
+            episodes: [
+              Chapter(itemId: 'ep1', title: '第1集', volumeName: ''),
+            ],
+            currentIndex: 0,
+            playingIndex: 0,
+            duration: const Duration(minutes: 2),
+            playing: true,
+            shortSeries: true,
+            fillScreen: false,
+            onSelectEpisode: (_) async {},
+            onError: (_) {},
+            child: const ColoredBox(color: Colors.blue),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      final frameRect = tester.getRect(find.byKey(const ValueKey('video-frame')));
+      expect(frameRect.height, closeTo(1080.0, 0.5));
+      expect(frameRect.width, closeTo(607.5, 0.5));
+      expect(frameRect.center.dx, closeTo(960.0, 0.5));
     });
   });
 }

@@ -504,6 +504,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
   /// 永久锁成横屏。
   bool _entryLandscape = false;
   Size _viewportSize = Size.zero;
+  Size _lastTvVideoSize = Size.zero;
 
   /// 退出全屏后把窗口钉在竖屏：返回键要回到原来的竖屏分屏页（简介 /
   /// 评论 + 选集）。只放开朝向的话，仍横握的设备会立刻转回横屏右栏，
@@ -1125,9 +1126,61 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     );
     final tvMode = TvModeService.instance.isTvMode.value;
     if (tvMode) {
+      final rawSize = _videoSize;
+      if (rawSize.width > 0 && rawSize.height > 0) {
+        _lastTvVideoSize = rawSize;
+      }
+      final effectiveSize = rawSize.width > 0 && rawSize.height > 0
+          ? rawSize
+          : _lastTvVideoSize;
       return Scaffold(
         backgroundColor: Colors.black,
-        body: SizedBox.expand(child: widget.child),
+        body: LayoutBuilder(
+          builder: (context, constraints) {
+            final window = constraints.biggest;
+            final Rect videoRect;
+            if (effectiveSize.width > 0 &&
+                effectiveSize.height > 0 &&
+                window.width > 0 &&
+                window.height > 0) {
+              final scale = widget.fillScreen
+                  ? math.max(
+                      window.width / effectiveSize.width,
+                      window.height / effectiveSize.height,
+                    )
+                  : math.min(
+                      window.width / effectiveSize.width,
+                      window.height / effectiveSize.height,
+                    );
+              final fitted = Size(
+                effectiveSize.width * scale,
+                effectiveSize.height * scale,
+              );
+              videoRect = Rect.fromCenter(
+                center: Offset(window.width / 2, window.height / 2),
+                width: fitted.width,
+                height: fitted.height,
+              );
+            } else {
+              videoRect = Offset.zero & window;
+            }
+            return ClipRect(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  const ColoredBox(color: Colors.black),
+                  Positioned.fromRect(
+                    rect: videoRect,
+                    child: SizedBox(
+                      key: const ValueKey('video-frame'),
+                      child: widget.child,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
       );
     }
     return PopScope(

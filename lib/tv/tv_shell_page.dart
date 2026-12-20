@@ -21,22 +21,20 @@ import 'tv_focus_widgets.dart';
 import 'tv_search_view.dart';
 import 'tv_series_detail_page.dart';
 
-final _tvDramaFeedProvider =
-    NotifierProvider.autoDispose<HomeNotifier, HomeState>(
-      () => HomeNotifier(
-        initialTabIndex: dramaTabIndex,
-        usesLocalTabs: true,
-        keepManjuInVideoFeed: false,
-      ),
-    );
+final _tvDramaFeedProvider = NotifierProvider<HomeNotifier, HomeState>(
+  () => HomeNotifier(
+    initialTabIndex: dramaTabIndex,
+    usesLocalTabs: true,
+    keepManjuInVideoFeed: false,
+  ),
+);
 
-final _tvManjuFeedProvider =
-    NotifierProvider.autoDispose<HomeNotifier, HomeState>(
-      () => HomeNotifier(
-        initialTabIndex: HomeNotifier.tabs.indexOf('漫剧'),
-        usesLocalTabs: true,
-      ),
-    );
+final _tvManjuFeedProvider = NotifierProvider<HomeNotifier, HomeState>(
+  () => HomeNotifier(
+    initialTabIndex: HomeNotifier.tabs.indexOf('漫剧'),
+    usesLocalTabs: true,
+  ),
+);
 
 /// 专为电视端打造的极简首页壳（仅保留短剧 / 漫剧核心体验）。
 class TvShellPage extends ConsumerStatefulWidget {
@@ -75,8 +73,14 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
     super.initState();
     Future.microtask(() {
       if (!mounted) return;
-      unawaited(ref.read(_tvDramaFeedProvider.notifier).load());
-      unawaited(ref.read(_tvManjuFeedProvider.notifier).load());
+      final drama = ref.read(_tvDramaFeedProvider);
+      if (drama.items.isEmpty && !drama.pagination.isLoading) {
+        unawaited(ref.read(_tvDramaFeedProvider.notifier).load());
+      }
+      final manju = ref.read(_tvManjuFeedProvider);
+      if (manju.items.isEmpty && !manju.pagination.isLoading) {
+        unawaited(ref.read(_tvManjuFeedProvider.notifier).load());
+      }
     });
   }
 
