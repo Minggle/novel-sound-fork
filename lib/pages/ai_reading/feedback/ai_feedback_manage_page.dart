@@ -622,7 +622,21 @@ class _AiFeedbackManagePageState extends State<AiFeedbackManagePage> {
                     else
                       const SizedBox(width: 4),
                     AiFeedbackKindBadge(kind: feedback.kind),
-                    const Spacer(),
+                    if (feedback.source != AiFeedbackSource.edit) ...[
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          aiFeedbackSourceLabel(feedback),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: palette.muted,
+                          ),
+                        ),
+                      ),
+                    ] else
+                      const Spacer(),
                     Text(
                       aiFeedbackTimeLabel(feedback.updatedAt),
                       maxLines: 1,

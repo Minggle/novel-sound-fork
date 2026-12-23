@@ -4,6 +4,8 @@
     <string name="listen_channel_name">音频后台播放</string>
     <string name="listen_notification_title">正在听书</string>
     <string name="listen_notification_text">音频播放中，锁屏或退出应用仍会继续</string>
+    <string name="listen_progress">%1$s · %2$d%%</string>
+    <string name="listen_progress_remaining">%1$s · %2$d%% · 还需约 %3$d 分钟</string>
     <string name="listen_prev">上一章</string>
     <string name="listen_play">播放</string>
     <string name="listen_pause">暂停</string>

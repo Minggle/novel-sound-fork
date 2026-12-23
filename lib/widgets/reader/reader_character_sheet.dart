@@ -159,98 +159,104 @@ class _CharacterSheetState extends State<_CharacterSheet> {
                     Expanded(
                       child: TabBarView(
                         children: [
-                          ListView(
+                          ListView.builder(
                             padding: const EdgeInsets.all(16),
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text('共 ${characters.length} 位人物'),
-                                  ),
-                                  TextButton(
-                                    onPressed: _import,
-                                    child: const Text('导入'),
-                                  ),
-                                  TextButton(
-                                    onPressed: _export,
-                                    child: const Text('导出'),
-                                  ),
-                                ],
-                              ),
-                              if (characters.isEmpty)
-                                const Padding(
+                            itemCount:
+                                1 +
+                                (characters.isEmpty ? 1 : characters.length),
+                            itemBuilder: (context, index) {
+                              if (index == 0) {
+                                return Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text('共 ${characters.length} 位人物'),
+                                    ),
+                                    TextButton(
+                                      onPressed: _import,
+                                      child: const Text('导入'),
+                                    ),
+                                    TextButton(
+                                      onPressed: _export,
+                                      child: const Text('导出'),
+                                    ),
+                                  ],
+                                );
+                              }
+                              if (characters.isEmpty) {
+                                return const Padding(
                                   padding: EdgeInsets.all(24),
                                   child: Text(
                                     '添加姓名、别名和人物介绍。启用人物后，正文中的姓名可按标记设置高亮并打开画像。',
                                   ),
-                                ),
-                              for (final character in characters)
-                                Card(
-                                  child: ListTile(
-                                    leading: _portrait(
-                                      character.config.text('avatarUri'),
-                                      44,
-                                    ),
-                                    title: Text(character.name),
-                                    subtitle: Text(
-                                      character.displayIntro,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    onTap: () => showReaderCharacterCard(
-                                      context,
-                                      character: character,
-                                      onPickImage: widget.onPickImage,
-                                    ),
-                                    trailing: PopupMenuButton<String>(
-                                      onSelected: (value) async {
-                                        switch (value) {
-                                          case 'edit':
-                                            await _edit(character);
-                                          case 'enabled':
-                                            try {
-                                              await _store.putCharacter(
-                                                character.copyWith({
-                                                  'enabled': !character.enabled,
-                                                }),
-                                              );
-                                            } catch (error) {
-                                              _message(error);
-                                            }
-                                          case 'delete':
-                                            if (await _confirm(
-                                              context,
-                                              '删除人物',
-                                              '删除“${character.name}”？',
-                                            )) {
-                                              await _store.deleteCharacter(
-                                                character,
-                                              );
-                                            }
-                                        }
-                                      },
-                                      itemBuilder: (_) => [
-                                        const PopupMenuItem(
-                                          value: 'edit',
-                                          child: Text('编辑人物'),
+                                );
+                              }
+                              final character = characters[index - 1];
+                              return Card(
+                                child: ListTile(
+                                  leading: _portrait(
+                                    character.config.text('avatarUri'),
+                                    44,
+                                  ),
+                                  title: Text(character.name),
+                                  subtitle: Text(
+                                    character.displayIntro,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  onTap: () => showReaderCharacterCard(
+                                    context,
+                                    character: character,
+                                    onPickImage: widget.onPickImage,
+                                  ),
+                                  trailing: PopupMenuButton<String>(
+                                    onSelected: (value) async {
+                                      switch (value) {
+                                        case 'edit':
+                                          await _edit(character);
+                                        case 'enabled':
+                                          try {
+                                            await _store.putCharacter(
+                                              character.copyWith({
+                                                'enabled': !character.enabled,
+                                              }),
+                                            );
+                                          } catch (error) {
+                                            _message(error);
+                                          }
+                                        case 'delete':
+                                          if (await _confirm(
+                                            context,
+                                            '删除人物',
+                                            '删除“${character.name}”？',
+                                          )) {
+                                            await _store.deleteCharacter(
+                                              character,
+                                            );
+                                          }
+                                      }
+                                    },
+                                    itemBuilder: (_) => [
+                                      const PopupMenuItem(
+                                        value: 'edit',
+                                        child: Text('编辑人物'),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'enabled',
+                                        child: Text(
+                                          character.enabled
+                                              ? '停用姓名标记'
+                                              : '启用姓名标记',
                                         ),
-                                        PopupMenuItem(
-                                          value: 'enabled',
-                                          child: Text(
-                                            character.enabled
-                                                ? '停用姓名标记'
-                                                : '启用姓名标记',
-                                          ),
-                                        ),
-                                        const PopupMenuItem(
-                                          value: 'delete',
-                                          child: Text('删除人物'),
-                                        ),
-                                      ],
-                                    ),
+                                      ),
+                                      const PopupMenuItem(
+                                        value: 'delete',
+                                        child: Text('删除人物'),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                            ],
+                              );
+                            },
                           ),
                           _CharacterMarkSettings(store: _store),
                           ListView(
@@ -1005,9 +1011,11 @@ Widget _portrait(String uri, double size, {bool square = true}) {
     child: const Center(child: Icon(Icons.person_outline, size: 32)),
   );
   if (uri.isEmpty) return placeholder;
+  final cacheHeight = (size * 3).ceil().clamp(1, 2048);
   final image = parsed != null && {'http', 'https'}.contains(parsed.scheme)
       ? Image.network(
           uri,
+          cacheHeight: cacheHeight,
           width: square ? size : null,
           height: size,
           fit: BoxFit.contain,
@@ -1015,6 +1023,7 @@ Widget _portrait(String uri, double size, {bool square = true}) {
         )
       : Image.file(
           File(parsed?.scheme == 'file' ? parsed!.toFilePath() : uri),
+          cacheHeight: cacheHeight,
           width: square ? size : null,
           height: size,
           fit: square ? BoxFit.cover : BoxFit.contain,

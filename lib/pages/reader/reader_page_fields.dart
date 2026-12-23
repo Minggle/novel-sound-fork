@@ -51,16 +51,29 @@ mixin _ReaderPageFields on State<ReaderPage> {
 
   ChapterIdeas _ideas = ChapterIdeas.empty;
   final _ideasCache = <String, ({String version, ChapterIdeas ideas})>{};
+
+  /// Per-book comment switch cached from `comment/user_config/get`: one call
+  /// per book, and a failed call must keep the entry points visible.
+  String? _commentConfigBookId;
+  bool _commentConfigShow = true;
+
+  /// 已拉到的读者评论正文：校对请求与面板共用同一份，不重复请求。
+  /// 版本 / 段落上限 / 空结果不入缓存的约定见 [AiChapterCommentsCache]。
+  /// 使用进程内共享实例，书级校对与阅读页也不重复请求段评接口。
+  final _aiCommentsCache = AiChapterCommentsCache.shared;
   final _underlineCache =
       <
         String,
         ({
+          int revision,
           String version,
           Set<int> ids,
           Map<int, int> paragraphColors,
           List<ReaderRangeUnderline> ranges,
         })
       >{};
+  int _underlineLoadGeneration = 0;
+  ReaderUnderlineStore? _listenedUnderlineStore;
 
   /// Decorations that arrived while a chapter-boundary animation was on
   /// screen. Applying them re-measures the whole layout and would swallow the
@@ -77,9 +90,15 @@ mixin _ReaderPageFields on State<ReaderPage> {
   final _preparedLayouts = <String, _PreparedChapterLayout>{};
   _PreparedLayoutJob? _preparedLayoutJob;
 
+  /// Foreground chapter measurement spread over frames after a chapter switch
+  /// or an input change that cannot reuse the previous layout.
+  _PreparedLayoutJob? _foregroundLayoutJob;
+  bool _foregroundLayoutPumpScheduled = false;
+
   /// Chapters still waiting for a sliced pre-build, nearest first.
   final _layoutPrebuildQueue = <Chapter>[];
   bool _prebuildStarting = false;
+  bool _preparedLayoutPumpScheduled = false;
 
   /// Parsed chapter bodies for the current and neighbouring chapters, so the
   /// chapter switch does not parse the same text again.
@@ -103,6 +122,8 @@ mixin _ReaderPageFields on State<ReaderPage> {
   ReaderEpubPosition? _epubPosition;
   String? _epubPositionChapterId;
   ReaderChapterLayout? _epubProjectionLayout;
+  final _epubRuleRanges =
+      Expando<({Record key, List<Map<String, dynamic>> ranges})>();
   String _epubWindowShape = '';
   Future<_ReaderEpubPreparedWindow>? _epubWindowFuture;
   _ReaderEpubPreparedWindow? _epubPreparedWindow;
@@ -119,7 +140,7 @@ mixin _ReaderPageFields on State<ReaderPage> {
   final ValueNotifier<bool> _controlsVisibility = ValueNotifier(false);
   bool get _controlsVisible => _controlsVisibility.value;
   late final AnimationController _chrome;
-  bool _reduceReaderMotion = false;
+  bool _ambientReduceReaderMotion = false;
   bool _settingsPreviewActive = false;
   int? _settingsPreviewSourceOffset;
   int _settingsPreviewRevision = 0;
@@ -127,12 +148,29 @@ mixin _ReaderPageFields on State<ReaderPage> {
   Future<void>? _bookmarkNavigationTask;
   bool _progressPreviewActive = false;
   bool _readerPanelOpen = false;
+  bool _poppingRoute = false;
+  bool _leavingForChildRoute = false;
   bool _findSheetOpen = false;
   ReaderFindPanelSelection? _chapterFindSession;
   ReaderFullSearchPanelSelection? _bookFindSession;
   ReaderTextSelection? _searchHighlight;
   int _searchNavigationGeneration = 0;
   final Object _desktopShellOwner = Object();
+  final _desktopHover = ValueNotifier<bool>(false);
+  ({bool fullscreen, bool controls})? _desktopImmersion;
+  Timer? _desktopExitHint;
+  bool get _desktopImmersive => _desktopImmersion != null;
+  _DesktopComments? _desktopComments;
+  final _desktopCommentMemory =
+      <(String, String, int?, int), ReaderIdeasMemory>{};
+  final _desktopBack = <_DesktopAnchor>[];
+  final _desktopForward = <_DesktopAnchor>[];
+  Timer? _desktopReturnTimer;
+  bool _desktopRestoring = false;
+  bool _canDockDesktopComments = false;
+  bool _desktopDirectoryDocked = false;
+  bool _canDockDesktopDirectory = false;
+  int? _desktopSeek;
   final FocusNode _desktopFocusNode = FocusNode(debugLabel: 'reader-desktop');
   bool _desktopCanToggleSidebar = false;
   bool _desktopCanToggleFullscreen = false;
@@ -141,6 +179,8 @@ mixin _ReaderPageFields on State<ReaderPage> {
   bool _chapterPreviewScheduled = false;
   int? _previewLoadGeneration;
   double? _chapterPreviewFraction;
+  int? _pagePreviewIndex;
+  int? _pagePreviewStartPage;
   ReaderTextSelection? _locationHighlight;
   String _readerSearchQuery = '';
   ReaderSearchOptions _readerSearchOptions = const ReaderSearchOptions();
@@ -286,7 +326,10 @@ mixin _ReaderPageFields on State<ReaderPage> {
   bool _readerToastImmediateDismiss = false;
   Timer? _readerToastTimer;
   bool? _readerNoticeClassic;
+  bool _pageBoundaryNotice = false;
   final _pagedKey = GlobalKey<ReaderPagedViewState>();
+  final _playerPillHostKey = GlobalKey<ReaderPlayerPillHostState>();
+  final _fullPageTurnController = ReaderFullPageTurnController();
   ReaderChapterLayout? _chapterLayout;
   int _layoutDisplayRevision = -1;
   ReaderPageMode? _layoutMode;
@@ -319,6 +362,8 @@ mixin _ReaderPageFields on State<ReaderPage> {
   // Note: 选区模型（坐标空间、几何注册表、非模态操作条）—
   // 见 .agents/notes/implemented/feature/2026-09-19-reader-selection-model.md
   ReaderTextSelection? _selection;
+  bool _mouseSelection = false;
+  double? _mouseSelectionScroll;
 
   /// Palette plus hit-test registry, rebuilt per layout so stale blocks can
   /// never answer a drag from the previous chapter.
@@ -352,6 +397,9 @@ mixin _ReaderPageFields on State<ReaderPage> {
 
   ReaderBookmarkStore get _bookmarkStore =>
       widget.bookmarkStore ?? ReaderBookmarkStore.instance;
+
+  ReaderUnderlineStore get _underlineStore =>
+      widget.underlineStore ?? ReaderUnderlineStore.instance;
 
   ReaderStore get _readerStore => widget.readerStore ?? LibraryStore.instance;
 

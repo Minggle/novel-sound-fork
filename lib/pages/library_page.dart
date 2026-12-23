@@ -24,8 +24,8 @@ import '../services/app_style_tokens.dart';
 import '../services/app_theme.dart';
 import '../services/theme_package.dart';
 import '../services/book_open_preferences.dart';
-import '../services/book_epub_export.dart';
 import '../services/book_updates.dart';
+import '../services/cover_url_expiry.dart';
 import '../services/chapter_cache_store.dart';
 import '../services/cached_library.dart';
 import '../services/shell_visibility.dart';
@@ -42,6 +42,7 @@ import '../services/haptic_preferences.dart';
 import '../services/library_store.dart';
 import '../services/media_history_store.dart';
 import '../services/plugin_manager.dart';
+import '../services/reading_progress.dart';
 import '../services/rss_reader_bridge.dart';
 import '../services/shelf_group_store.dart';
 import '../services/shelf_projection.dart';
@@ -49,6 +50,7 @@ import '../services/shelf_store.dart';
 import '../services/shelf_view_store.dart';
 import '../services/txt_text_pipeline.dart';
 import '../services/update_check_gate.dart';
+import '../widgets/book_export_dialog.dart';
 import '../widgets/bookshelf_card.dart';
 import '../widgets/desktop_shell_scope.dart';
 import '../widgets/home/home_chip.dart';
@@ -63,6 +65,7 @@ import '../widgets/shelf/shelf_group_strip.dart';
 import '../widgets/shelf/shelf_groups_sheet.dart';
 import '../widgets/shelf/shelf_kind_filter.dart';
 import '../widgets/shelf/shelf_performance_scope.dart';
+import '../widgets/wenku/src/performance_preferences.dart';
 import '../widgets/shelf/shelf_search_bar.dart';
 import '../widgets/tab_swipe_area.dart';
 import '../widgets/sliding_tab_indicator.dart';
@@ -151,6 +154,8 @@ class LibraryPage extends StatefulWidget {
   final Future<ConnectivityView> Function()? connectivity;
   final BookDirectoryLoader? directoryLoader;
   final BookChapterCountLoader? chapterCountLoader;
+  final BookUpdateBatchLoader? updateBatchLoader;
+  final BookUpdateSnapshotLoader? updateSnapshotLoader;
 
   /// 后台检查目录更新的最短间隔；下拉刷新总是强制检查。测试可传
   /// [Duration.zero]，让每次可见 / 回前台都真正重查。
@@ -180,6 +185,8 @@ class LibraryPage extends StatefulWidget {
     this.connectivity,
     this.directoryLoader,
     this.chapterCountLoader,
+    this.updateBatchLoader,
+    this.updateSnapshotLoader,
     this.updateCheckInterval = const Duration(minutes: 10),
     this.shellIndex = 2,
     this.debugVisibleProjectionBuildCount,
@@ -386,6 +393,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
   final TextEditingController _shelfSearchController = TextEditingController();
   final FocusNode _shelfSearchFocusNode = FocusNode();
   bool _visible = false;
+  bool _routeVisible = true;
   final Map<String, int> _latestChapterCounts = {};
   final _updateChecks = UpdateCheckGate();
 
@@ -487,8 +495,11 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
     }
     // 可见性由壳层的 [shellVisibleTab] 通知，不再读 `TickerMode`：后者会让
     // 整页在每次底部切页时 `didChangeDependencies` → 重建。
+    _routeVisible = ModalRoute.isCurrentOf(context) ?? true;
     final shown = shellVisibleTab.value;
-    _applyVisibility(shown == null || shown == widget.shellIndex);
+    _applyVisibility(
+      _routeVisible && (shown == null || shown == widget.shellIndex),
+    );
     // 字号（textScaler）与方向变了要重新量标签：按钮按实时字号排版，
     // 下划线读的是这份测量缓存，不重量就会一直错位。
     _scheduleClassicMeasure();
@@ -498,7 +509,9 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
   void _onShellVisibility() {
     if (!mounted) return;
     final shown = shellVisibleTab.value;
-    _applyVisibility(shown == null || shown == widget.shellIndex);
+    _applyVisibility(
+      _routeVisible && (shown == null || shown == widget.shellIndex),
+    );
   }
 
   void _applyVisibility(bool visible) {
@@ -733,8 +746,16 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
       }
     }
     books.sort((a, b) {
-      final aMissing = a.title.isEmpty || a.title == '未知作品' || a.cover.isEmpty;
-      final bMissing = b.title.isEmpty || b.title == '未知作品' || b.cover.isEmpty;
+      final aMissing =
+          a.title.isEmpty ||
+          a.title == '未知作品' ||
+          a.cover.isEmpty ||
+          isCoverUrlExpiredOrExpiring(a.cover);
+      final bMissing =
+          b.title.isEmpty ||
+          b.title == '未知作品' ||
+          b.cover.isEmpty ||
+          isCoverUrlExpiredOrExpiring(b.cover);
       if (aMissing == bMissing) return 0;
       return aMissing ? -1 : 1;
     });
@@ -764,14 +785,18 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
       _load();
       changed = false;
     }
-    if (widget.cacheStore == null || widget.chapterCountLoader != null) {
+    final hasCustomNetworkLoader =
+        widget.chapterCountLoader != null ||
+        widget.updateBatchLoader != null ||
+        widget.updateSnapshotLoader != null;
+    if (widget.cacheStore == null || hasCustomNetworkLoader) {
       final network = await (widget.connectivity ?? probeConnectivity)();
       if (network?.online == true) {
         if (widget.chapterCountLoader != null) {
           // 自定义 loader（测试与插件）只有单本入口，保持逐本小批并发。
           changed |= await _probeUpdatesOneByOne(books);
         } else {
-          // 官方批量详情：100 本一个请求，替代「每本一次 detail」的 N+1。
+          // 优先批量详情（100 本/请求），失败或返回空时自动降级回逐本 `/detail`。
           changed |= await _probeUpdatesBatch(books);
         }
       }
@@ -804,49 +829,117 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
     return changed;
   }
 
-  /// 批量探测：一轮 `bookapi/multi-detail` 拿回 100 本的总章数与缺省元数据。
-  ///
-  /// 抓包里官方书架就是这么做的（14 次批量详情支撑整页列表），比逐本打
-  /// `/detail` 少两个数量级的请求；单批失败直接跳过这一批，不再逐本重试。
+  /// 批量探测：优先一轮 `bookapi/multi-detail` 拿回 100 本的总章数与最新元数据；
+  /// 当批量端点抛错或返回空映射时，记诊断日志并自动降级回逐本 `/detail` 探测，
+  /// 避免上游批量端点受限时整页更新角标静默失效。
   Future<bool> _probeUpdatesBatch(List<MediaItem> books) async {
+    final batchLoader = widget.updateBatchLoader ?? loadBookUpdateSnapshots;
+    final singleLoader = widget.updateSnapshotLoader ?? loadBookUpdateSnapshot;
     var changed = false;
+    var batchUnavailable = false;
+
     for (var start = 0; start < books.length; start += _updateProbeBatchSize) {
       if (!mounted || !_visible) break;
       final batch = books
           .skip(start)
           .take(_updateProbeBatchSize)
           .toList(growable: false);
-      final Map<String, BookUpdateSnapshot> snapshots;
-      try {
-        snapshots = await loadBookUpdateSnapshots([
-          for (final item in batch) item.id,
-        ]);
-      } catch (_) {
-        // 整批失败不影响其它批次，也不阻塞书架渲染。
+      if (batchUnavailable) {
+        changed |= await _probeSnapshotsOneByOne(batch, singleLoader);
         continue;
       }
-      if (!mounted) break;
-      for (final item in batch) {
-        final snap = snapshots[item.id];
-        if (snap == null) continue;
-        if (item.title.isEmpty ||
-            item.title == '未知作品' ||
-            item.cover.isEmpty ||
-            item.author.isEmpty) {
-          await ShelfStore.instance.backfillMetadata(
-            item,
-            title: snap.title,
-            cover: snap.cover,
-            author: snap.author,
-          );
+
+      Map<String, BookUpdateSnapshot>? snapshots;
+      try {
+        snapshots = await batchLoader([for (final item in batch) item.id]);
+      } catch (error, stack) {
+        AppLog.w(
+          'shelf',
+          '批量更新探测失败（${batch.length} 本），回退逐本探测',
+          error: error,
+          stack: stack,
+        );
+        batchUnavailable = true;
+      }
+      if (!mounted || !_visible) break;
+
+      if (snapshots != null) {
+        final hasMatch = batch.any((item) => snapshots!.containsKey(item.id));
+        if (!hasMatch) {
+          AppLog.w('shelf', '批量更新探测返回空结果（${batch.length} 本），回退逐本探测');
+          batchUnavailable = true;
         }
-        if (snap.chapterCount <= 0) continue;
-        changed |= _applyChapterCount(item, snap.chapterCount);
+      }
+
+      if (batchUnavailable) {
+        changed |= await _probeSnapshotsOneByOne(batch, singleLoader);
+        continue;
+      }
+
+      for (final item in batch) {
+        final snap = snapshots![item.id];
+        if (snap == null) continue;
+        changed |= await _applyUpdateSnapshot(item, snap);
       }
       // 把解码与落库的 CPU 让回 UI 线程。
       await Future<void>.delayed(Duration.zero);
     }
     return changed;
+  }
+
+  Future<bool> _probeSnapshotsOneByOne(
+    List<MediaItem> books,
+    BookUpdateSnapshotLoader loader,
+  ) async {
+    var changed = false;
+    for (var i = 0; i < books.length; i += 3) {
+      if (!mounted || !_visible) break;
+      await Future.wait(
+        books.skip(i).take(3).map((item) async {
+          try {
+            final snap = await loader(item.id);
+            if (!mounted) return;
+            changed |= await _applyUpdateSnapshot(item, snap);
+          } catch (error, stack) {
+            AppLog.w(
+              'shelf',
+              '单本更新探测失败: ${item.id}',
+              error: error,
+              stack: stack,
+            );
+          }
+        }),
+      );
+    }
+    return changed;
+  }
+
+  Future<bool> _applyUpdateSnapshot(
+    MediaItem item,
+    BookUpdateSnapshot snap,
+  ) async {
+    final countChanged = mounted && snap.chapterCount > 0
+        ? _applyChapterCount(item, snap.chapterCount)
+        : false;
+    final needsMetadata =
+        item.title.isEmpty ||
+        item.title == '未知作品' ||
+        item.author.isEmpty ||
+        shouldReplaceShelfCover(
+          item.cover,
+          snap.cover,
+          allowReplaceValid: true,
+        );
+    if (needsMetadata && ShelfStore.instance.isReady) {
+      await ShelfStore.instance.backfillMetadata(
+        item,
+        title: snap.title,
+        cover: snap.cover,
+        author: snap.author,
+        refreshCover: true,
+      );
+    }
+    return countChanged;
   }
 
   bool _applyChapterCount(MediaItem item, int count) {
@@ -995,6 +1088,26 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
     return true;
   }
 
+  Map<String, dynamic>? _historyForItem(
+    MediaItem item,
+    Map<String, Map<String, dynamic>> byIdentity,
+  ) {
+    final exact = byIdentity[ShelfIdentity.contentKeyOf(item)];
+    if (exact != null || !isVideoKind(item.kind)) return exact;
+    // Legacy mobile SeriesDetailPage saved manju entries with kind='video',
+    // while playback history kept kind='manju' (or vice versa). Fall back to
+    // the sibling video kind so existing shelf records match their history.
+    final siblingKind = item.kind == 'manju' ? 'video' : 'manju';
+    final contentId = item.seriesId?.isNotEmpty == true
+        ? item.seriesId!
+        : item.id;
+    return byIdentity[ShelfIdentity.contentKeyFor(
+      siblingKind,
+      contentId,
+      source: item.source,
+    )];
+  }
+
   /// 书架条目（关联阅读历史取进度/时间），按 contentKey 关联历史，避免
   /// 同数字 id 的番茄 / 书旗互相串进度（design D-M6）。
   List<_ShelfEntry> _shelfEntries(
@@ -1004,7 +1117,7 @@ mixin _LibraryPageStateBase on State<LibraryPage>, WidgetsBindingObserver {
     for (final record in records)
       _ShelfEntry.fromRecord(
         record,
-        byIdentity[ShelfIdentity.contentKeyOf(record.item)],
+        _historyForItem(record.item, byIdentity),
         latestChapterCount:
             _latestChapterCounts[ShelfIdentity.contentKeyOf(record.item)],
         cached: _isCached(record.item),
@@ -1066,7 +1179,9 @@ class _LibraryPageState extends State<LibraryPage>
         isWindowsDesktop && DesktopShellScope.hasFrameOf(context);
     final topInset = featurePadding(context).top;
     final archiveContent = ShelfPerformanceScope(
-      shelf3d: ShelfViewStore.instance.state.shelf3d,
+      shelf3d:
+          ShelfViewStore.instance.state.shelf3d &&
+          PerformanceScope.of(context).shelf3d,
       child: Column(
         children: [
           if (inDesktopFrame)

@@ -393,10 +393,28 @@ jobs:
         # Keep pub enabled to regenerate the release plugin registrant after tests.
         env:
           FQAPP_BUILD_CHANNEL: ${{ github.ref_type == 'tag' && 'release' || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'preview') || 'ci' }}
-        run: >-
-          flutter build apk --release --target-platform android-arm,android-arm64 --split-per-abi
-          --dart-define="FQAPP_BUILD_CHANNEL=$FQAPP_BUILD_CHANNEL"
-          --dart-define="FQAPP_BUILD_SHA=$GITHUB_SHA"
+          # Keep the key scoped to compilation. For PRs, check both the
+          # original actor and the person starting a re-run.
+          FQAPP_VPS_HMAC_SECRET: >-
+            ${{ (
+              (github.event_name == 'push' &&
+                (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) ||
+              (github.event_name == 'pull_request' &&
+                github.event.pull_request.head.repo.full_name == github.repository &&
+                github.event.pull_request.user.login == github.repository_owner &&
+                github.actor == github.repository_owner &&
+                github.triggering_actor == github.repository_owner)
+            ) && secrets.FQAPP_VPS_HMAC_SECRET || '' }}
+        run: |
+          if [[ -n "${FQAPP_VPS_HMAC_SECRET//[[:space:]]/}" ]]; then
+            echo "Default remote route key configured."
+          else
+            echo "Building without a default remote route key."
+          fi
+          flutter build apk --release --target-platform android-arm,android-arm64 --split-per-abi \
+            --dart-define="FQAPP_BUILD_CHANNEL=$FQAPP_BUILD_CHANNEL" \
+            --dart-define="FQAPP_BUILD_SHA=$GITHUB_SHA" \
+            --dart-define="FQAPP_VPS_HMAC_SECRET=$FQAPP_VPS_HMAC_SECRET"
 
       - name: Test Android runtime boundaries
         working-directory: app/android

@@ -1,5 +1,7 @@
 package com.fqapp.fqapp;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
@@ -12,6 +14,7 @@ import static org.mockito.Mockito.when;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.support.v4.media.session.PlaybackStateCompat;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.platform.PlatformViewRegistry;
@@ -26,6 +29,39 @@ import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 
 public class NativePlayerPluginTest {
+    @Test
+    public void bufferingOffersPauseWithoutAdvancingTheClock() {
+        ListenProgress stalled = new ListenProgress(15_000, 60_000, 2f, false, 0, true);
+        assertEquals(PlaybackStateCompat.STATE_BUFFERING, stalled.getPlaybackState());
+        assertEquals(true, stalled.getPlayWhenReady());
+        assertEquals(15_000, stalled.positionAt(20_000));
+        ListenProgress paused = new ListenProgress(15_000, 60_000, 2f, true, 0, false);
+        assertEquals(PlaybackStateCompat.STATE_PAUSED, paused.getPlaybackState());
+        assertEquals(false, paused.getPlayWhenReady());
+        assertEquals(15_000, paused.positionAt(20_000));
+    }
+
+    @Test
+    public void listeningProgressUsesPlaybackSpeedAndStopsAtChapterEnd() {
+        ListenProgress playing = new ListenProgress(60_000, 300_000, 2f, true, 1_000);
+        assertEquals(Integer.valueOf(20), playing.percentAt(1_000));
+        assertEquals(2, playing.remainingMinutesAt(1_000));
+        assertEquals(Integer.valueOf(60), playing.percentAt(61_000));
+        assertEquals(1, playing.remainingMinutesAt(61_000));
+        assertEquals(Integer.valueOf(100), playing.percentAt(151_000));
+        assertEquals(0, playing.remainingMinutesAt(151_000));
+    }
+
+    @Test
+    public void pausedAndUnknownLengthMediaDoNotAdvance() {
+        ListenProgress paused = new ListenProgress(12_000, 60_000, 0.5f, false, 200);
+        assertEquals(Integer.valueOf(20), paused.percentAt(100_000));
+        assertEquals(2, paused.remainingMinutesAt(100_000));
+        ListenProgress unknown = new ListenProgress(0, 0, Float.NaN, true, 0);
+        assertNull(unknown.percentAt(100_000));
+        assertEquals(1f, unknown.getSpeed(), 0f);
+    }
+
     @Test
     public void cancelledCreationCannotAllocateAfterAllDelayedCallbacksExpire() {
         List<Runnable> queued = new ArrayList<>();

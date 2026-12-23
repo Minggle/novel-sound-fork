@@ -1,3 +1,4 @@
+import 'desktop_volume_control.dart';
 import '../services/desktop_platform.dart';
 import 'desktop_video_chrome.dart';
 
@@ -12,6 +13,7 @@ import 'package:lottie/lottie.dart';
 
 import '../models/audio_extra.dart';
 import '../models/media_item.dart';
+import '../services/drama_orientation.dart';
 import '../services/episode_source_cache.dart';
 import '../services/haptic_preferences.dart';
 import '../services/ios_audio_session.dart';
@@ -21,12 +23,15 @@ import '../services/playback_gesture_levels.dart';
 import '../services/player_layout_preferences.dart';
 import '../services/player_load_diagnostics.dart';
 import '../services/player_preferences.dart';
+import '../services/player_panel_preferences.dart';
 import '../services/player_style_config.dart';
 import '../services/player_system_ui.dart';
 import '../services/tv_mode.dart';
+import '../services/reader_device.dart';
 import '../services/short_series_font_scale.dart';
 import '../models/playlet_comment.dart';
 import 'home/home_design.dart';
+import 'system_insets_scope.dart';
 import 'player/playlet_clear_screen_button.dart';
 import 'player/playlet_danmaku_layer.dart';
 import 'player/playlet_danmaku_settings.dart';
@@ -78,6 +83,9 @@ class VideoPlayerChrome extends StatefulWidget {
   final Duration duration;
   final bool playing;
   final bool enabled;
+
+  /// Automatic episode handoff or buffering with playback still requested.
+  final bool transientPlaybackGap;
 
   /// System PiP state for the full-page Android player. The video subtree stays
   /// mounted while all Flutter controls and overlays are removed in PiP.
@@ -182,6 +190,7 @@ class VideoPlayerChrome extends StatefulWidget {
 
   /// 弹幕（官方 \`DanmakuRequestHelper\`）：时间轴条目 + 开关状态。
   final List<PlayletComment> danmaku;
+  final Listenable? danmakuChanges;
   final bool danmakuEnabled;
   final VoidCallback? onToggleDanmaku;
 
@@ -244,6 +253,7 @@ class VideoPlayerChrome extends StatefulWidget {
     this.playingIndex,
     required this.duration,
     required this.playing,
+    this.transientPlaybackGap = false,
     this.enabled = true,
     this.pictureInPictureMode,
     this.showPictureInPictureButton = false,
@@ -289,6 +299,7 @@ class VideoPlayerChrome extends StatefulWidget {
     this.defaultMute = true,
     this.onDefaultMuteChanged,
     this.danmaku = const [],
+    this.danmakuChanges,
     this.danmakuEnabled = true,
     this.onToggleDanmaku,
     this.danmakuSettings = const DanmakuSettings(),
@@ -317,6 +328,7 @@ class VideoPlayerChrome extends StatefulWidget {
     int? playingIndex,
     required Duration duration,
     required bool playing,
+    bool transientPlaybackGap = false,
     bool enabled = true,
     bool interactionBlocked = false,
     required Widget child,
@@ -351,6 +363,7 @@ class VideoPlayerChrome extends StatefulWidget {
     playingIndex: playingIndex,
     duration: duration,
     playing: playing,
+    transientPlaybackGap: transientPlaybackGap,
     enabled: enabled,
     pictureInPictureMode: pip.mode,
     showPictureInPictureButton: pip.showButton,
@@ -395,6 +408,7 @@ class VideoPlayerChrome extends StatefulWidget {
     defaultMute: panel.defaultMute,
     onDefaultMuteChanged: panel.onDefaultMuteChanged,
     danmaku: danmaku.entries,
+    danmakuChanges: danmaku.changes,
     danmakuEnabled: danmaku.enabled,
     onToggleDanmaku: danmaku.onToggle,
     danmakuSettings: danmaku.settings,
@@ -480,6 +494,41 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
   /// 双击按下的位置：官方双击的中带判定需要 y 坐标
   /// （`jq3/x$q.onDoubleTap` 的 44dp..屏高-240dp）。
   Offset? _doubleTapDownPosition;
+  bool _desktopVolumeOpen = false;
+  late final _desktopVolume = ValueNotifier<double>(
+    widget.defaultMute ? 0 : PlayerPanelPreferences.sessionVolumeLevel,
+  );
+
+  Future<void> _changeDesktopVolume(double value) async {
+    _desktopVolume.value = value;
+    try {
+      await (widget.onPlaybackVolumeChanged?.call(value) ??
+          widget.player?.setVolume(value));
+    } catch (_) {
+      // The episode may have changed during the platform call.
+    }
+  }
+
+  KeyEventResult _desktopVolumeKey(FocusNode node, KeyEvent event) {
+    if (!_ready ||
+        _locked ||
+        _routeCovered ||
+        _overlayOpen ||
+        _panelOpen ||
+        FocusManager.instance.primaryFocus?.context
+                ?.findAncestorWidgetOfExactType<EditableText>() !=
+            null) {
+      return KeyEventResult.ignored;
+    }
+    return DesktopVolumeControl.handleArrow(event, (up) {
+      unawaited(
+        _changeDesktopVolume(
+          DesktopVolumeControl.step(_desktopVolume.value, up),
+        ),
+      );
+    });
+  }
+
   bool _visible = true;
   bool _seeking = false;
   bool _resumeAfterSeek = false;
@@ -596,6 +645,9 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
   int _rateGeneration = 0;
   Future<void> _systemUiUpdates = Future<void>.value();
   bool _systemUiTouched = false;
+  final _orientationDevice = ReaderDevice();
+  List<DeviceOrientation>? _playerOrientation;
+  bool _usingDramaOrientation = false;
 
   /// 横滑调进度的起手位置与激活状态。null = 没有进行中的横滑；
   /// `_dragSeekActive` = 已证明是横向主导的拖动（见 [_updateDragSeek]）。
@@ -655,8 +707,11 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
       : MediaQuery.sizeOf(context).width;
 
   /// 遮罩/淡入强度：面板相对静止档的展开比例（0 关 → 1 全开）。
-  double get _panelStrength =>
-      (_panelFraction / math.max(_panelRestFraction, .01)).clamp(0.0, 1.0);
+  late final _panelOpacity = Animation<double>.fromValueListenable(
+    _panelExtent,
+    transformer: (extent) =>
+        (extent / math.max(_panelRestFraction, .01)).clamp(0.0, 1.0),
+  );
   double get _progressValue {
     final durationMs = math.max(0, widget.duration.inMilliseconds);
     return _seekValue.value ??
@@ -772,6 +827,8 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     // feed 的「横屏钮」只在入场这一次生效；用户之后自己切全屏时不能再
     // 沿用（见 `_entryLandscape`）。
     _entryLandscape = widget.openFullScreen;
+    DramaOrientation.current.addListener(_onDramaOrientationChanged);
+    if (!_entryLandscape) _onDramaOrientationChanged();
     if (widget.openFullScreen) {
       // 官方横屏钮进的是独立横屏 Activity，页面一起来就是横屏全屏，没有
       // 「先竖屏、再点一次」的中间态。这里同等：进页即置全屏态并请求
@@ -804,6 +861,16 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
   @override
   void didUpdateWidget(VideoPlayerChrome oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (isMediaDesktop &&
+        (oldWidget.player != widget.player ||
+            oldWidget.defaultMute != widget.defaultMute)) {
+      _desktopVolume.value = widget.defaultMute
+          ? 0
+          : PlayerPanelPreferences.sessionVolumeLevel;
+    }
+    if (oldWidget.shortSeries != widget.shortSeries) {
+      _onDramaOrientationChanged();
+    }
     if (oldWidget.pictureInPictureMode != widget.pictureInPictureMode) {
       oldWidget.pictureInPictureMode?.removeListener(_pictureInPictureChanged);
       widget.pictureInPictureMode?.addListener(_pictureInPictureChanged);
@@ -871,8 +938,15 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     }
     if (oldWidget.enabled != widget.enabled ||
         oldWidget.playing != widget.playing ||
+        oldWidget.transientPlaybackGap != widget.transientPlaybackGap ||
         oldWidget.player != widget.player) {
-      if ((!widget.playing && !_seeking) || !widget.enabled) _visible = true;
+      final keepVisibility =
+          widget.transientPlaybackGap &&
+          (_fullScreen || (_windowLandscape && !_splitActive));
+      if (!keepVisibility &&
+          ((!widget.playing && !_seeking) || !widget.enabled)) {
+        _visible = true;
+      }
       _scheduleHide();
     }
     if (oldWidget.enabled && !widget.enabled) {
@@ -916,6 +990,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     _gestureHudTimer?.cancel();
     _splitHintTimer?.cancel();
     _gestureHud.dispose();
+    if (isMediaDesktop) _desktopVolume.dispose();
     // 手势调过亮度才需要还原：没调过就别去动系统亮度。
     if (_brightnessOverridden) {
       unawaited(PlaybackGestureLevels.resetBrightness());
@@ -934,12 +1009,16 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
     if (_boosting && widget.player != null) {
       unawaited(widget.player!.setRate(_rate).catchError((Object _) {}));
     }
+    DramaOrientation.current.removeListener(_onDramaOrientationChanged);
     if (_systemUiTouched) {
       // 离开播放页要把「退出全屏后钉竖屏」一起放开，否则后面的页面
       // 会被一起锁在竖屏。
       unawaited(
         _systemUiUpdates.then((_) => _restoreSystemUi(releasePin: true)),
       );
+    } else if (_usingDramaOrientation) {
+      // 从未进全屏时只交还方向，不改下一页的系统栏。
+      _queueSystemUi(() => _orientationDevice.syncOrientation(null));
     }
     super.dispose();
   }
@@ -1112,7 +1191,21 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
       systemNavigationBarColor: Colors.black,
       systemNavigationBarIconBrightness: Brightness.light,
     ),
-    child: _buildChrome(context),
+    child: isMediaDesktop
+        ? Focus(
+            autofocus: true,
+            skipTraversal: true,
+            onKeyEvent: _desktopVolumeKey,
+            child: MouseRegion(
+              onHover: (_) {
+                if (_locked || _clearScreen || _desktopVolumeOpen) return;
+                if (!_visible) setState(() => _visible = true);
+                _scheduleHide();
+              },
+              child: _buildChrome(context),
+            ),
+          )
+        : _buildChrome(context),
   );
 
   Widget _buildChrome(BuildContext context) {
@@ -1183,15 +1276,22 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
         ),
       );
     }
+    final media = (_fullScreen && !_routeCovered)
+        ? StableSystemInsetsScope.rawMediaQueryOf(context)
+        : MediaQuery.of(context);
     return PopScope(
       canPop: !_panelOpen && !_fullScreen,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop && (_panelOpen || _fullScreen)) {
-          unawaited(_back());
+        if (didPop) {
+          if (_fullScreen) {
+            _queueSystemUi(() => _restoreSystemUi(releasePin: true));
+          }
+          return;
         }
+        if (_panelOpen || _fullScreen) unawaited(_back());
       },
       child: MediaQuery(
-        data: MediaQuery.of(context).copyWith(textScaler: scaledScaler),
+        data: media.copyWith(textScaler: scaledScaler),
         child: Scaffold(
           backgroundColor: Colors.black,
           body: LayoutBuilder(
@@ -1547,7 +1647,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
               widget.danmakuEnabled &&
               !_locked &&
               !_clearScreen &&
-              widget.danmaku.isNotEmpty)
+              (widget.danmakuChanges != null || widget.danmaku.isNotEmpty))
             Positioned(
               // 竖屏顶栏（返回键 / 集数那一行）压在画面上：整层从它下沿
               // 开始，第一轨才不会盖住返回键（SafeArea 会再叠状态栏）。
@@ -1571,26 +1671,31 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
                     data: MediaQuery.of(
                       context,
                     ).copyWith(textScaler: outerScaler),
-                    child: PlayletDanmakuLayer(
-                      key: const ValueKey('player-danmaku-layer'),
-                      entries: widget.danmaku,
-                      position: _position,
-                      rate: _boosting ? 2 : _rate,
-                      // 官方横屏飞行 12000ms、竖屏 10000ms。分屏视频盒即使宽
-                      // 扁（竖屏片源按 4:3 切盒）也不是横屏播放：判据必须是
-                      // 设备朝向，否则竖屏分屏会误用横屏飞行时长与轨道密度。
-                      landscape:
-                          landscape ||
-                          MediaQuery.orientationOf(context) ==
-                              Orientation.landscape,
-                      settings: widget.danmakuSettings,
-                      playing:
-                          _ready &&
-                          widget.playing &&
-                          !(widget.player?.buffering ?? false) &&
-                          _appActive &&
-                          !_seeking &&
-                          !_dragSeekActive,
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge([widget.danmakuChanges]),
+                      builder: (context, _) => widget.danmaku.isEmpty
+                          ? const SizedBox.shrink()
+                          : PlayletDanmakuLayer(
+                              key: const ValueKey('player-danmaku-layer'),
+                              entries: widget.danmaku,
+                              position: _position,
+                              rate: _boosting ? 2 : _rate,
+                              // 官方横屏飞行 12000ms、竖屏 10000ms。分屏视频盒即使宽
+                              // 扁（竖屏片源按 4:3 切盒）也不是横屏播放：判据必须是
+                              // 设备朝向，否则竖屏分屏会误用横屏飞行时长与轨道密度。
+                              landscape:
+                                  landscape ||
+                                  MediaQuery.orientationOf(context) ==
+                                      Orientation.landscape,
+                              settings: widget.danmakuSettings,
+                              playing:
+                                  _ready &&
+                                  widget.playing &&
+                                  !(widget.player?.buffering ?? false) &&
+                                  _appActive &&
+                                  !_seeking &&
+                                  !_dragSeekActive,
+                            ),
                     ),
                   ),
                 ),
@@ -1850,7 +1955,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
               child: ListenableBuilder(
                 listenable: _panel,
                 builder: (context, _) {
-                  final strength = _panelStrength;
+                  final strength = _panelOpacity.value;
                   return GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () => unawaited(_animatePanel(0)),
@@ -1873,8 +1978,8 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
               // 透明度跟随进度；child 提升避免每个 extent tick 重建面板子树（0-rebuild 断言）。
               child: NotificationListener<ScrollNotification>(
                 onNotification: _onPanelScroll,
-                child: ListenableBuilder(
-                  listenable: _panel,
+                child: FadeTransition(
+                  opacity: _panelOpacity,
                   child: DraggableScrollableSheet(
                     controller: _panel,
                     initialChildSize: 0,
@@ -1916,8 +2021,6 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
                       onDragCancel: () => _endPanelDrag(DragEndDetails()),
                     ),
                   ),
-                  builder: (context, child) =>
-                      Opacity(opacity: _panelStrength, child: child),
                 ),
               ),
             ),

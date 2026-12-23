@@ -1,4 +1,6 @@
+import '../models/media_item.dart';
 import 'library_store.dart';
+import 'reader_chapter_order.dart';
 
 /// Keeps resume reads behind pending saves from earlier reader page instances.
 class ReaderHistory {
@@ -10,6 +12,29 @@ class ReaderHistory {
   Future<Map<String, dynamic>?> load(String bookId) async {
     await _writes[store];
     return store.historyEntry(bookId);
+  }
+
+  /// A missing stable chapter ID must not silently select the chapter that
+  /// happens to occupy the old position in a refreshed source catalogue.
+  Future<({int index, Map<String, dynamic> history})?> bookResume(
+    String bookId,
+    List<Chapter> chapters,
+  ) async {
+    if (chapters.isEmpty) return null;
+    final saved = await load(bookId);
+    if (saved == null || (saved['kind'] != null && saved['kind'] != 'book')) {
+      return null;
+    }
+    final normalized = {
+      ...saved,
+      if (saved['chapterId'] != null)
+        'episodeId': saved['chapterId'].toString(),
+      'episode': saved['episode'] ?? saved['chapterIndex'],
+    };
+    final order = ReaderChapterOrder.instance;
+    if (order.needsOrderForResume(normalized)) await order.load();
+    final index = order.resolveResumeSourceIndex(bookId, chapters, normalized);
+    return index == null ? null : (index: index, history: saved);
   }
 
   Future<void> save(Map<String, dynamic> entry, {bool createHistory = false}) {

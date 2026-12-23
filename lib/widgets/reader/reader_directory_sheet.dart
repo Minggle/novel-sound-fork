@@ -23,6 +23,7 @@ import '../../services/reader_epub_document.dart';
 import '../../services/reader_menu_settings.dart';
 import '../../services/reader_preferences.dart';
 import '../../services/app_style_tokens.dart';
+import '../system_insets_scope.dart';
 import '../../services/text_replacement_engine.dart';
 import '../../services/text_replacement_store.dart';
 import '../app_ui/app_ui_scope.dart';
@@ -44,6 +45,7 @@ class ReaderDirectorySheet extends StatefulWidget {
     required this.aiController,
     this.preset = ReaderThemePreset.light,
     this.embedded = false,
+    this.dockPin,
     this.currentProgress = 0,
     this.menuSettings,
     this.title = '',
@@ -73,6 +75,7 @@ class ReaderDirectorySheet extends StatefulWidget {
   final AiReadingController aiController;
   final ReaderThemePreset preset;
   final bool embedded;
+  final Widget? dockPin;
   final double currentProgress;
   final ReaderMenuSettings? menuSettings;
   final String title;
@@ -1050,6 +1053,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                     ),
                   ),
           ),
+          ?widget.dockPin,
           IconButton(
             tooltip: _searchOpen ? '关闭搜索' : '搜索',
             onPressed: _toggleSearch,
@@ -1678,7 +1682,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                 alignment: Alignment.centerLeft,
                 margin: EdgeInsets.only(left: left, right: 20),
                 padding: const EdgeInsets.only(right: 8),
-                decoration: current
+                decoration: current || widget.embedded
                     ? null
                     : BoxDecoration(
                         border: Border(
@@ -1690,7 +1694,7 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
                       ),
                 child: Row(
                   children: [
-                    if (current) ...[
+                    if (current && !widget.embedded) ...[
                       Container(
                         width: 6,
                         height: 6,
@@ -1908,26 +1912,36 @@ class _ReaderDirectorySheetState extends State<ReaderDirectorySheet>
           top: Radius.circular(palette.isArchive ? 8 : 20),
         ),
       ),
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(LucideIcons.pencil, size: 19, color: palette.muted),
-              title: const Text('编辑备注'),
-              onTap: () => Navigator.pop(context, _BookmarkAction.edit),
-            ),
-            ListTile(
-              leading: Icon(LucideIcons.copy, size: 19, color: palette.muted),
-              title: const Text('复制书签'),
-              onTap: () => Navigator.pop(context, _BookmarkAction.copy),
-            ),
-            ListTile(
-              leading: Icon(LucideIcons.trash, size: 19, color: palette.muted),
-              title: const Text('删除书签'),
-              onTap: () => Navigator.pop(context, _BookmarkAction.delete),
-            ),
-          ],
+      builder: (context) => RawSystemInsets(
+        child: SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: Icon(
+                  LucideIcons.pencil,
+                  size: 19,
+                  color: palette.muted,
+                ),
+                title: const Text('编辑备注'),
+                onTap: () => Navigator.pop(context, _BookmarkAction.edit),
+              ),
+              ListTile(
+                leading: Icon(LucideIcons.copy, size: 19, color: palette.muted),
+                title: const Text('复制书签'),
+                onTap: () => Navigator.pop(context, _BookmarkAction.copy),
+              ),
+              ListTile(
+                leading: Icon(
+                  LucideIcons.trash,
+                  size: 19,
+                  color: palette.muted,
+                ),
+                title: const Text('删除书签'),
+                onTap: () => Navigator.pop(context, _BookmarkAction.delete),
+              ),
+            ],
+          ),
         ),
       ),
     );

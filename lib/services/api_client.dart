@@ -18,10 +18,14 @@ import '../models/channel_tab.dart';
 import '../models/chapter_media.dart';
 import '../models/chapter_summary.dart';
 import '../models/comment_reply.dart';
+import '../models/comment_user_config.dart';
 import '../models/media_item.dart';
 import '../models/media_id.dart';
 import '../models/playlet_comment.dart';
 import '../models/rank.dart';
+import '../models/real_drama_feed.dart';
+import '../models/reader_strategy.dart';
+import '../models/reading_recommendation.dart';
 import '../models/related_series.dart';
 import '../models/reader_video_match.dart';
 import '../models/category_front.dart';
@@ -123,6 +127,7 @@ class ApiClient {
   /// Per-instance gate: coalescing must not reach across test instances, and
   /// a restarted backend service gets a fresh flight table.
   final RequestGate _gate = RequestGate();
+  bool _portableSearchStarted = false;
 
   /// Zone key carrying the [BackendRequest] a call belongs to.
   static final Object _requestZoneKey = Object();
@@ -187,7 +192,7 @@ class ApiClient {
 
   /// Converts a backend-relative resource (`/src/foo.mp4`) into a URL the
   /// Flutter networking plugins can consume. JSON API paths stay untouched.
-  String absoluteUrl(String value) {
+  String absoluteUrl(String value, {String? resourceBase}) {
     final raw = value.trim();
     if (raw.isEmpty) return raw;
     final parsed = Uri.tryParse(raw);
@@ -198,7 +203,7 @@ class ApiClient {
       }
       return raw;
     }
-    return resolveBackendResource(_resourceBase, raw);
+    return resolveBackendResource(resourceBase ?? _resourceBase, raw);
   }
 
   /// Decodes and envelope-checks a response body.
@@ -228,6 +233,20 @@ class ApiClient {
     String method = 'GET',
     Uint8List? body,
     PlaybackPurpose? playbackPurpose,
+  }) async => (await _sendWithMeta(
+    url,
+    timeout: timeout,
+    method: method,
+    body: body,
+    playbackPurpose: playbackPurpose,
+  )).response;
+
+  Future<_TransportResult> _sendWithMeta(
+    String url, {
+    Duration? timeout,
+    String method = 'GET',
+    Uint8List? body,
+    PlaybackPurpose? playbackPurpose,
   }) {
     // The transport owns the deadline: cancelling drops the in-flight Rust
     // dispatch (and therefore the upstream request, its retry backoff and any
@@ -245,7 +264,7 @@ class ApiClient {
     final watch = Stopwatch()..start();
     Duration? queueTime;
     final future = _gate.run(
-      '$method $url ${effectiveTimeout.inMilliseconds}',
+      '${_transport.routeEpoch} $method $url ${effectiveTimeout.inMilliseconds}',
       request: request is BackendRequest ? request : null,
       share: method == 'GET' && body == null,
       timeout: effectiveTimeout,
@@ -266,22 +285,23 @@ class ApiClient {
           timeout: remaining,
           request: request is BackendRequest ? request : null,
         );
-        return http.Response.bytes(
+        final httpResponse = http.Response.bytes(
           response.body,
           response.statusCode,
           headers: response.contentType.isEmpty
               ? const {}
               : {'content-type': response.contentType},
         );
+        return _TransportResult(httpResponse, response.resourceBase);
       },
     );
     // 只观察，不改变返回语义：错误照常传播给调用方。
     future.then(
-      (response) {
+      (result) {
         watch.stop();
         AppLog.d(
           'api',
-          '$route ${response.statusCode} ${watch.elapsedMilliseconds}ms '
+          '$route ${result.response.statusCode} ${watch.elapsedMilliseconds}ms '
               'queue=${queueTime?.inMilliseconds ?? 'shared'}$purposeSuffix',
         );
       },
@@ -426,7 +446,27 @@ class ApiClient {
       'offset': '${searchOffset < 0 ? 0 : searchOffset}',
       'count': '10',
     });
-    final r = await _get(url);
+    // A new portable profile starts with an empty device pool.
+    // Allow one bounded retry of its first keyword search only. The same
+    // cancellation handle stays attached if the user changes tabs or exits.
+    const portable = bool.fromEnvironment('FQAPP_WINDOWS_PORTABLE');
+    final first = portable && !_portableSearchStarted && searchOffset <= 0;
+    if (first) _portableSearchStarted = true;
+    http.Response r;
+    try {
+      r = await _get(url);
+    } on Exception catch (error) {
+      final timedOut =
+          error is TimeoutException ||
+          (error is BackendRequestAborted && error.timedOut && !error.fatal);
+      final owner = Zone.current[_requestZoneKey];
+      if (!first ||
+          !timedOut ||
+          (owner is BackendRequest && owner.isCancelled)) {
+        rethrow;
+      }
+      r = await _get(url, timeout: const Duration(seconds: 12));
+    }
     final statusCode = r.statusCode;
     final bodyBytes = r.bodyBytes;
     return Isolate.run(
@@ -531,6 +571,77 @@ class ApiClient {
     ];
   }
 
+  /// Reader strategy for [bookId] (`GET /reading/reader/strategy/v`).
+  ///
+  /// Tolerant by design:书末推荐是装饰能力，请求失败或字段缺失都退化为
+  /// [ReaderStrategy.empty]，不能影响正常的最后一章提示。
+  Future<ReaderStrategy> readerStrategy(String bookId) async {
+    try {
+      final r = await _get(
+        _url('/api/v1/books/${Uri.encodeComponent(bookId)}/strategy', const {}),
+      );
+      return ReaderStrategy.fromPayload(await _decodeAsync(r));
+    } on Exception {
+      return ReaderStrategy.empty;
+    }
+  }
+
+  /// One launch recommendation (`read_progress/recommend`).
+  ///
+  /// Returns null when the upstream has nothing to recommend or the call
+  /// fails; callers already own a「已是最后一章」fallback.
+  Future<ReadingRecommendation?> readProgressRecommendation({
+    int landingTabType = 16,
+  }) async {
+    try {
+      final r = await _get(
+        _url('/api/v1/recommend/read-progress', {
+          'landing_tab_type': '$landingTabType',
+        }),
+      );
+      return ReadingRecommendation.fromPayload(await _decodeAsync(r));
+    } on Exception {
+      return null;
+    }
+  }
+
+  /// Per-book comment switches (`comment/user_config/get`).
+  ///
+  /// Missing payloads fall back to [CommentUserConfig.visible]: a config
+  /// request must never be the reason the reader loses its 段评 entry.
+  Future<CommentUserConfig> commentUserConfig(
+    String bookId, {
+    int commentSource = 1501,
+  }) async {
+    try {
+      final r = await _get(
+        _url('/api/v1/comments/config', {
+          'book_id': bookId,
+          'comment_source': '$commentSource',
+        }),
+      );
+      return CommentUserConfig.fromPayload(await _decodeAsync(r));
+    } on Exception {
+      return CommentUserConfig.visible;
+    }
+  }
+
+  /// Writes the per-channel comment switches (`comment/user_config/set`).
+  ///
+  /// The core reads `config` as a JSON object from the query, so the map keeps
+  /// its channel-id keys as strings (`{"1":1,"4":1}`).
+  Future<void> setCommentUserConfig(Map<int, int> config) async {
+    final r = await _get(
+      _url('/api/v1/comments/config/set', {
+        'config': jsonEncode(
+          config.map((key, value) => MapEntry('$key', value)),
+        ),
+      }),
+      method: 'POST',
+    );
+    await _decodeAsync(r);
+  }
+
   /// Book directory — returns data.data.chapterListWithVolume.
   Future<Map<String, dynamic>> directory(
     String bookId, {
@@ -565,6 +676,7 @@ class ApiClient {
     String? mode,
     String? bookId,
     bool transcode = false,
+    bool codecFallback = false,
   }) {
     final id = Uri.encodeComponent(itemId);
     return switch (tab) {
@@ -572,6 +684,8 @@ class ApiClient {
       '短剧' || '漫剧' => _url('/api/v1/videos/$id', {
         'mode': ?mode,
         if (transcode) 'transcode': '1',
+        if (codecFallback && !transcode && mode == 'stream')
+          'codec_fallback': '1',
       }),
       _ => _url('/api/v1/chapters/$id', {'tone_id': ?toneId}),
     };
@@ -584,18 +698,56 @@ class ApiClient {
     String? mode,
     PlaybackPurpose? purpose,
     bool transcode = false,
+    bool codecFallback = false,
   }) async {
-    final r = await _get(
+    final result = await _sendWithMeta(
       _contentUrl(
         itemId,
         tab: tab,
         toneId: toneId,
         mode: mode,
         transcode: transcode,
+        codecFallback: codecFallback,
       ),
       playbackPurpose: (tab == '短剧' || tab == '漫剧') ? purpose : null,
     );
-    return _decodeAsync(r);
+    final payload = await _decodeAsync(result.response);
+    final resourceBase = result.resourceBase;
+    if (resourceBase != null) {
+      _resolveContentResourceUrls(payload, resourceBase);
+    }
+    return payload;
+  }
+
+  static void _resolveContentResourceUrls(
+    Map<String, dynamic> payload,
+    String resourceBase,
+  ) {
+    void resolveInMap(Map<dynamic, dynamic> map) {
+      for (final field in const ['video_url', 'main_url']) {
+        final raw = map[field];
+        if (raw is String && raw.trim().startsWith('/src/')) {
+          map[field] = resolveBackendResource(resourceBase, raw.trim());
+        }
+      }
+      final variants = map['variants'];
+      if (variants is List) {
+        for (final entry in variants) {
+          if (entry is Map) {
+            final raw = entry['url'];
+            if (raw is String && raw.trim().startsWith('/src/')) {
+              entry['url'] = resolveBackendResource(resourceBase, raw.trim());
+            }
+          }
+        }
+      }
+    }
+
+    resolveInMap(payload);
+    final data = payload['data'];
+    if (data is Map) {
+      resolveInMap(data);
+    }
   }
 
   /// Resolve the playable audio model for [itemId].
@@ -625,16 +777,16 @@ class ApiClient {
     // tone_id — the legacy video_model/mget bridge ignores it, which made
     // switching 智能朗读 a no-op. A pure-TTS book answers NO_THIS_TONE for
     // tone 0, so the caller falls back to the first selectable voice.
-    final response = await _get(
+    final result = await _sendWithMeta(
       _url(
         '/api/v1/audio/books/${Uri.encodeComponent(trimmedBookId)}'
         '/chapters/${Uri.encodeComponent(itemId)}',
         {'tone_id': selectedTone},
       ),
     );
-    final statusCode = response.statusCode;
-    final bodyBytes = response.bodyBytes;
-    final baseUrl = _resourceBase;
+    final statusCode = result.response.statusCode;
+    final bodyBytes = result.response.bodyBytes;
+    final baseUrl = result.resourceBase ?? _resourceBase;
     return Isolate.run(() {
       final payload = _decodeEnvelope(statusCode, bodyBytes);
       try {
@@ -1558,13 +1710,13 @@ class ApiClient {
 
   /// Returns comic pages in backend order with absolute HTTP(S) URLs.
   Future<List<ComicImage>> comicImages(String itemId, {String? bookId}) async {
-    final response = await _get(
+    final result = await _sendWithMeta(
       _contentUrl(itemId, tab: '漫画', bookId: bookId),
       timeout: _comicTimeout,
     );
-    final statusCode = response.statusCode;
-    final bodyBytes = response.bodyBytes;
-    final baseUrl = _resourceBase;
+    final statusCode = result.response.statusCode;
+    final bodyBytes = result.response.bodyBytes;
+    final baseUrl = result.resourceBase ?? _resourceBase;
     return Isolate.run(() {
       try {
         return parseComicImages(
@@ -1606,12 +1758,12 @@ class ApiClient {
   }) async {
     final stopwatch = Stopwatch()..start();
     try {
-      final response = await _get(
+      final result = await _sendWithMeta(
         _url('/api/v1/chapters/${Uri.encodeComponent(itemId)}/novel', {}),
       );
-      final status = response.statusCode;
-      final bytes = response.bodyBytes;
-      final baseUrl = _resourceBase;
+      final status = result.response.statusCode;
+      final bytes = result.response.bodyBytes;
+      final baseUrl = result.resourceBase ?? _resourceBase;
       return await Isolate.run(() {
         final payload = _decodeEnvelope(status, bytes);
         final data = payload['data'];
@@ -1930,6 +2082,43 @@ class ApiClient {
     });
   }
 
+  /// 真人剧频道榜单流：复用 `GET /api/v1/recommend/series-feed` 对应上游
+  /// `bookmall/cell/change/v`（`cell_id=7470092475068071998`、`tab_type=26`、
+  /// `selected_items=playlet`），支持二级榜单切换、三级题材筛选参数透传
+  /// 以及基于 `offset` + `session_id` + `filter_ids` 的连续翻页。
+  Future<RealDramaPageResult> realDramaFeed({
+    String boardId = kDefaultRealDramaBoardId,
+    String? panelSelectedItem,
+    int offset = 0,
+    String? sessionId,
+    List<String> filterIds = const [],
+  }) async {
+    final trimmedFilterIds = filterIds.length > 120
+        ? filterIds.sublist(filterIds.length - 120)
+        : filterIds;
+    final url = _url('/api/v1/recommend/series-feed', {
+      'cell_id': kRealDramaCellId,
+      'tab_type': '$kRealDramaTabType',
+      'selected_items': kRealDramaSelectedItem,
+      if (boardId.isNotEmpty) 'sub_selected_items': boardId,
+      if (panelSelectedItem != null && panelSelectedItem.isNotEmpty)
+        'panel_selected_items': panelSelectedItem,
+      'client_template': '2',
+      'client_req_type': '2',
+      'offset': '$offset',
+      'unlimited_selector_change_type': offset > 0 ? '1' : '2',
+      if (sessionId != null && sessionId.isNotEmpty) 'session_id': sessionId,
+      if (trimmedFilterIds.isNotEmpty) 'filter_ids': trimmedFilterIds.join(','),
+    });
+    final r = await _get(url);
+    final statusCode = r.statusCode;
+    final bodyBytes = r.bodyBytes;
+    return Isolate.run(() {
+      final payload = _decodeEnvelope(statusCode, bodyBytes);
+      return parseRealDramaPage(payload, currentOffset: offset);
+    });
+  }
+
   /// 服务端频道表（F08）：官方 `GET /reading/bookapi/bookmall/tab/v`
   /// 的 `data.tab_item`（`TabDataList.tabItem`）+ `data.tab_index`
   /// （官方默认选中下标），客户端在 `m0.java:3051-3089` 把 `title` 当频道名、
@@ -1994,6 +2183,13 @@ class ApiClient {
       return false;
     }
   }
+}
+
+class _TransportResult {
+  const _TransportResult(this.response, this.resourceBase);
+
+  final http.Response response;
+  final String? resourceBase;
 }
 
 String? _errorMessageFromBody(List<int> bodyBytes) {

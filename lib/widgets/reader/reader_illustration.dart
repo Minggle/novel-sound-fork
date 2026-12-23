@@ -68,6 +68,10 @@ class ReaderIllustration extends StatefulWidget {
   final int? maxDecodeWidth;
   final int? maxDecodeHeight;
 
+  /// Optional fit for a bounded thumbnail that sizes itself to its image.
+  /// Chapter illustrations keep filling the box allocated by the text layout.
+  final BoxFit? thumbnailFit;
+
   /// Enables long-press (and desktop right-click)「保存图片」plus a save action
   /// inside the fullscreen viewer. Used by comment & paragraph-idea images.
   final bool allowSave;
@@ -89,6 +93,7 @@ class ReaderIllustration extends StatefulWidget {
     this.allowHeifBridge = true,
     this.maxDecodeWidth,
     this.maxDecodeHeight,
+    this.thumbnailFit,
     this.allowSave = false,
     this.viewerTitle = '插图',
     this.imageSaver,
@@ -419,11 +424,10 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
     // decoder, so the retry stays useful.
     final url = widget.image.url;
     final attempt = _attempt;
-    // Image passes width/height = double.infinity, so Flutter resolves with
-    // Size.infinite; EinkImageKey includes configuration.size.
+    // Match the Image dimensions below; EinkImageKey includes configuration.size.
     final configuration = createLocalImageConfiguration(
       context,
-      size: Size.infinite,
+      size: widget.thumbnailFit == null ? Size.infinite : null,
     );
     setState(() => _retrying = true);
     try {
@@ -536,9 +540,9 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
       child: Image(
         key: ValueKey(_attempt),
         image: _provider,
-        fit: BoxFit.contain,
-        width: double.infinity,
-        height: double.infinity,
+        fit: widget.thumbnailFit ?? BoxFit.contain,
+        width: widget.thumbnailFit == null ? double.infinity : null,
+        height: widget.thumbnailFit == null ? double.infinity : null,
         excludeFromSemantics: true,
         frameBuilder: (context, child, frame, synchronous) {
           if (frame != null) {

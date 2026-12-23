@@ -388,7 +388,7 @@ void main() {
     );
     await settle(tester);
 
-    expect(find.text('离线缓存'), findsOneWidget);
+    expect(find.text('下载管理'), findsOneWidget);
     expect(
       find.byKey(const ValueKey('library-cached-summary')),
       findsOneWidget,
@@ -521,7 +521,7 @@ void main() {
         () => page.sourceLoader!('cached-audio', toneId: 'other-tone'),
       );
       expect(source!.toneId, 'tone-a');
-      expect(source.url, 'file://${file.path}');
+      expect(Uri.parse(source.url), file.uri);
       await tester.runAsync(() async {
         await file.writeAsBytes([1]);
         await expectLater(page.sourceLoader!('cached-audio'), throwsStateError);

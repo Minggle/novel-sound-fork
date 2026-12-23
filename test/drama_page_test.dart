@@ -26,6 +26,7 @@ import 'package:fqapp/services/desktop_platform.dart';
 import 'package:fqapp/services/drama_channel_preferences.dart';
 import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/player_style_config.dart';
+import 'package:fqapp/services/player_panel_preferences.dart';
 import 'package:fqapp/services/shelf_store.dart';
 import 'package:fqapp/services/swipe_guide_store.dart';
 
@@ -347,7 +348,7 @@ void main() {
     await _flush(tester);
   });
 
-  test('the channel strip is the official five, with their real tab types', () {
+  test('the channel strip includes 真人剧 alongside the official five', () {
     final container = ProviderContainer();
     addTearDown(container.dispose);
 
@@ -357,11 +358,12 @@ void main() {
       '推荐',
       '看剧',
       '漫剧',
+      '真人剧',
       '最近',
       '收藏',
     ]);
     // 推荐 = BookstoreTabType.video_feed(16), 看剧 = video_episode(8),
-    // 漫剧 = dynamic_comic(24); the last two are device-local lists.
+    // 漫剧 = dynamic_comic(24), 真人剧 = 榜单流(26), the last two are device-local lists.
     // （预约=video_subscribe 28 无数据源，刻意不做。）
     expect(
       HomeNotifier.tabTypes[HomeNotifier.tabs[dramaChannels[0].tabIndex]],
@@ -374,8 +376,10 @@ void main() {
       24,
     );
     expect(dramaChannels[2].kind, 'manju');
-    expect(dramaChannels[3].source, DramaChannelSource.history);
-    expect(dramaChannels[4].source, DramaChannelSource.shelf);
+    expect(dramaChannels[3].source, DramaChannelSource.realDrama);
+    expect(dramaChannels[3].playsInline, isFalse);
+    expect(dramaChannels[4].source, DramaChannelSource.history);
+    expect(dramaChannels[5].source, DramaChannelSource.shelf);
   });
 
   test(
@@ -397,6 +401,101 @@ void main() {
       expect(container.read(dramaProvider).items, same(dramaItems));
       expect(container.read(homeProvider).items.first.id, startsWith('5-'));
     },
+  );
+
+  testWidgets(
+    'macOS feed wheel over volume adjusts the current episode without paging',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      PlayerPanelPreferences.resetVolumeForTesting();
+      addTearDown(() {
+        PlayerPanelPreferences.resetVolumeForTesting();
+        PlayerPanelPreferences.setDefaultMute(false);
+      });
+      await tester.binding.setSurfaceSize(const Size(960, 620));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final seams = _Seams(failContent: false);
+      await tester.pumpWidget(
+        _scope(
+          perTab: 4,
+          child: MaterialApp(
+            home: seams.page(
+              directoryLoader: (id, tab) async => [
+                [Chapter(itemId: '$id-1', title: '第1集', volumeName: '剧集')],
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final player = seams.players.single;
+      final button = find.byKey(const ValueKey('desktop-volume-button'));
+      expect(button.hitTestable(), findsOneWidget);
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: tester.getCenter(button),
+          scrollDelta: const Offset(0, 120),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(player.calls, contains('volume:0.95'));
+      expect(seams.players.single, same(player));
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(player.calls, contains('volume:0.0'));
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(player.calls.last, 'volume:0.95');
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _flush(tester);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets(
+    'macOS feed keeps explicit mute while the first player is being created',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      PlayerPanelPreferences.resetVolumeForTesting();
+      addTearDown(() {
+        PlayerPanelPreferences.resetVolumeForTesting();
+        PlayerPanelPreferences.setDefaultMute(false);
+      });
+      await tester.binding.setSurfaceSize(const Size(960, 620));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final start = Completer<void>();
+      final seams = _Seams(failContent: false, createGate: start);
+      await tester.pumpWidget(
+        _scope(
+          perTab: 4,
+          child: MaterialApp(
+            home: seams.page(
+              directoryLoader: (id, tab) async => [
+                [Chapter(itemId: '$id-1', title: '第1集', volumeName: '剧集')],
+              ],
+            ),
+          ),
+        ),
+      );
+      await _flush(tester);
+      final player = seams.players.single;
+      final button = find.byKey(const ValueKey('desktop-volume-button'));
+      expect(button.hitTestable(), findsOneWidget);
+      expect(player.isCreated, isFalse);
+      await tester.tap(button);
+      await _flush(tester);
+      expect(PlayerPanelPreferences.defaultMute, true);
+      start.complete();
+      await tester.pumpAndSettle();
+      expect(player.calls, containsAllInOrder(['volume:0.0', 'play']));
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _flush(tester);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
 
   // P1-15：feed 的 inactive（通知栏/控制中心）继续播，hidden 暂停，
@@ -735,17 +834,31 @@ void main() {
       _scope(perTab: 1, child: MaterialApp(home: _Seams().page())),
     );
     await _flush(tester);
-    const labels = ['推荐', '看剧', '漫剧', '最近', '收藏'];
+    const labels = ['推荐', '看剧', '漫剧', '真人剧', '最近', '收藏'];
     for (final width in [360.0, 430.0]) {
       await tester.binding.setSurfaceSize(Size(width, 800));
       await tester.pumpAndSettle();
-      final cellWidth =
-          (width - 2 * ClassicHomeTabBar.sidePadding) / labels.length;
-      for (var index = 0; index < labels.length; index++) {
-        expect(
-          tester.getCenter(find.text(labels[index])).dx,
-          closeTo(ClassicHomeTabBar.sidePadding + (index + .5) * cellWidth, .1),
-        );
+      // 360dp 下含 3 字「真人剧」按剩余留白均分，430dp 下六槽严格等分；
+      // 两种宽度均铺满整条、不挤向左侧且无需横向滚动。
+      final firstLeft = tester.getTopLeft(find.text(labels.first)).dx;
+      final lastRight = tester.getTopRight(find.text(labels.last)).dx;
+      expect(firstLeft, greaterThanOrEqualTo(ClassicHomeTabBar.sidePadding));
+      expect(
+        lastRight,
+        lessThanOrEqualTo(width - ClassicHomeTabBar.sidePadding + 0.5),
+      );
+      if (width >= 430.0) {
+        final cellWidth =
+            (width - 2 * ClassicHomeTabBar.sidePadding) / labels.length;
+        for (var index = 0; index < labels.length; index++) {
+          expect(
+            tester.getCenter(find.text(labels[index])).dx,
+            closeTo(
+              ClassicHomeTabBar.sidePadding + (index + .5) * cellWidth,
+              .1,
+            ),
+          );
+        }
       }
       await tester.tap(find.text('漫剧'));
       await tester.pumpAndSettle();
@@ -2161,11 +2274,23 @@ void main() {
     final player = seams.players.single;
     expect(player.isPlaying, true);
 
-    // 用户手动暂停：桌面 chrome 的暂停钮就是直接对播放器下 pause，
-    // 会话的 playing 随播放器事件跟随到 false。
-    await player.pause();
+    DesktopPlatform.fullscreen.value = true;
+    addTearDown(() => DesktopPlatform.fullscreen.value = false);
+    await _flush(tester);
+    final toggle = find.byTooltip('播放 / 暂停（空格）').hitTestable();
+    await tester.tap(toggle);
     await _flush(tester);
     expect(player.isPlaying, false);
+    // 暂停后即使超过 3 秒自动隐藏时间，播放按钮也应保持可见。
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(toggle, findsOneWidget);
+    expect(
+      find.descendant(of: toggle, matching: find.byIcon(Icons.play_arrow)),
+      findsOneWidget,
+    );
+    DesktopPlatform.fullscreen.value = false;
+    await _flush(tester);
     final playsAfterManualPause = player.calls
         .where((call) => call == 'play')
         .length;

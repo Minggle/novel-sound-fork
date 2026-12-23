@@ -7,16 +7,27 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../models/book_comment.dart';
 import '../../models/chapter_ideas.dart';
+import '../../models/comment_identity.dart';
 import '../../models/comment_reply.dart';
 import '../../services/api_client.dart';
 import '../../services/app_log.dart';
 import '../../services/reader_preferences.dart';
 import '../author_liked_badge.dart';
+import '../comment_byline.dart';
 import '../comment_emoji.dart';
 import '../comment_images.dart';
-import '../home/home_design.dart';
+import '../system_insets_scope.dart';
 import 'reader_theme.dart';
 import 'heif_illustration_provider.dart';
+
+/// One discussion in a desktop reader session. The reader owns the cache and
+/// uses the same chapter, version and paragraph key as the docked sheet.
+class ReaderIdeasMemory {
+  BookCommentPage? _page;
+  double _offset = 0;
+  final _threads = <String, ({CommentReplyPage page, bool collapsed})>{};
+  final _expandedText = <String>{};
+}
 
 /// Comments for the paragraph whose bubble was tapped.
 ///
@@ -45,6 +56,17 @@ class ReaderIdeasSheet extends StatefulWidget {
   final String authorId;
   final Future<String> Function()? loadAuthorId;
 
+  /// 为 true 时不构造头像与评论图片组件，避免发起网络请求与墨水屏刷屏负载。
+  final bool hideImages;
+  final ValueChanged<bool>? onHideImagesChanged;
+
+  /// Without a dock callback the existing modal header and interactions remain.
+  final VoidCallback? onDockClose;
+  final ReaderIdeasMemory? memory;
+  final Widget? dockPin;
+  final String? quote;
+  final VoidCallback? onLocate;
+
   const ReaderIdeasSheet({
     super.key,
     required this.ideas,
@@ -55,6 +77,13 @@ class ReaderIdeasSheet extends StatefulWidget {
     this.pagedReplyLoader,
     this.authorId = '',
     this.loadAuthorId,
+    this.hideImages = false,
+    this.onHideImagesChanged,
+    this.onDockClose,
+    this.memory,
+    this.dockPin,
+    this.quote,
+    this.onLocate,
   });
 
   @override
@@ -76,8 +105,9 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
   bool _failed = false;
   String _loadError = '';
   String _moreError = '';
-  late String _authorId = _accountId(widget.authorId);
-  final ScrollController _scroll = ScrollController();
+  late String _authorId = widget.authorId;
+  late bool _hideImages = widget.hideImages;
+  late final ScrollController _scroll;
 
   Color get _textColor => widget.preset.isDark
       ? widget.preset.paletteOf(context).textColor
@@ -92,28 +122,44 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
   @override
   void initState() {
     super.initState();
+    final memory = widget.memory;
+    _scroll = ScrollController(
+      initialScrollOffset: memory?._offset ?? 0,
+      keepScrollOffset: memory == null,
+    );
     final paragraphs = widget.ideas.withIdeas;
     if (paragraphs.isEmpty) return;
     _paragraph = paragraphs.firstWhere(
       (paragraph) => paragraph.paraIndex == widget.initialParaIndex,
       orElse: () => paragraphs.first,
     );
-    unawaited(_load());
+    _page = memory?._page;
+    if (_page == null) unawaited(_load());
     final loader = widget.loadAuthorId;
     if (_authorId.isEmpty && loader != null) unawaited(_loadAuthor(loader));
   }
 
-  // Book details can prefix the author account ID with its novel namespace.
-  static String _accountId(String id) =>
-      id.startsWith('2_') ? id.substring(2) : id;
-
   Future<void> _loadAuthor(Future<String> Function() loader) async {
     try {
-      final id = _accountId(await loader());
+      final id = await loader();
       if (mounted && id.isNotEmpty) setState(() => _authorId = id);
     } catch (_) {
       // Comments can still be read without a verified author badge.
     }
+  }
+
+  @override
+  void didUpdateWidget(ReaderIdeasSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.hideImages != widget.hideImages) {
+      _hideImages = widget.hideImages;
+    }
+  }
+
+  void _toggleHideImages() {
+    final next = !_hideImages;
+    setState(() => _hideImages = next);
+    widget.onHideImagesChanged?.call(next);
   }
 
   @override
@@ -128,6 +174,11 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
   /// out twenty fresh rows mid-fling shows up as a dropped frame (measured
   /// 28-41ms in the frame-cost test).
   bool _onScrollNotification(ScrollNotification notification) {
+    if (notification.depth == 0) {
+      widget.memory?._offset = notification.metrics.pixels
+          .clamp(0.0, notification.metrics.maxScrollExtent)
+          .toDouble();
+    }
     if (notification is ScrollEndNotification) {
       unawaited(_settleAfterScroll());
     } else if (_moreStatus == _MoreStatus.idle &&
@@ -178,6 +229,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
       if (!mounted) return;
       setState(() {
         _page = page;
+        if (page.comments.isNotEmpty) widget.memory?._page = page;
         _loading = false;
       });
     } catch (error) {
@@ -243,6 +295,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
       hasMore: next.hasMore,
       nextOffset: next.nextOffset,
     );
+    widget.memory?._page = _page;
   }
 
   @override
@@ -250,6 +303,102 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
     final total = (_page?.totalCount ?? 0) > 0
         ? _page!.totalCount
         : _paragraph?.count ?? 0;
+    final close = widget.onDockClose;
+    final title = Text(
+      '$total条评论',
+      key: const Key('reader-ideas-title'),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        color: _textColor,
+        fontSize: 17,
+        fontWeight: FontWeight.w600,
+      ),
+    );
+    final media = IconButton(
+      key: const Key('reader-ideas-toggle-media'),
+      tooltip: _hideImages ? '显示头像和图片' : '隐藏头像和图片',
+      onPressed: _toggleHideImages,
+      color: _textColor,
+      iconSize: close == null ? 22 : 19,
+      icon: Icon(_hideImages ? LucideIcons.image_off : LucideIcons.image),
+    );
+    if (close != null) {
+      final quote = widget.quote;
+      final palette = widget.preset.paletteOf(context);
+      return Material(
+        color: palette.sheetColor,
+        child: Column(
+          children: [
+            SizedBox(
+              height: 54,
+              child: Row(
+                children: [
+                  const SizedBox(width: 16),
+                  Expanded(child: title),
+                  ?widget.dockPin,
+                  media,
+                  IconButton(
+                    key: const Key('reader-ideas-close'),
+                    tooltip: '收起评论',
+                    onPressed: close,
+                    color: _textColor,
+                    iconSize: 19,
+                    icon: const Icon(LucideIcons.x),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+              ),
+            ),
+            if (quote != null && quote.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Tooltip(
+                  message: '回到原段落',
+                  child: Ink(
+                    decoration: BoxDecoration(
+                      color: palette.accentColor.withValues(alpha: .08),
+                      border: Border(
+                        left: BorderSide(width: 2, color: palette.accentColor),
+                      ),
+                    ),
+                    child: InkWell(
+                      key: const Key('reader-ideas-quote'),
+                      onTap: widget.onLocate,
+                      child: Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                quote,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: _textColor,
+                                  fontSize: 14,
+                                  height: 1.5,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Icon(
+                              LucideIcons.undo_2,
+                              size: 16,
+                              color: palette.accentColor,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            Expanded(child: _commentArea()),
+          ],
+        ),
+      );
+    }
     return SafeArea(
       top: false,
       child: Column(
@@ -261,17 +410,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
               children: [
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 56),
-                  child: Text(
-                    '$total条评论',
-                    key: const Key('reader-ideas-title'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: _textColor,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
+                  child: title,
                 ),
                 Align(
                   alignment: Alignment.centerLeft,
@@ -287,6 +426,13 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
                     ),
                   ),
                 ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: media,
+                  ),
+                ),
               ],
             ),
           ),
@@ -299,7 +445,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
   Widget _commentArea() {
     if (_loading) {
       // 骨架屏替掉光秃秃的转圈：形状照着评论行摆，减少加载完成时的跳动。
-      return _CommentSkeleton(mutedColor: _mutedColor);
+      return _CommentSkeleton(mutedColor: _mutedColor, hideImages: _hideImages);
     }
     if (_failed) {
       return Center(
@@ -346,7 +492,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
       child: ListView.builder(
         key: const Key('reader-ideas-comments'),
         controller: _scroll,
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+        padding: EdgeInsets.fromLTRB(16, _hideImages ? 0 : 10, 16, 20),
         // One extra footer slot while more pages exist or the last fetch failed.
         itemCount:
             comments.length +
@@ -359,16 +505,16 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
           return _CommentRow(
             key: ValueKey((index, comments[index].id)),
             comment: comments[index],
-            byBookAuthor:
-                _authorId.isNotEmpty &&
-                _authorId != '0' &&
-                _accountId(comments[index].userId) == _authorId,
+            memory: widget.memory,
+            bookAuthorId: _authorId,
             // 官方发布条配置里的 textColor 与 mentionColor：正文与 @提及随主题走。
             textColor: widget.preset.paletteOf(context).paraCommentTextColor,
             mutedColor: _mutedColor,
             mentionColor: widget.preset
                 .paletteOf(context)
                 .paraCommentMentionColor,
+            hideImages: _hideImages,
+            docked: widget.onDockClose != null,
             replyLoader: widget.replyLoader,
             pagedReplyLoader: widget.pagedReplyLoader,
           );
@@ -435,21 +581,27 @@ enum _MoreStatus { idle, fetching, held, failed }
 /// expanded (issue #95).
 class _CommentRow extends StatefulWidget {
   final BookComment comment;
+  final ReaderIdeasMemory? memory;
   final Color textColor;
   final Color mutedColor;
   final Color mentionColor;
   final Future<CommentReplyPage> Function(BookComment comment)? replyLoader;
   final Future<CommentReplyPage> Function(BookComment comment, String? cursor)?
   pagedReplyLoader;
-  final bool byBookAuthor;
+  final String bookAuthorId;
+  final bool hideImages;
+  final bool docked;
 
   const _CommentRow({
     super.key,
     required this.comment,
-    required this.byBookAuthor,
+    required this.memory,
+    required this.docked,
+    required this.bookAuthorId,
     required this.textColor,
     required this.mutedColor,
     required this.mentionColor,
+    this.hideImages = false,
     this.replyLoader,
     this.pagedReplyLoader,
   });
@@ -461,7 +613,12 @@ class _CommentRow extends StatefulWidget {
 class _CommentRowState extends State<_CommentRow>
     with AutomaticKeepAliveClientMixin {
   @override
-  bool get wantKeepAlive => _replies != null || _loading || _empty;
+  bool get wantKeepAlive =>
+      _replies != null ||
+      _loading ||
+      _empty ||
+      _revealImages ||
+      _revealedReplyKeys.isNotEmpty;
 
   @override
   Widget build(BuildContext context) {
@@ -484,13 +641,25 @@ class _CommentRowState extends State<_CommentRow>
         );
       });
     }
-    return _buildRow(context);
+    final row = _buildRow(context);
+    if (!widget.hideImages) return row;
+    return Container(
+      padding: const EdgeInsets.only(top: 6, bottom: 10),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: textColor.withValues(alpha: .12)),
+        ),
+      ),
+      child: row,
+    );
   }
 
   /// Long comments show a preview. Server-folded comments stay hidden until
   /// the reader explicitly opens them.
   static const _collapseChars = 160;
   bool _bodyExpanded = false;
+  bool _revealImages = false;
+  final Set<String> _revealedReplyKeys = <String>{};
 
   bool get _folded => widget.comment.collapsedByServer;
   bool get _long => widget.comment.text.length > _collapseChars;
@@ -516,19 +685,62 @@ class _CommentRowState extends State<_CommentRow>
   bool get _hasReplies => comment.replyCount > 0;
 
   @override
+  void initState() {
+    super.initState();
+    final memory = widget.memory;
+    if (memory == null || comment.id.isEmpty || comment.hiddenByPermission) {
+      return;
+    }
+    // Manual image reveals and permission to read folded content are local
+    // to this opening. A restored thread must respect the current filters.
+    _bodyExpanded = !_folded && memory._expandedText.contains(comment.id);
+    final saved = memory._threads[comment.id];
+    if (saved != null) {
+      _replies = saved.page;
+      _repliesCollapsed = _folded || saved.collapsed;
+    }
+  }
+
+  void _rememberReplies() {
+    final page = _replies;
+    if (page == null) return;
+    widget.memory?._threads[comment.id] = (
+      page: page,
+      collapsed: _repliesCollapsed,
+    );
+  }
+
+  @override
   void didUpdateWidget(_CommentRow oldWidget) {
     super.didUpdateWidget(oldWidget);
+    var keepAliveChanged = false;
     if (oldWidget.comment.id != widget.comment.id) {
       _bodyExpanded = false;
+      _revealImages = false;
+      _revealedReplyKeys.clear();
       _replies = null;
       _failed = false;
       _empty = false;
       _loading = false;
       _repliesCollapsed = false;
-    } else if (!oldWidget.comment.collapsedByServer && _folded) {
-      _bodyExpanded = false;
-      _repliesCollapsed = true;
+      keepAliveChanged = true;
+    } else {
+      if (!oldWidget.comment.collapsedByServer && _folded) {
+        _bodyExpanded = false;
+        _revealImages = false;
+        _revealedReplyKeys.clear();
+        _repliesCollapsed = true;
+        keepAliveChanged = true;
+      }
+      if (!oldWidget.hideImages && widget.hideImages) {
+        if (_revealImages || _revealedReplyKeys.isNotEmpty) {
+          keepAliveChanged = true;
+        }
+        _revealImages = false;
+        _revealedReplyKeys.clear();
+      }
     }
+    if (keepAliveChanged) updateKeepAlive();
   }
 
   Future<void> _toggleReplies() async {
@@ -541,6 +753,7 @@ class _CommentRowState extends State<_CommentRow>
     if (_replies != null) {
       setState(() {
         _repliesCollapsed = !_repliesCollapsed;
+        _rememberReplies();
       });
       AppLog.d(
         'reader-replies',
@@ -604,6 +817,7 @@ class _CommentRowState extends State<_CommentRow>
             hasMore: page.hasMore,
             cursor: page.cursor,
           );
+          _rememberReplies();
         }
         _loading = false;
       });
@@ -666,35 +880,137 @@ class _CommentRowState extends State<_CommentRow>
     }
     // 「暂无回复」是终态：不挂点击、不画箭头，避免用户反复点一个只会再空一次的入口。
     final inert = !open && _empty;
+    final actionStyle = widget.hideImages && !inert
+        ? metaStyle.copyWith(color: widget.mentionColor)
+        : metaStyle;
     return GestureDetector(
       key: ValueKey('reader_reply_toggle_${comment.id}'),
       behavior: HitTestBehavior.opaque,
       onTap: inert ? null : () => unawaited(_toggleReplies()),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 24,
-            height: 1,
-            color: mutedColor.withValues(alpha: 0.45),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(minHeight: widget.hideImages ? 36 : 0),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!widget.hideImages) ...[
+              Container(
+                width: 24,
+                height: 1,
+                color: mutedColor.withValues(alpha: 0.45),
+              ),
+              const SizedBox(width: 8),
+            ],
+            Flexible(child: Text(text, style: actionStyle)),
+            if (!inert) ...[
+              const SizedBox(width: 2),
+              // 官方是把同一个箭头旋转 0°/180°，这里用上下箭头等价表达。
+              AnimatedRotation(
+                turns: open ? 0.5 : 0,
+                duration: const Duration(milliseconds: 160),
+                child: Icon(
+                  LucideIcons.chevron_down,
+                  size: 13,
+                  color: actionStyle.color,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _replyFooter(TextStyle metaStyle) {
+    final compact = widget.hideImages;
+    final hasMore = !_repliesCollapsed && _replies?.hasMore == true;
+    final actions = <Widget>[
+      if (hasMore && widget.pagedReplyLoader != null)
+        TextButton(
+          key: ValueKey('reader_reply_more_${comment.id}'),
+          onPressed: _loading ? null : _loadReplies,
+          style: compact
+              ? TextButton.styleFrom(
+                  minimumSize: const Size(0, 36),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                )
+              : null,
+          child: Text(
+            _loading ? '加载中' : '继续展开',
+            style: compact && !_loading
+                ? metaStyle.copyWith(color: widget.mentionColor)
+                : metaStyle,
           ),
-          const SizedBox(width: 8),
-          Text(text, style: metaStyle),
-          if (!inert) ...[
-            const SizedBox(width: 2),
-            // 官方是把同一个箭头旋转 0°/180°，这里用上下箭头等价表达。
-            AnimatedRotation(
-              turns: open ? 0.5 : 0,
-              duration: const Duration(milliseconds: 160),
-              child: Icon(
-                LucideIcons.chevron_down,
-                size: 13,
+        ),
+      if (hasMore && widget.pagedReplyLoader == null)
+        Text('仅显示部分回复', style: metaStyle),
+      if (!compact) const SizedBox(height: 4),
+      _replyCounter(metaStyle),
+    ];
+    if (!compact) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: actions,
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Wrap(
+        spacing: 20,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: actions,
+      ),
+    );
+  }
+
+  // 无图模式放到昵称行右侧，普通模式仍在正文下方。点赞数只读。
+  Widget _metadataRow(Widget leading, TextStyle metaStyle) {
+    return Row(
+      children: [
+        Expanded(child: leading),
+        const SizedBox(width: 8),
+        Semantics(
+          label: '${comment.diggCount}人点赞',
+          excludeSemantics: true,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                LucideIcons.heart,
+                size: widget.hideImages ? 16 : 20,
                 color: mutedColor,
               ),
-            ),
-          ],
-        ],
-      ),
+              const SizedBox(width: 5),
+              Text(
+                comment.diggCount > 0 ? formatCount(comment.diggCount) : '点赞',
+                style: metaStyle,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 8),
+        // 官方更多菜单里能用的只有「复制」：api_client 只有
+        // list / replies / add / reply / digg，没有举报、屏蔽、
+        // 不喜欢的接口，所以那几项不放——不放点了没反应的入口。
+        IconButton(
+          key: ValueKey('reader_ideas_more_${comment.id}'),
+          onPressed: _openMoreMenu,
+          padding: EdgeInsets.zero,
+          // 不加 compact 密度：它会再把最小尺寸减 8，变成 24 高。
+          // 不用默认 40 高的 padded 热区，但保留 36x32 的最小
+          // 点按区域，避免按钮小到难以点中。
+          style: IconButton.styleFrom(
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            minimumSize: const Size(36, 32),
+          ),
+          icon: Icon(
+            LucideIcons.ellipsis,
+            size: 18,
+            color: mutedColor,
+            semanticLabel: '更多',
+          ),
+        ),
+      ],
     );
   }
 
@@ -705,35 +1021,37 @@ class _CommentRowState extends State<_CommentRow>
         : comment.paragraphTime();
     final metaStyle = TextStyle(color: mutedColor, fontSize: 12.5, height: 1.3);
     final bodyVisible = !_folded || _bodyExpanded;
+    final compact = widget.hideImages;
+    final showReplyAction =
+        compact && _hasReplies && (_replies == null || _repliesCollapsed);
+    final name = Text(
+      comment.userName.isEmpty ? '读者' : comment.userName,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: _commentNameStyle(compact, textColor, mutedColor),
+    );
     // 官方 `permission_executed_by`：被管理员隐藏的评论只留一行态，不再展示正文。
     // 列表接口不会回「已删除」的评论，所以这里没有对应的已删形态。
     if (comment.hiddenByPermission) {
       return Padding(
         key: ValueKey('reader_ideas_hidden_${comment.id}'),
-        padding: const EdgeInsets.only(bottom: 16),
+        padding: compact ? EdgeInsets.zero : const EdgeInsets.only(bottom: 16),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _IdeaAvatar(
-              url: comment.userAvatar,
-              size: 32,
-              mutedColor: mutedColor,
-            ),
-            const SizedBox(width: 8),
+            if (!widget.hideImages) ...[
+              _IdeaAvatar(
+                url: comment.userAvatar,
+                size: 32,
+                mutedColor: mutedColor,
+              ),
+              const SizedBox(width: 8),
+            ],
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    comment.userName.isEmpty ? '读者' : comment.userName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: mutedColor,
-                      fontSize: 14,
-                      height: 1.3,
-                    ),
-                  ),
+                  name,
                   const SizedBox(height: 6),
                   Text(
                     '已为你隐藏不可见评论',
@@ -746,62 +1064,47 @@ class _CommentRowState extends State<_CommentRow>
         ),
       );
     }
+    final byline = CommentByline(
+      name: name,
+      userId: comment.userId,
+      bookAuthorId: widget.bookAuthorId,
+      trailing: [
+        if (comment.authorLiked)
+          AuthorLikedBadge(
+            key: const ValueKey('reader_author_liked_badge'),
+            mutedColor: mutedColor,
+            minHeight: MediaQuery.textScalerOf(context).scale(14 * 1.3),
+          ),
+        if (compact && bodyVisible && time.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(left: 4),
+            child: Text(time, style: metaStyle),
+          ),
+      ],
+    );
     return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
+      padding: compact ? EdgeInsets.zero : const EdgeInsets.only(bottom: 16),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _IdeaAvatar(
-            url: comment.userAvatar,
-            size: 32,
-            mutedColor: mutedColor,
-          ),
-          const SizedBox(width: 8),
+          if (!widget.hideImages) ...[
+            _IdeaAvatar(
+              url: comment.userAvatar,
+              size: 32,
+              mutedColor: mutedColor,
+            ),
+            const SizedBox(width: 8),
+          ],
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // 胶囊高度锁定为昵称行高，行内居中：胶囊顶底与昵称顶底
-                // 两条直线对齐，胶囊里的文字再在内部居中。
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        comment.userName.isEmpty ? '读者' : comment.userName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: mutedColor,
-                          fontSize: 14,
-                          height: 1.3,
-                        ),
-                      ),
-                    ),
-                    if (widget.byBookAuthor)
-                      Padding(
-                        padding: EdgeInsets.only(left: 5),
-                        child: Text(
-                          '作者',
-                          style: TextStyle(
-                            color: HomePalette.accentOf(context),
-                            fontSize: 11,
-                          ),
-                        ),
-                      ),
-                    if (comment.authorLiked)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 5),
-                        child: AuthorLikedBadge(
-                          key: const ValueKey('reader_author_liked_badge'),
-                          mutedColor: mutedColor,
-                          minHeight: MediaQuery.textScalerOf(
-                            context,
-                          ).scale(14 * 1.3),
-                        ),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 8),
+                if (compact && bodyVisible)
+                  _metadataRow(byline, metaStyle)
+                else ...[
+                  byline,
+                  const SizedBox(height: 8),
+                ],
                 if (!bodyVisible)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 4),
@@ -827,10 +1130,24 @@ class _CommentRowState extends State<_CommentRow>
                   GestureDetector(
                     key: ValueKey('reader_ideas_expand_${comment.id}'),
                     behavior: HitTestBehavior.opaque,
-                    onTap: () => setState(() {
-                      _bodyExpanded = !_bodyExpanded;
-                      if (_folded && !_bodyExpanded) _repliesCollapsed = true;
-                    }),
+                    onTap: () {
+                      setState(() {
+                        _bodyExpanded = !_bodyExpanded;
+                        if (!_folded && comment.id.isNotEmpty) {
+                          if (_bodyExpanded) {
+                            widget.memory?._expandedText.add(comment.id);
+                          } else {
+                            widget.memory?._expandedText.remove(comment.id);
+                          }
+                        }
+                        if (_folded && !_bodyExpanded) {
+                          _revealImages = false;
+                          _revealedReplyKeys.clear();
+                          _repliesCollapsed = true;
+                        }
+                      });
+                      if (_folded && !_bodyExpanded) updateKeepAlive();
+                    },
                     child: Padding(
                       padding: const EdgeInsets.only(top: 3),
                       child: Text(
@@ -839,9 +1156,14 @@ class _CommentRowState extends State<_CommentRow>
                       ),
                     ),
                   ),
-                if (bodyVisible && comment.imageUrls.isNotEmpty) ...[
+                if (bodyVisible &&
+                    comment.imageUrls.isNotEmpty &&
+                    (!compact || _revealImages)) ...[
                   if (comment.text.isNotEmpty) const SizedBox(height: 8),
-                  CommentImages(imageUrls: comment.imageUrls),
+                  CommentImages(
+                    imageUrls: comment.imageUrls,
+                    docked: widget.docked,
+                  ),
                 ],
                 if (bodyVisible && _failed) ...[
                   const SizedBox(height: 2),
@@ -869,105 +1191,61 @@ class _CommentRowState extends State<_CommentRow>
                     ),
                   ),
                 ],
-                if (bodyVisible) const SizedBox(height: 6),
-                // 日期、爱心、更多三点居中对齐：最小行高 20 与爱心图标一致，
-                // 但不写死上限，大字号时整行随文字长高、不裁切。
-                if (bodyVisible)
-                  Row(
+                if (bodyVisible && !compact) ...[
+                  const SizedBox(height: 6),
+                  _metadataRow(Text(time, style: metaStyle), metaStyle),
+                ],
+                // 无图时两项共用一行，放大字体时自然换行。收起入口留在回复末尾。
+                if (bodyVisible &&
+                    compact &&
+                    (comment.imageUrls.isNotEmpty || showReplyAction))
+                  Wrap(
+                    spacing: 20,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      Expanded(
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 20),
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            child: Wrap(
-                              spacing: 12,
-                              runSpacing: 4,
-                              children: [
-                                if (time.isNotEmpty)
-                                  Text(time, style: metaStyle),
-                              ],
-                            ),
+                      if (comment.imageUrls.isNotEmpty)
+                        _CommentImageToggle(
+                          key: ValueKey(
+                            'reader_ideas_${_revealImages ? 'revealed' : 'hidden'}_images_${comment.id}',
                           ),
+                          count: comment.imageUrls.length,
+                          revealed: _revealImages,
+                          color: widget.mentionColor,
+                          onTap: () {
+                            setState(() => _revealImages = !_revealImages);
+                            updateKeepAlive();
+                          },
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      // The backend exposes counts but no reaction writes. Keep
-                      // this a read-only indicator, without a fake tap handler.
-                      // 不喜欢不做装饰画：「不喜欢」是官方更多菜单里的可执行项
-                      // （`IParaCommentExposeDislikeReason`），画在这里只能是个死控件。
-                      Semantics(
-                        label: '${comment.diggCount}人点赞',
-                        excludeSemantics: true,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              LucideIcons.heart,
-                              size: 20,
-                              color: mutedColor,
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              comment.diggCount > 0
-                                  ? formatCount(comment.diggCount)
-                                  : '点赞',
-                              style: metaStyle,
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      // 官方更多菜单里能用的只有「复制」：api_client 只有
-                      // list / replies / add / reply / digg，没有举报、屏蔽、
-                      // 不喜欢的接口，所以那几项不放——不放点了没反应的入口。
-                      IconButton(
-                        key: ValueKey('reader_ideas_more_${comment.id}'),
-                        onPressed: _openMoreMenu,
-                        padding: EdgeInsets.zero,
-                        // 不加 compact 密度：它会再把最小尺寸减 8，变成 24 高。
-                        // 不用默认 40 高的 padded 热区，但保留 36x32 的最小
-                        // 点按区域，避免按钮小到难以点中。
-                        style: IconButton.styleFrom(
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          minimumSize: const Size(36, 32),
-                        ),
-                        icon: Icon(
-                          LucideIcons.ellipsis,
-                          size: 18,
-                          color: mutedColor,
-                          semanticLabel: '更多',
-                        ),
-                      ),
+                      if (showReplyAction) _replyCounter(metaStyle),
                     ],
                   ),
-                // 楼层自己的日期/点赞/更多留在正文下面，回复列表接在它们
-                // 之后——官方展开回复时也不会把这条 meta 行挤到最底部。
+                // 回复始终跟在主评论和配图之后。
                 if (_replies case final CommentReplyPage loaded
                     when bodyVisible && !_repliesCollapsed) ...[
                   const SizedBox(height: 8),
                   _ReplyList(
                     key: ValueKey('reader_reply_list_${comment.id}'),
                     page: loaded,
-                    commentAuthor: comment.userName,
-                    commentAuthorId: comment.userId,
+                    comment: comment,
+                    bookAuthorId: widget.bookAuthorId,
                     textColor: textColor,
                     mutedColor: mutedColor,
                     mentionColor: widget.mentionColor,
+                    hideImages: widget.hideImages,
+                    docked: widget.docked,
+                    revealedReplyKeys: _revealedReplyKeys,
+                    onToggleReplyImages: (replyKey) {
+                      setState(() {
+                        if (!_revealedReplyKeys.remove(replyKey)) {
+                          _revealedReplyKeys.add(replyKey);
+                        }
+                      });
+                      updateKeepAlive();
+                    },
                   ),
-                  if (loaded.hasMore && widget.pagedReplyLoader != null)
-                    TextButton(
-                      key: ValueKey('reader_reply_more_${comment.id}'),
-                      onPressed: _loading ? null : _loadReplies,
-                      child: Text(_loading ? '加载中' : '继续展开', style: metaStyle),
-                    ),
-                  if (loaded.hasMore && widget.pagedReplyLoader == null)
-                    Text('仅显示部分回复', style: metaStyle),
                 ],
-                if (bodyVisible && _hasReplies) ...[
-                  const SizedBox(height: 4),
-                  _replyCounter(metaStyle),
-                ],
+                if (bodyVisible && _hasReplies && !showReplyAction)
+                  _replyFooter(metaStyle),
               ],
             ),
           ),
@@ -980,17 +1258,19 @@ class _CommentRowState extends State<_CommentRow>
   Future<void> _openMoreMenu() async {
     final action = await showModalBottomSheet<String>(
       context: context,
-      builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              key: const Key('reader_ideas_more_copy'),
-              leading: const Icon(LucideIcons.copy, size: 20),
-              title: const Text('复制'),
-              onTap: () => Navigator.pop(sheetContext, 'copy'),
-            ),
-          ],
+      builder: (sheetContext) => RawSystemInsets(
+        child: SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                key: const Key('reader_ideas_more_copy'),
+                leading: const Icon(LucideIcons.copy, size: 20),
+                title: const Text('复制'),
+                onTap: () => Navigator.pop(sheetContext, 'copy'),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1006,133 +1286,260 @@ class _CommentRowState extends State<_CommentRow>
 /// Read-only reply list under an expanded paragraph comment.
 class _ReplyList extends StatelessWidget {
   final CommentReplyPage page;
-  final String commentAuthor;
-  final String commentAuthorId;
+  final BookComment comment;
+  final String bookAuthorId;
   final Color textColor;
   final Color mutedColor;
   final Color mentionColor;
+  final bool hideImages;
+  final bool docked;
+  final Set<String> revealedReplyKeys;
+  final ValueChanged<String> onToggleReplyImages;
 
   const _ReplyList({
     super.key,
     required this.page,
-    required this.commentAuthor,
-    required this.commentAuthorId,
+    required this.comment,
+    required this.bookAuthorId,
     required this.textColor,
     required this.mutedColor,
     required this.mentionColor,
+    required this.hideImages,
+    required this.docked,
+    required this.revealedReplyKeys,
+    required this.onToggleReplyImages,
   });
 
   @override
   Widget build(BuildContext context) {
     if (page.isEmpty) return const SizedBox.shrink();
-    return Column(
+    final ownerId = page.threadOwnerId(comment);
+    final list = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // 间距统一交给这里：回复之间 10，列表自身不带内边距，
-        // 这样上下与日期/正文的空隙可以精确对齐。
+        // 回复间距统一在这里处理。
         for (var i = 0; i < page.replies.length; i++) ...[
           if (i > 0) const SizedBox(height: 10),
-          _ReplyTile(
-            reply: page.replies[i],
-            targetLabel: page.replies[i].replyTargetLabel(
-              commentAuthor,
-              commentAuthorId: commentAuthorId,
-              loadedReplies: page.replies,
-            ),
-            textColor: textColor,
-            mutedColor: mutedColor,
-            mentionColor: mentionColor,
+          Builder(
+            builder: (context) {
+              final reply = page.replies[i];
+              final replyKey = reply.id.isNotEmpty ? reply.id : 'idx_$i';
+              return _ReplyTile(
+                reply: reply,
+                bookAuthorId: bookAuthorId,
+                isThreadOwner:
+                    ownerId != null &&
+                    sameCommentAccount(reply.userId, ownerId),
+                replyKey: replyKey,
+                targetLabel: reply.replyTargetLabel(
+                  comment.userName,
+                  commentAuthorId: comment.userId,
+                  loadedReplies: page.replies,
+                ),
+                textColor: textColor,
+                mutedColor: mutedColor,
+                mentionColor: mentionColor,
+                hideImages: hideImages,
+                docked: docked,
+                imagesRevealed: revealedReplyKeys.contains(replyKey),
+                onToggleImages: () => onToggleReplyImages(replyKey),
+              );
+            },
           ),
         ],
       ],
+    );
+    if (!hideImages) return list;
+    return Container(
+      padding: const EdgeInsets.only(left: 12),
+      decoration: BoxDecoration(
+        border: Border(
+          left: BorderSide(width: 2, color: textColor.withValues(alpha: .16)),
+        ),
+      ),
+      child: list,
     );
   }
 }
 
 class _ReplyTile extends StatelessWidget {
   final CommentReply reply;
+  final String bookAuthorId;
+  final bool isThreadOwner;
+  final String replyKey;
   final String targetLabel;
   final Color textColor;
   final Color mutedColor;
   final Color mentionColor;
+  final bool hideImages;
+  final bool docked;
+  final bool imagesRevealed;
+  final VoidCallback onToggleImages;
 
   const _ReplyTile({
     required this.reply,
+    required this.bookAuthorId,
+    required this.isThreadOwner,
+    required this.replyKey,
     required this.targetLabel,
     required this.textColor,
     required this.mutedColor,
     required this.mentionColor,
+    required this.hideImages,
+    required this.docked,
+    required this.imagesRevealed,
+    required this.onToggleImages,
   });
 
   @override
   Widget build(BuildContext context) {
     final time = reply.relativeTime();
     final name = reply.userName.isEmpty ? '读者' : reply.userName;
+    final imageToggle = hideImages && reply.imageUrls.isNotEmpty
+        ? _CommentImageToggle(
+            key: ValueKey(
+              'reader_reply_${imagesRevealed ? 'revealed' : 'hidden'}_images_$replyKey',
+            ),
+            count: reply.imageUrls.length,
+            revealed: imagesRevealed,
+            color: mentionColor,
+            onTap: onToggleImages,
+          )
+        : null;
+    final body = Text.rich(
+      TextSpan(
+        style: TextStyle(color: textColor, fontSize: 16, height: 1.5),
+        children: [
+          TextSpan(
+            text: reply.text.isEmpty ? targetLabel : '$targetLabel：',
+            style: TextStyle(color: mentionColor),
+          ),
+          if (reply.text.isNotEmpty)
+            ...commentEmojiSpans(
+              reply.text,
+              fontSize: 16,
+              mentionColor: mentionColor,
+            ),
+        ],
+      ),
+    );
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _IdeaAvatar(
-          key: ValueKey('reader_reply_avatar_${reply.id}'),
-          url: reply.userAvatar,
-          size: 32,
-          mutedColor: mutedColor,
-        ),
-        const SizedBox(width: 8),
+        if (!hideImages) ...[
+          _IdeaAvatar(
+            key: ValueKey('reader_reply_avatar_${reply.id}'),
+            url: reply.userAvatar,
+            size: 32,
+            mutedColor: mutedColor,
+          ),
+          const SizedBox(width: 8),
+        ],
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // 昵称行与层主同一套排版：14 号灰字、行高 1.3，时间跟在
-              // 昵称后面用层主日期的样式，不再挤进正文段落里。
-              Row(
-                children: [
-                  Flexible(
-                    child: Text(
-                      name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: mutedColor,
-                        fontSize: 14,
-                        height: 1.3,
-                      ),
-                    ),
-                  ),
-                  if (time.isNotEmpty) ...[
-                    const SizedBox(width: 6),
+              // 昵称与主评论同一套排版，时间跟在昵称后面。
+              CommentByline(
+                name: Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: _commentNameStyle(hideImages, textColor, mutedColor),
+                ),
+                userId: reply.userId,
+                bookAuthorId: bookAuthorId,
+                isThreadOwner: isThreadOwner,
+                trailing: [
+                  if (time.isNotEmpty)
                     Text(
                       time,
                       style: TextStyle(color: mutedColor, fontSize: 12.5),
                     ),
-                  ],
                 ],
               ),
               const SizedBox(height: 4),
-              Text.rich(
-                TextSpan(
-                  style: TextStyle(color: textColor, fontSize: 16, height: 1.5),
-                  children: [
-                    TextSpan(
-                      text: reply.text.isEmpty ? targetLabel : '$targetLabel：',
-                      style: TextStyle(color: mentionColor),
-                    ),
-                    if (reply.text.isNotEmpty)
-                      ...commentEmojiSpans(
-                        reply.text,
-                        fontSize: 16,
-                        mentionColor: mentionColor,
-                      ),
-                  ],
-                ),
-              ),
-              if (reply.imageUrls.isNotEmpty) ...[
-                const SizedBox(height: 6),
-                CommentImages(imageUrls: reply.imageUrls),
+              // 纯图回复的入口紧跟回复对象，用 Wrap 避免行内组件重复缩放文字。
+              if (imageToggle != null && !imagesRevealed && reply.text.isEmpty)
+                Wrap(
+                  spacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [body, imageToggle],
+                )
+              else ...[
+                body,
+                if (reply.imageUrls.isNotEmpty &&
+                    (!hideImages || imagesRevealed)) ...[
+                  const SizedBox(height: 6),
+                  CommentImages(imageUrls: reply.imageUrls, docked: docked),
+                ],
+                ?imageToggle,
               ],
             ],
           ),
         ),
       ],
+    );
+  }
+}
+
+TextStyle _commentNameStyle(bool compact, Color textColor, Color mutedColor) =>
+    TextStyle(
+      color: compact ? Color.lerp(mutedColor, textColor, .55) : mutedColor,
+      fontWeight: compact ? FontWeight.w600 : null,
+      fontSize: 14,
+      height: 1.3,
+    );
+
+/// 只显示本地图标和数量，点开后才构建该条的 CommentImages。
+class _CommentImageToggle extends StatelessWidget {
+  const _CommentImageToggle({
+    super.key,
+    required this.count,
+    required this.revealed,
+    required this.color,
+    required this.onTap,
+  });
+
+  final int count;
+  final bool revealed;
+  final Color color;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = switch (count) {
+      _ when revealed => '收起图片',
+      1 => '查看图片',
+      _ => '查看 $count 张图片',
+    };
+    return Semantics(
+      button: true,
+      expanded: revealed,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 36),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                revealed ? LucideIcons.image_off : LucideIcons.image,
+                size: 15,
+                color: color,
+              ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  label,
+                  style: TextStyle(color: color, fontSize: 12.5, height: 1.3),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -1195,9 +1602,10 @@ class _IdeaAvatar extends StatelessWidget {
 /// `FakeReaderLoadingFragment`），不是一个居中的转圈：形状对得上，加载完成
 /// 时列表不会整块跳动。
 class _CommentSkeleton extends StatelessWidget {
-  const _CommentSkeleton({required this.mutedColor});
+  const _CommentSkeleton({required this.mutedColor, this.hideImages = false});
 
   final Color mutedColor;
+  final bool hideImages;
 
   @override
   Widget build(BuildContext context) {
@@ -1221,12 +1629,17 @@ class _CommentSkeleton extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 32,
-                  height: 32,
-                  decoration: BoxDecoration(color: bar, shape: BoxShape.circle),
-                ),
-                const SizedBox(width: 8),
+                if (!hideImages) ...[
+                  Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: bar,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,

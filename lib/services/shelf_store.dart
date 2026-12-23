@@ -4,6 +4,7 @@ import 'package:hive_ce/hive.dart';
 import '../models/media_item.dart';
 import '../models/shelf_identity.dart';
 import '../models/shuqi_book.dart';
+import 'cover_url_expiry.dart';
 
 /// One 加入书架 record.
 class ShelfRecord {
@@ -529,11 +530,19 @@ class ShelfStore {
   /// Backfills missing title/cover/author on an existing shelf record (for
   /// example, books imported without detail metadata) without overwriting
   /// user-edited fields or already-populated real values.
+  ///
+  /// For `cover`, an expired/expiring signed CDN URL (`x-expires`) is refreshed
+  /// automatically; when [refreshCover] is `true` (fresh metadata from detail
+  /// or update probes), a non-user-edited remote cover is also updated when the
+  /// upstream asset URL changes.
   Future<bool> backfillMetadata(
     MediaItem item, {
     String? title,
     String? cover,
     String? author,
+    String? ep,
+    bool refreshCover = false,
+    DateTime? now,
   }) async {
     final box = _openBox;
     if (box == null) return false;
@@ -557,8 +566,21 @@ class ShelfStore {
     }
 
     maybeFill('title', title);
-    maybeFill('cover', cover);
+    if (!edited.contains('cover')) {
+      final incomingCover = cover?.trim() ?? '';
+      final currentCover = next['cover']?.toString().trim() ?? '';
+      if (shouldReplaceShelfCover(
+        currentCover,
+        incomingCover,
+        allowReplaceValid: refreshCover,
+        now: now,
+      )) {
+        next['cover'] = incomingCover;
+        changed = true;
+      }
+    }
     maybeFill('author', author);
+    maybeFill('ep', ep);
     if (!changed) return false;
     await box.put(key, next);
     _revision.value++;

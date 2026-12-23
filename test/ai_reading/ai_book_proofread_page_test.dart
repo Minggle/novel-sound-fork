@@ -9,6 +9,7 @@ import 'package:fqapp/pages/ai_reading/settings/ai_book_proofread_page.dart';
 import 'package:fqapp/services/ai_reading/ai_book_proofread.dart';
 import 'package:fqapp/services/ai_reading/ai_chapter_snapshot.dart';
 import 'package:fqapp/services/ai_reading/ai_coordinator.dart';
+import 'package:fqapp/services/ai_reading/ai_reader_comments.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 
 Chapter _chapter(String id) =>
@@ -36,10 +37,17 @@ AiTaskResult _result({
 }
 
 class _Call {
-  _Call({required this.chapterId, required this.confirmedOverBudget});
+  _Call({
+    required this.chapterId,
+    required this.confirmedOverBudget,
+    required this.commentsLoader,
+  });
 
   final String chapterId;
   final bool confirmedOverBudget;
+  final Future<List<AiReaderComment>> Function() commentsLoader;
+
+  Future<List<AiReaderComment>> loadComments() => commentsLoader();
 }
 
 class _FakeRequester {
@@ -55,10 +63,13 @@ class _FakeRequester {
     required ChapterContent content,
     required String? chapterVersion,
     required bool confirmedOverBudget,
+    required Future<List<AiReaderComment>> Function() commentsLoader,
+    Future<void>? cancelTrigger,
   }) {
     final entry = _Call(
       chapterId: chapterId,
       confirmedOverBudget: confirmedOverBudget,
+      commentsLoader: commentsLoader,
     );
     calls.add(entry);
     return handler(entry);
@@ -99,6 +110,9 @@ void main() {
       chapters: list,
       loader: loader ?? (chapter) async => '正文 ${chapter.itemId}',
       requester: requester.call,
+      commentLoader:
+          ({required bookId, required chapter, required content}) async =>
+              const [],
       gateBlocked: gateBlocked ?? () => null,
     );
     await tester.pumpWidget(
@@ -600,6 +614,9 @@ void main() {
       chapters: chapters,
       loader: (chapter) async => '正文 ${chapter.itemId}',
       requester: requester.call,
+      commentLoader:
+          ({required bookId, required chapter, required content}) async =>
+              const [],
       gateBlocked: () => null,
     );
     await tester.pumpWidget(

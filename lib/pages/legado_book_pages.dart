@@ -12,6 +12,7 @@ import '../services/legado_webview_client.dart';
 import '../services/aggregated_novel_search.dart';
 import '../services/plugin_media_router.dart';
 import '../services/shelf_store.dart';
+import '../widgets/book_export_dialog.dart';
 import '../widgets/book_source_switcher.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/home/home_shelf.dart';
@@ -966,10 +967,14 @@ class LegadoBookDetailPage extends StatefulWidget {
     super.key,
     required this.source,
     required this.book,
+    this.autoOpenReader = false,
+    this.service,
   });
 
   final LegadoBookSource source;
   final LegadoBookItem book;
+  final bool autoOpenReader;
+  final LegadoBookService? service;
 
   @override
   State<LegadoBookDetailPage> createState() => _LegadoBookDetailPageState();
@@ -980,6 +985,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   List<LegadoChapterItem> _chapters = const [];
   bool _loading = true;
   bool _inShelf = false;
+  bool _openingExport = false;
   String? _error;
 
   @override
@@ -996,12 +1002,21 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       _error = null;
     });
     try {
-      final info = await LegadoBookService.instance.bookInfo(
-        widget.source,
-        _book,
-      );
-      final ch = await LegadoBookService.instance.toc(widget.source, info);
-      await LegadoReaderBridge.rememberBook(widget.source, info);
+      final service = widget.service ?? LegadoBookService.instance;
+      final info = await service.bookInfo(widget.source, _book);
+      final ch = await service.toc(widget.source, info);
+      if (!mounted) return;
+      if (widget.autoOpenReader && ch.isNotEmpty) {
+        await LegadoReaderBridge.openInMainReader(
+          context,
+          source: widget.source,
+          book: info,
+          chapters: ch,
+          resume: true,
+        );
+      } else {
+        await LegadoReaderBridge.rememberBook(widget.source, info);
+      }
       if (!mounted) return;
       setState(() {
         _book = info;
@@ -1112,6 +1127,51 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                             ),
                             label: Text(_inShelf ? '已在书架' : '加入书架'),
                           ),
+                          if (_chapters.isNotEmpty)
+                            OutlinedButton.icon(
+                              key: const Key('detail_action_export'),
+                              onPressed: _openingExport
+                                  ? null
+                                  : () async {
+                                      setState(() => _openingExport = true);
+                                      try {
+                                        await LegadoReaderBridge.rememberBook(
+                                          widget.source,
+                                          _book,
+                                        );
+                                        if (!context.mounted) return;
+                                        await showBookExportFlow(
+                                          context,
+                                          item:
+                                              LegadoReaderBridge.toShelfMediaItem(
+                                                widget.source,
+                                                _book,
+                                              ),
+                                          authorOverride: _book.author,
+                                          coverOverride: _book.coverUrl,
+                                          initialChapters: [
+                                            for (final ch in _chapters)
+                                              Chapter(
+                                                itemId: ch.chapterId,
+                                                title: ch.title,
+                                                volumeName: '',
+                                              ),
+                                          ],
+                                        );
+                                      } finally {
+                                        if (mounted) {
+                                          setState(
+                                            () => _openingExport = false,
+                                          );
+                                        }
+                                      }
+                                    },
+                              icon: const Icon(
+                                LucideIcons.hard_drive_download,
+                                size: 16,
+                              ),
+                              label: const Text('导出'),
+                            ),
                         ],
                       ),
                     ],

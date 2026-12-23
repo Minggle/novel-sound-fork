@@ -477,6 +477,11 @@ jobs:
 
   release:
     needs: [runs, ios]
+    # Serialize preview recreation with the short post-review ZIP upload.
+    concurrency: release-assets-${{ inputs.tag || 'preview' }}
+    outputs:
+      new_windows_sha256: ${{ steps.preview.outputs.new_windows_sha256 }}
+      base_version: ${{ steps.assemble.outputs.base_version }}
     # A failed or skipped (reused) optional iOS job must not skip assembly of
     # the three required platforms, for either preview or formal releases.
     if: always() && !cancelled() && needs.runs.result == 'success' && needs.runs.outputs.ready == 'true'
@@ -983,6 +988,7 @@ jobs:
           ls -la out
 
       - name: Publish the rolling preview release
+        id: preview
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag == '')
         env:
           IOS_AVAILABLE: ${{ steps.ios_status.outputs.available }}
@@ -1068,7 +1074,16 @@ jobs:
           git push -f origin "refs/tags/$RELEASE_TAG"
           # Recreate the release each refresh so its published date is the
           # refresh time, not the first creation time. The tag is kept.
+          # Optional assets stay outside out/ and the required inventory.
+          reuse=""
           if gh release view "$RELEASE_TAG" --json id >/dev/null 2>&1; then
+            if [ "$GITHUB_REPOSITORY" = ch6vip/novel-sound ]; then
+              if ! reuse=$(mktemp -d) || ! timeout 120s pwsh -NoProfile -File windows/portable/preview_reuse.ps1 \
+                  save "$base_version" "$reuse"; then
+                echo "::warning::Skipping Windows portable preview reuse (verification failed)."
+                reuse=""
+              fi
+            fi
             gh release delete "$RELEASE_TAG" --yes
           fi
           gh release create "$RELEASE_TAG" out/* \
@@ -1105,6 +1120,13 @@ jobs:
             --notes-file notes.md \
             --prerelease
           echo "Preview refreshed at $SHA."
+          if [ -n "$reuse" ] && [ -f "$reuse/verified.json" ]; then
+            timeout 120s pwsh -NoProfile -File windows/portable/preview_reuse.ps1 \
+              restore "$base_version" "$reuse" \
+              || echo "::warning::Optional portable upload incomplete. Check preview before manually packing."
+          elif [ -n "$reuse" ] && [ -f "$reuse/new-windows.sha256" ]; then
+            echo "new_windows_sha256=$(cat "$reuse/new-windows.sha256")" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish the manually selected formal release
         if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
@@ -1148,3 +1170,33 @@ jobs:
               print(f"Verified formal release asset: {name} ({size} bytes)")
           print(f"Formal release inventory matches out/: {len(actual)} assets", flush=True)
           PY
+
+  request-preview-pack:
+    needs: [runs, release]
+    if: >-
+      !cancelled() && needs.release.result == 'success' &&
+      github.repository == 'ch6vip/novel-sound' && github.ref == 'refs/heads/master' &&
+      inputs.tag == '' && needs.release.outputs.new_windows_sha256 != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    # Only this job can dispatch. It cannot publish or access the signing environment.
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: windows/portable/preview_pack.ps1
+          sparse-checkout-cone-mode: false
+      - name: Request manual review of the new Windows preview build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.base_version }}
+          WINDOWS_RUN_ID: ${{ needs.runs.outputs.windows_id }}
+          WINDOWS_SHA: ${{ needs.runs.outputs.windows_sha }}
+          PREVIEW_NORMAL_SHA256: ${{ needs.release.outputs.new_windows_sha256 }}
+        run: ./windows/portable/preview_pack.ps1 request

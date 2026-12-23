@@ -214,8 +214,11 @@ class _CategoryPageState extends State<CategoryPage> {
   void _onScroll() {
     if (_programmaticScroll) return;
     var selected = 0;
-    for (var i = 0; i < _sections.length; i++) {
-      if (_sectionOffset(i) <= _scroll.offset + 1) selected = i;
+    var offset = 0.0;
+    final target = _scroll.offset + 1;
+    for (var i = 0; i < _sections.length && offset <= target; i++) {
+      selected = i;
+      offset += _sectionHeight(i);
     }
     if (selected != _selected) setState(() => _selected = selected);
   }

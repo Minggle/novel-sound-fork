@@ -13,6 +13,8 @@ extension _ReaderPagePreferences on _ReaderPageState {
   bool get _ownsDesktopShell =>
       isWindowsDesktop &&
       mounted &&
+      !_poppingRoute &&
+      !_leavingForChildRoute &&
       _chapters.isNotEmpty &&
       (_routeCurrent || _ideasSheetOpen || _readerPanelOpen);
 
@@ -159,7 +161,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
     _clearLocationHighlight();
     _takeOverListening();
     _pauseAutoTurn();
-    unawaited(_turnPage(direction));
+    unawaited(_turnPage(direction, fromKey: true));
   }
 
   /// 根据当前状态同步原生是否拦截音量键：当阅读页是当前路由、未显示控制栏、
@@ -189,10 +191,37 @@ extension _ReaderPagePreferences on _ReaderPageState {
     );
   }
 
+  void _releaseReaderPanelIfCurrent() {
+    if (!mounted || !_readerPanelOpen) return;
+    if (_routeCurrent) {
+      _readerPanelOpen = false;
+      _syncDesktopShell();
+      _syncSystemBars();
+    }
+  }
+
+  void _releaseSystemBarsForChildRoute() {
+    _readerPanelOpen = false;
+    _leavingForChildRoute = true;
+    _syncDesktopShell();
+    _syncSystemBars();
+  }
+
+  void _finishChildRouteNavigation() {
+    if (!mounted || !_leavingForChildRoute) return;
+    if (_routeCurrent) {
+      _leavingForChildRoute = false;
+      _syncDesktopShell();
+      _syncSystemBars();
+    }
+  }
+
   void _syncSystemBars({bool force = false}) {
     if (!_preferencesReady) return;
     final request = (
       enabled:
+          !_poppingRoute &&
+          !_leavingForChildRoute &&
           _deviceActive &&
           (_routeCurrent || _ideasSheetOpen || _readerPanelOpen) &&
           _chapters.isNotEmpty,
@@ -368,7 +397,12 @@ extension _ReaderPagePreferences on _ReaderPageState {
     }
   }
 
-  void _showMessage(String message) {
+  void _dismissPageBoundaryNotice() {
+    if (_pageBoundaryNotice) _dismissReaderNotice();
+  }
+
+  void _showMessage(String message, {bool pageBoundary = false}) {
+    _pageBoundaryNotice = pageBoundary;
     // Only the solid panel spans the viewport. The enclosing controls Column
     // also contains the right-hand listen/video buttons and their empty space.
     final classic = AppUiScope.isClassic(context);
@@ -386,6 +420,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
         _setState(() {
           _readerToastMessage = null;
           _readerNoticeClassic = null;
+          _pageBoundaryNotice = false;
         });
       });
       return;
@@ -422,6 +457,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
         if (identical(_readerNotice, notice)) {
           _readerNotice = null;
           _readerNoticeClassic = null;
+          _pageBoundaryNotice = false;
         }
       }),
     );
@@ -438,6 +474,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
     _readerToastImmediateDismiss = true;
     _readerToastMessage = null;
     _readerNoticeClassic = null;
+    _pageBoundaryNotice = false;
     if (hadToast && mounted) {
       // didChangeDependencies is also a caller. Its own rebuild already
       // schedules this element; setState here only marks the changed overlay.
@@ -466,6 +503,10 @@ extension _ReaderPagePreferences on _ReaderPageState {
   }
 
   void _toggleControls() {
+    if (_desktopImmersive) {
+      _showDesktopExitHint();
+      return;
+    }
     if (_autoRead.isActive && !_controlsVisible) {
       unawaited(_showAutoReadSheet());
       return;
@@ -626,15 +667,17 @@ extension _ReaderPagePreferences on _ReaderPageState {
 
   Future<void> _showTextReplacement() async {
     _pauseAutoTurn();
-    _readerPanelOpen = false;
-    _syncDesktopShell();
-    _syncSystemBars();
-    await Navigator.push<void>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => TextReplacementPage(store: _replacementStore),
-      ),
-    );
+    _releaseSystemBarsForChildRoute();
+    try {
+      await Navigator.push<void>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => TextReplacementPage(store: _replacementStore),
+        ),
+      );
+    } finally {
+      _finishChildRouteNavigation();
+    }
   }
 
   Future<void> _showAppearanceSettings({
@@ -697,6 +740,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
     } finally {
       if (mounted) {
         _setSettingsPreview(false);
+        _releaseReaderPanelIfCurrent();
         // didChangeDependencies releases panel ownership after reverse motion.
         _maybeEinkRefresh();
         await _savePreferences();
@@ -727,7 +771,10 @@ extension _ReaderPagePreferences on _ReaderPageState {
         return;
       }
       _settingsPreviewSourceOffset = null;
-      _captureScrollProgress(updateTextOffset: true);
+      // A cached layout may already be installed while the scroll controller
+      // still holds pixels from the previous font size. Keep the text anchor
+      // from the preview and let the pending restore save it after the jump.
+      if (!_progressReady || _layoutInTransition) return;
       unawaited(_persistProgress());
     });
     WidgetsBinding.instance.ensureVisualUpdate();
@@ -782,19 +829,21 @@ extension _ReaderPagePreferences on _ReaderPageState {
         shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
         ),
-        builder: (context) => ChapterCacheSheet(
-          book: _cachedBook,
-          readingOrder: _chapters,
-          currentIndex: _index,
-          cache: _diskCache,
-          loader: _fetchChapter,
-          onContentAvailable: _onChapterContentAvailable,
-          shell: ChapterCacheShell.reader,
-          readerPreset: preset,
+        builder: (context) => RawSystemInsets(
+          child: ChapterCacheSheet(
+            book: _cachedBook,
+            readingOrder: _chapters,
+            currentIndex: _index,
+            cache: _diskCache,
+            loader: _fetchChapter,
+            onContentAvailable: _onChapterContentAvailable,
+            shell: ChapterCacheShell.reader,
+            readerPreset: preset,
+          ),
         ),
       );
     } finally {
-      _readerPanelOpen = false;
+      _releaseReaderPanelIfCurrent();
       _tocCachedIdsFuture = null;
       if (mounted) _setState(() {});
     }

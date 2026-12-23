@@ -81,6 +81,7 @@ extension _ReaderToc on _ReaderPageState {
       AiReadingController.instance.cancelPrefetch();
       _closeSelectionBar(clearSelection: true);
       _setState(() {
+        if (matched < 0) _desktopComments = null;
         _chapters = chapters;
         _index = next;
         // Joined scroll caches use numeric indices; recreate them after remapping.
@@ -180,6 +181,7 @@ extension _ReaderToc on _ReaderPageState {
     aiController: AiReadingController.instance,
     preset: _effectivePreset,
     embedded: embedded,
+    dockPin: embedded ? _desktopPin(directory: true) : null,
     reverseToc: ReaderChapterOrder.instance.isReversed(widget.bookId),
     onReverseToc: (value) =>
         ReaderChapterOrder.instance.setReversed(widget.bookId, value),
@@ -252,6 +254,8 @@ extension _ReaderToc on _ReaderPageState {
       _setState(() {
         _sourceChapters = res.book.chapters;
         _chapters = ordered;
+        _desktopComments = null;
+        _resetDesktopNavigation();
         _index = nextIndex;
         _setControlsVisible(false);
       });
@@ -290,7 +294,9 @@ extension _ReaderToc on _ReaderPageState {
         FocusManager.instance.primaryFocus?.unfocus();
         _desktopFocusNode.requestFocus();
       }
+      final origin = _desktopAnchor();
       await _jumpToChapter(index);
+      if (mounted && _chapter.itemId == id) _recordDesktopJump(origin);
     }
   }
 
@@ -303,31 +309,37 @@ extension _ReaderToc on _ReaderPageState {
     );
   }
 
-  Future<Object?> _selectBookUnderline(BuildContext routeContext) async {
+  Future<Object?> _selectBookUnderline(
+    BuildContext routeContext, {
+    bool rawInsets = false,
+  }) async {
     final selected = await Navigator.of(routeContext).push<Object>(
       MaterialPageRoute(
-        builder: (notesContext) => Theme(
-          data: _effectivePreset.theme(Theme.of(notesContext)),
-          child: Scaffold(
-            appBar: AppBar(title: const Text('全书划线')),
-            body: SafeArea(
-              child: ReaderBookNotes(
-                bookId: widget.bookId,
-                chapters: _chapters,
-                preset: _effectivePreset,
-                bookmarkStore: _bookmarkStore,
-                underlineStore:
-                    widget.underlineStore ?? ReaderUnderlineStore.instance,
-                title: widget.title,
-                author: _shelfEntry.author,
-                underlinesOnly: true,
-                onBookmark: (mark) => Navigator.pop(notesContext, mark),
-                onUnderline: (mark) => Navigator.pop(notesContext, mark),
-                onRangeUnderline: (mark) => Navigator.pop(notesContext, mark),
+        builder: (notesContext) {
+          final page = Theme(
+            data: _effectivePreset.theme(Theme.of(notesContext)),
+            child: Scaffold(
+              appBar: AppBar(title: const Text('全书划线')),
+              body: SafeArea(
+                child: ReaderBookNotes(
+                  bookId: widget.bookId,
+                  chapters: _chapters,
+                  preset: _effectivePreset,
+                  bookmarkStore: _bookmarkStore,
+                  underlineStore:
+                      widget.underlineStore ?? ReaderUnderlineStore.instance,
+                  title: widget.title,
+                  author: _shelfEntry.author,
+                  underlinesOnly: true,
+                  onBookmark: (mark) => Navigator.pop(notesContext, mark),
+                  onUnderline: (mark) => Navigator.pop(notesContext, mark),
+                  onRangeUnderline: (mark) => Navigator.pop(notesContext, mark),
+                ),
               ),
             ),
-          ),
-        ),
+          );
+          return rawInsets ? RawSystemInsets(child: page) : page;
+        },
       ),
     );
     if (mounted && !_loading) unawaited(_loadUnderlines());
@@ -335,7 +347,13 @@ extension _ReaderToc on _ReaderPageState {
   }
 
   Future<void> _openBookUnderlines() async {
-    final selected = await _selectBookUnderline(context);
+    _releaseSystemBarsForChildRoute();
+    final Object? selected;
+    try {
+      selected = await _selectBookUnderline(context);
+    } finally {
+      _finishChildRouteNavigation();
+    }
     if (mounted) await _openTocUnderline(selected);
   }
 
@@ -420,7 +438,6 @@ extension _ReaderToc on _ReaderPageState {
 
   Future<void> _showDirectory() async {
     _pauseAutoTurn();
-    _readerPanelOpen = true;
     _setControlsVisible(false);
     Set<String> cachedIds = {};
     try {
@@ -438,26 +455,36 @@ extension _ReaderToc on _ReaderPageState {
       }
     } catch (_) {}
     if (!mounted) return;
-    final selected = await Navigator.of(context).push<Object>(
-      MaterialPageRoute(
-        builder: (routeContext) => _tocContent(
-          embedded: false,
-          cachedIds: cachedIds,
-          statuses: statuses,
-          onChapter: (id) => Navigator.pop(routeContext, id),
-          onEpubNavigation: (entry) => Navigator.pop(routeContext, entry),
-          onBookmark: (mark) => Navigator.pop(routeContext, mark),
-          onUnderlines: () async {
-            final mark = await _selectBookUnderline(routeContext);
-            if (routeContext.mounted && mark != null) {
-              Navigator.pop(routeContext, mark);
-            }
-          },
-          onClose: () => Navigator.pop(routeContext),
+    _readerPanelOpen = true;
+    final Object? selected;
+    try {
+      selected = await Navigator.of(context).push<Object>(
+        MaterialPageRoute(
+          builder: (routeContext) => RawSystemInsets(
+            child: _tocContent(
+              embedded: false,
+              cachedIds: cachedIds,
+              statuses: statuses,
+              onChapter: (id) => Navigator.pop(routeContext, id),
+              onEpubNavigation: (entry) => Navigator.pop(routeContext, entry),
+              onBookmark: (mark) => Navigator.pop(routeContext, mark),
+              onUnderlines: () async {
+                final mark = await _selectBookUnderline(
+                  routeContext,
+                  rawInsets: true,
+                );
+                if (routeContext.mounted && mark != null) {
+                  Navigator.pop(routeContext, mark);
+                }
+              },
+              onClose: () => Navigator.pop(routeContext),
+            ),
+          ),
         ),
-      ),
-    );
-    _readerPanelOpen = false;
+      );
+    } finally {
+      _releaseReaderPanelIfCurrent();
+    }
     if (!mounted) return;
     _maybeEinkRefresh();
     if (selected is String) await _jumpToChapterId(selected);

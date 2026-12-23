@@ -234,9 +234,12 @@ extension _ComicReaderSession on _ComicReaderPageState {
     final ratio = (width / height).clamp(0.01, 20.0);
     if ((_ratios[index] - ratio).abs() > 0.0001) {
       _ratios[index] = ratio;
-      ++_layoutRevision;
+      // Image listeners report during post-frame callbacks. Invalidate only
+      // the strip and fold all sizes received before its next layout together.
+      final dirty = _builtLayoutRevision != _layoutRevision;
+      if (!dirty) ++_layoutRevision;
       if (!_pagedMode) {
-        _setState(() {});
+        if (!dirty) _stripRevision.value = _layoutRevision;
         return;
       }
     }
@@ -262,11 +265,14 @@ extension _ComicReaderSession on _ComicReaderPageState {
         ? _previousLayout ?? _layout
         : null;
     final pageGap = _readingMode.pageGap;
-    _layout = ComicPageLayout([
-      for (var i = 0; i < _ratios.length; i++)
-        (width / _ratios[i]).clamp(96.0, width * 100) +
+    _layout = ComicPageLayout(
+      Iterable<double>.generate(
+        _ratios.length,
+        (i) =>
+            (width / _ratios[i]).clamp(96.0, width * 100) +
             (i < _ratios.length - 1 ? pageGap : 0),
-    ]);
+      ),
+    );
     _layoutWidth = width;
     _builtLayoutRevision = _layoutRevision;
     _scheduleRestore();
@@ -493,6 +499,14 @@ extension _ComicReaderSession on _ComicReaderPageState {
       0.0,
       span.length.toDouble(),
     );
+    final isLastChapter = span.chapter >= widget.chapters.length - 1;
+    final pagedLastPage =
+        _pagedMode && isLastChapter && _lastReadPage >= _images.length - 1;
+    final completed =
+        pagedLastPage ||
+        (isLastChapter &&
+            span.length > 0 &&
+            chapterPosition / span.length >= 0.95);
     await _history.save({
       'id': widget.bookId,
       'bookId': widget.bookId,
@@ -501,13 +515,16 @@ extension _ComicReaderSession on _ComicReaderPageState {
       'cover': widget.cover,
       'chapterId': widget.chapters[span.chapter].itemId,
       'episode': span.chapter,
+      'chapterCount': widget.chapters.length,
       'position': chapterPosition,
       'maxScroll': span.length.toDouble(),
       'positionUnit': 'comic-page',
-      'progress':
-          ((span.chapter + chapterPosition / span.length) /
-                  widget.chapters.length)
-              .clamp(0.0, 1.0),
+      'progress': pagedLastPage
+          ? 1.0
+          : ((span.chapter + chapterPosition / span.length) /
+                    widget.chapters.length)
+                .clamp(0.0, 1.0),
+      if (completed) 'completed': true,
       'time': DateTime.now().millisecondsSinceEpoch,
     }, createHistory: createHistory);
   }

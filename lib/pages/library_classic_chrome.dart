@@ -137,6 +137,16 @@ mixin _LibraryClassicChrome on _LibraryShelfViews {
                       ? () => unawaited(_editSelectedBookInfo())
                       : null,
                 ),
+              if (removing)
+                _ClassicBottomAction(
+                  key: const Key('shelf-export-action'),
+                  icon: LucideIcons.hard_drive_download,
+                  label: '导出',
+                  color: palette.ink,
+                  onTap: enabled && _canExportSingleSelected
+                      ? () => unawaited(_exportSelectedBook())
+                      : null,
+                ),
               _ClassicBottomAction(
                 key: const Key('shelf-move-category-action'),
                 icon: LucideIcons.folder,

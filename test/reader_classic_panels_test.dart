@@ -1818,9 +1818,12 @@ void main() {
       textScale: 2,
     );
 
-    final paragraph = find.byKey(const ValueKey('reader-paragraph-0'));
-    await tester.ensureVisible(paragraph);
-    await tester.pumpAndSettle();
+    // A split paragraph can also be mounted on a cached adjacent page.
+    // Long-press the visible fragment, not the unclipped text block.
+    final paragraph = find
+        .byKey(const ValueKey('reader-paragraph-press-0'))
+        .hitTestable();
+    expect(paragraph, findsOneWidget);
     await tester.longPress(paragraph);
     await tester.pumpAndSettle();
 

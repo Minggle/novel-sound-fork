@@ -258,6 +258,63 @@ void main() {
   );
 
   testWidgets(
+    'Android TTS coalesces text progress without inventing audio time',
+    (tester) async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      final updates = <Map>[];
+      messenger.setMockMethodCallHandler(_playerMethods, (call) async {
+        if (call.method == 'startListenForeground') {
+          updates.add(call.arguments as Map);
+        }
+        return null;
+      });
+      final playback = session(text: '甲乙丙丁。');
+      try {
+        playback.start();
+        await tester.pump();
+        final title = spoken().first.arguments as Map;
+        final body = spoken().last.arguments as Map;
+        await event({'type': 'start', 'id': title['id']});
+        await event({'type': 'done', 'id': title['id']});
+        await tester.pump();
+        expect(updates.last['textProgressPercent'], 44);
+        final owner = updates.last['owner'] as String;
+        updates.clear();
+        await event({'type': 'start', 'id': body['id']});
+        for (final start in [1, 2]) {
+          await event({'type': 'range', 'id': body['id'], 'start': start});
+        }
+        await tester.pump(const Duration(milliseconds: 4900));
+        expect(updates, isEmpty);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(updates.single['textProgressPercent'], 66);
+        expect(updates.single['durationMs'], 0);
+        expect(updates.single['seekSupported'], isFalse);
+        await event({'type': 'range', 'id': body['id'], 'start': 3});
+        await playback.pause();
+        await tester.pump();
+        expect(updates.last['playing'], isFalse);
+        expect(updates.last['textProgressPercent'], 77);
+        final pausedCount = updates.length;
+        await tester.pump(const Duration(seconds: 6));
+        expect(updates, hasLength(pausedCount));
+        final other = NativePlayer.allocateRemoteOwner();
+        NativePlayer.setRemoteCommandHandler(owner: other);
+        NativePlayer.clearRemoteCommandHandler(owner: other);
+        await playback.resume();
+        await tester.pump();
+        expect(NativePlayer.ownsRemoteOwner(owner), isTrue);
+        expect(updates.last['owner'], owner);
+        expect(updates.last['playing'], isTrue);
+      } finally {
+        await playback.close();
+        await tester.pump();
+      }
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets(
     'resume uses the reported range and ignores an old done callback',
     (tester) async {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);

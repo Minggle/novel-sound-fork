@@ -89,10 +89,11 @@ jobs:
       - name: Resolve locked inputs and run automatic gates
         env:
           FQAPP_BUILD_CHANNEL: ${{ github.ref_type == 'tag' && 'release' || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'preview') || 'experimental' }}
+          FQAPP_VPS_HMAC_SECRET: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))) && secrets.FQAPP_VPS_HMAC_SECRET || '' }}
         shell: bash
         run: |
           chown -R builder:builder /home/builder
-          runuser -u builder -- nice -n 10 env FQAPP_BUILD_CHANNEL="$FQAPP_BUILD_CHANNEL" bash -euo pipefail <<'BUILD'
+          runuser -u builder -- nice -n 10 env FQAPP_BUILD_CHANNEL="$FQAPP_BUILD_CHANNEL" FQAPP_VPS_HMAC_SECRET="$FQAPP_VPS_HMAC_SECRET" bash -euo pipefail <<'BUILD'
           export PATH="$FLUTTER_ROOT/bin:$PATH"
           # Install standalone rustup for open-source fq_plugin_host without touching Arch pacman snapshot.
           export RUSTUP_HOME="/tmp/rustup"

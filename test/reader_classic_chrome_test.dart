@@ -420,6 +420,34 @@ void main() {
       expect(find.text('本章进度'), findsNothing);
       expect(find.text('上一章'), findsNothing);
       expect(find.text('下一章'), findsNothing);
+      for (final (key, icon, label) in [
+        ('reader-classic-previous-chapter', LucideIcons.chevron_first, '上一章'),
+        ('reader-classic-next-chapter', LucideIcons.chevron_last, '下一章'),
+      ]) {
+        final entry = find.byKey(ValueKey(key));
+        expect(entry, findsOneWidget, reason: key);
+        expect(tester.widget<IconButton>(entry).tooltip, label);
+        expect(
+          find.descendant(of: entry, matching: find.byIcon(icon)),
+          findsOneWidget,
+        );
+      }
+      expect(
+        tester
+            .widget<IconButton>(
+              find.byKey(const ValueKey('reader-classic-previous-chapter')),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<IconButton>(
+              find.byKey(const ValueKey('reader-classic-next-chapter')),
+            )
+            .onPressed,
+        isNotNull,
+      );
       _expectClassicActionGrid(tester);
       for (final key in [
         'reader-full-search-entry',
@@ -441,8 +469,6 @@ void main() {
         'reader-auto-turn-entry',
         'reader-ai-settings-entry',
         'reader-classic-action-row-secondary',
-        'reader-classic-previous-chapter',
-        'reader-classic-next-chapter',
       ]) {
         expect(find.byKey(ValueKey(key)), findsNothing, reason: key);
       }
@@ -857,6 +883,27 @@ void main() {
     expect(find.text('暂时无法打开系统分享面板'), findsNothing);
     _expectClassicToast(tester, '已加入书架');
     expect(find.byType(SnackBar), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('首页边界提示在下次有效翻页开始时立即消失', (tester) async {
+    final store = AppThemeStyleStore();
+    addTearDown(store.dispose);
+    await store.select(AppThemeStyle.classic);
+    await _mountReader(tester, store);
+    final pager = tester.state<ReaderPagedViewState>(
+      find.byType(ReaderPagedView),
+    );
+    await pager.turnPage(-1);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(find.text('已是第一页'), findsOneWidget);
+    final turn = pager.turnPage(1);
+    await tester.pump();
+    expect(find.text('已是第一页'), findsNothing);
+    await pumpReaderAndSettle(tester);
+    await turn;
+    expect(pager.currentPage, 1);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1585,19 +1632,18 @@ void main() {
     await _openControls(tester);
     expect(find.byType(ReaderVideoButton), findsNothing);
 
-    final settings = find.byKey(const ValueKey('reader-settings'));
+    final settings = find.byKey(const ValueKey('desktop-reader-style'));
     await tester.tap(settings);
     await pumpReaderAndSettle(tester);
-    await tester.tap(find.byKey(const ValueKey('reader-font-size-increase')));
+    await tester.tap(find.byTooltip('增大字号'));
     await pumpReaderAndSettle(tester);
     // 官方档位表下一档：默认 24 → 25（不是 ±1 之外的跳变）。
     expect(find.text('25'), findsOneWidget);
-    await tester.tap(find.byTooltip('关闭排版设置'));
+    await tester.tapAt(const Offset(12, 70));
     await pumpReaderAndSettle(tester);
     expect(find.byType(ReaderVideoButton), findsNothing);
 
-    // Tapping the keyed Padding would miss the 42dp circle it centres.
-    final listen = find.byKey(const ValueKey('reader-classic-listen-entry'));
+    final listen = find.byKey(const ValueKey('desktop-reader-listen'));
     expect(listen, findsOneWidget);
     await tester.tap(listen);
     for (var i = 0; i < 12; i++) {
@@ -1631,7 +1677,7 @@ void main() {
     await pumpReaderAndSettle(tester);
     expect(ListeningSession.instance.bookId, isNull);
     expect(find.byKey(const ValueKey('reader-chapter-seek')), findsOneWidget);
-    expect(find.byKey(const ValueKey('reader-listen-entry')), findsOneWidget);
+    expect(find.byKey(const ValueKey('desktop-reader-listen')), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

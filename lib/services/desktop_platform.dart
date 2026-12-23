@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:smtc_windows/smtc_windows.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -28,6 +29,7 @@ import 'app_log.dart';
 import 'platform_channel.dart';
 import 'platform_capabilities.dart';
 import 'linux_platform.dart';
+import 'windows_audio_diagnostics.dart';
 
 export 'desktop_window_geometry.dart' show DesktopMiniWindowMode;
 
@@ -358,6 +360,10 @@ class DesktopPlatform with WindowListener {
       _utterance = null;
       _emit('fqapp/system_tts_events', {'type': 'error', 'id': id});
     });
+  }
+
+  void diagnoseWindowsAudio(int? id, double slider) {
+    _players[id]?.audioDiagnostics?.schedule('manual', slider: slider);
   }
 
   Widget videoSurface(int id, {Key? key}) {
@@ -948,24 +954,76 @@ class DesktopPlatform with WindowListener {
           return null;
         }
       case 'fqapp/downloads':
+        if (method == 'getDefaultExportDirectory') {
+          if (isIOSPlatform || isMacOSDesktop) return null;
+          return (await getDownloadsDirectory())?.path;
+        }
+        if (method == 'pickExportDirectory') {
+          if (isIOSPlatform) return null;
+          final picked = await getDirectoryPath(confirmButtonText: '选择导出目录');
+          if (picked == null || picked.trim().isEmpty) return null;
+          final normalized = picked.trim();
+          return {'uri': normalized, 'displayPath': normalized};
+        }
+        if (method == 'releaseExportDirectory') {
+          return null;
+        }
+        if (method == 'openFile') {
+          if (isIOSPlatform) {
+            throw PlatformException(
+              code: 'unsupported_platform',
+              message: '当前平台不支持直接打开本地文件',
+            );
+          }
+          final targetPath = ((args['path'] ?? args['uri']) as String?)?.trim();
+          if (targetPath == null || targetPath.isEmpty) {
+            throw PlatformException(
+              code: 'invalid_argument',
+              message: '文件路径为空',
+            );
+          }
+          await _openLocalFile(targetPath);
+          return true;
+        }
         if (method == 'saveText') {
           final fileName = args['fileName'] as String;
           final rawBytes = args['bytes'];
           final bytes = rawBytes is Uint8List
               ? rawBytes
               : Uint8List.fromList(utf8.encode(args['text'] as String));
-          final path = await _save(fileName, bytes, [
+          final directoryUri = (args['directoryUri'] as String?)?.trim();
+          final saveToDirectory = args['saveToDirectory'] == true;
+          final extensions = [
             switch (fileName.split('.').last.toLowerCase()) {
               'json' => 'json',
               'md' => 'md',
               _ => 'txt',
             },
-          ]);
+          ];
+          final useDirectDir =
+              !isIOSPlatform &&
+              ((directoryUri != null && directoryUri.isNotEmpty) ||
+                  saveToDirectory);
+          final String? path;
+          if (useDirectDir) {
+            path = await _saveToDirectory(
+              fileName,
+              bytes,
+              directoryPath: directoryUri,
+              fallbackExtensions: extensions,
+            );
+          } else {
+            path = await _save(fileName, bytes, extensions);
+          }
           if (path == null) {
             throw PlatformException(code: 'cancelled', message: '已取消保存');
           }
           // iOS 的分享面板写的是应用私有临时目录,不能报成「下载目录」。
-          return {'path': path, 'public': !isIOSPlatform};
+          return {
+            'path': path,
+            if (useDirectDir) 'uri': path,
+            'public': !isIOSPlatform,
+          };
         }
         if (method == 'saveBytes') {
           final fileName = args['fileName'];
@@ -986,11 +1044,31 @@ class DesktopPlatform with WindowListener {
               message: '仅允许保存 EPUB 文件',
             );
           }
-          final path = await _save(fileName, rawBytes, const ['epub']);
+          final directoryUri = (args['directoryUri'] as String?)?.trim();
+          final saveToDirectory = args['saveToDirectory'] == true;
+          final useDirectDir =
+              !isIOSPlatform &&
+              ((directoryUri != null && directoryUri.isNotEmpty) ||
+                  saveToDirectory);
+          final String? path;
+          if (useDirectDir) {
+            path = await _saveToDirectory(
+              fileName,
+              rawBytes,
+              directoryPath: directoryUri,
+              fallbackExtensions: const ['epub'],
+            );
+          } else {
+            path = await _save(fileName, rawBytes, const ['epub']);
+          }
           if (path == null) {
             throw PlatformException(code: 'cancelled', message: '已取消保存');
           }
-          return {'path': path, 'public': !isIOSPlatform};
+          return {
+            'path': path,
+            if (useDirectDir) 'uri': path,
+            'public': !isIOSPlatform,
+          };
         }
         if (method == 'saveImage') {
           final fileName = args['fileName'] as String;
@@ -1356,8 +1434,165 @@ class DesktopPlatform with WindowListener {
     }
   }
 
-  String _safeName(String name) =>
-      name.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_');
+  static final _windowsReservedStem = RegExp(
+    r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$',
+    caseSensitive: false,
+  );
+
+  String _safeName(String name) {
+    final cleaned = name
+        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_')
+        .replaceAll(RegExp(r'[.\s]+$'), '')
+        .trim();
+    if (cleaned.isEmpty) return '';
+    final dot = cleaned.indexOf('.');
+    final stem = dot >= 0 ? cleaned.substring(0, dot) : cleaned;
+    if (_windowsReservedStem.hasMatch(stem)) {
+      return '_$cleaned';
+    }
+    return cleaned;
+  }
+
+  Future<String?> _saveToDirectory(
+    String name,
+    Uint8List bytes, {
+    String? directoryPath,
+    required List<String> fallbackExtensions,
+  }) async {
+    final trimmedDir = directoryPath?.trim();
+    // On sandboxed macOS, getDownloadsDirectory() resolves inside the app's
+    // private container rather than ~/Downloads; use native Save As instead.
+    if (isMacOSDesktop && (trimmedDir == null || trimmedDir.isEmpty)) {
+      return _save(name, bytes, fallbackExtensions);
+    }
+    String? resolvedDir = (trimmedDir != null && trimmedDir.isNotEmpty)
+        ? trimmedDir
+        : (await getDownloadsDirectory())?.path;
+    if (resolvedDir == null || resolvedDir.isEmpty) {
+      return _save(name, bytes, fallbackExtensions);
+    }
+    try {
+      final dir = Directory(resolvedDir);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final safeName = _safeName(name);
+      final target = _uniqueFileInDirectory(
+        dir,
+        safeName.isEmpty ? 'book.txt' : safeName,
+      );
+      await target.writeAsBytes(bytes, flush: true);
+      return target.path;
+    } on FileSystemException catch (error) {
+      if (isMacOSDesktop) {
+        return _save(name, bytes, fallbackExtensions);
+      }
+      throw PlatformException(
+        code: 'directory_unavailable',
+        message: '无法写入导出目录：${error.message}',
+      );
+    }
+  }
+
+  File _uniqueFileInDirectory(Directory dir, String fileName) {
+    var candidate = File(p.join(dir.path, fileName));
+    bool occupied(File file) =>
+        FileSystemEntity.typeSync(file.path, followLinks: false) !=
+        FileSystemEntityType.notFound;
+    if (!occupied(candidate)) return candidate;
+    final dot = fileName.lastIndexOf('.');
+    final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+    final ext = dot > 0 ? fileName.substring(dot) : '';
+    var index = 1;
+    while (occupied(candidate)) {
+      candidate = File(p.join(dir.path, '${stem}_$index$ext'));
+      index++;
+    }
+    return candidate;
+  }
+
+  Future<void> _openLocalFile(String targetPath) async {
+    if (Platform.isWindows) {
+      _openWindowsFile(targetPath);
+      return;
+    }
+    final String executable;
+    if (Platform.isMacOS) {
+      executable = 'open';
+    } else if (Platform.isLinux) {
+      executable = 'xdg-open';
+    } else {
+      throw PlatformException(
+        code: 'unsupported_platform',
+        message: '当前平台不支持直接打开本地文件',
+      );
+    }
+    final ProcessResult result;
+    try {
+      result = await Process.run(executable, [targetPath]);
+    } on ProcessException catch (error) {
+      throw PlatformException(
+        code: 'no_app',
+        message: '系统缺少文件打开工具（$executable）：${error.message}',
+      );
+    }
+    if (result.exitCode != 0) {
+      final stderrText = (result.stderr ?? '').toString().trim();
+      final noApp =
+          (Platform.isLinux && result.exitCode == 3) ||
+          stderrText.toLowerCase().contains('no application knows how to open');
+      throw PlatformException(
+        code: noApp ? 'no_app' : 'open_failed',
+        message: noApp
+            ? '系统未安装可打开此类型文件的应用'
+            : (stderrText.isNotEmpty
+                  ? '无法打开导出文件：$stderrText'
+                  : '无法打开导出文件（退出码 ${result.exitCode}）'),
+      );
+    }
+  }
+
+  void _openWindowsFile(String targetPath) {
+    final shell32 = DynamicLibrary.open('shell32.dll');
+    final shellExecute = shell32
+        .lookupFunction<
+          IntPtr Function(
+            IntPtr hwnd,
+            Pointer<Utf16> lpOperation,
+            Pointer<Utf16> lpFile,
+            Pointer<Utf16> lpParameters,
+            Pointer<Utf16> lpDirectory,
+            Int32 nShowCmd,
+          ),
+          int Function(
+            int hwnd,
+            Pointer<Utf16> lpOperation,
+            Pointer<Utf16> lpFile,
+            Pointer<Utf16> lpParameters,
+            Pointer<Utf16> lpDirectory,
+            int nShowCmd,
+          )
+        >('ShellExecuteW');
+    final verb = 'open'.toNativeUtf16();
+    final file = targetPath.toNativeUtf16();
+    try {
+      // SW_SHOWNORMAL = 1; values <= 32 indicate an error (31 = SE_ERR_NOASSOC).
+      final code = shellExecute(0, verb, file, nullptr, nullptr, 1);
+      if (code <= 32) {
+        if (code == 31) {
+          throw PlatformException(code: 'no_app', message: '系统未安装可打开此类型文件的应用');
+        }
+        throw PlatformException(
+          code: 'open_failed',
+          message: '无法打开导出文件（错误码 $code）',
+        );
+      }
+    } finally {
+      calloc.free(verb);
+      calloc.free(file);
+    }
+  }
+
   Future<String?> _save(
     String name,
     Uint8List bytes,
@@ -1960,6 +2195,29 @@ const desktopPlayerDiagnostics = bool.fromEnvironment(
   'FQAPP_PLAYER_DIAGNOSTICS',
 );
 
+/// mpv reports decoder and transport errors on the same stream. Only the
+/// category crosses the player bridge, never the raw message or media URL.
+Map<String, Object> desktopPlaybackFailure(
+  String message, {
+  String? videoDecoderLog,
+}) {
+  final text = message.toLowerCase();
+  final videoDecoder =
+      isWindowsDesktop &&
+      ((message == videoDecoderLog && text.contains('decoder')) ||
+          text.contains('failed to initialize a video decoder') ||
+          text.contains('could not open codec for video') ||
+          text.contains('video decoder init failed') ||
+          text.contains('failed to open video decoder') ||
+          (text.contains('decoder') &&
+              (text.contains('bvc2') || text.contains('bytevc2'))));
+  return {
+    'message': '媒体播放失败，请重试或切换清晰度',
+    if (videoDecoder) 'isVideoDecoderError': true,
+    if (videoDecoder) 'errorCode': 4005,
+  };
+}
+
 class _DesktopPlayer {
   _DesktopPlayer(this.id, this.emit) {
     video = VideoController(player);
@@ -1970,30 +2228,49 @@ class _DesktopPlayer {
       }
     }
 
+    String? videoDecoderLog;
     subscriptions.addAll([
       player.stream.position.listen((v) => event('position', v.inMilliseconds)),
       player.stream.duration.listen((v) => event('duration', v.inMilliseconds)),
       player.stream.playing.listen((v) {
         AppLog.d('desktop-player', 'id=$id playing=$v');
+        if (v && !disposed) {
+          audioDiagnostics?.schedule('play');
+        } else {
+          audioDiagnostics?.cancel();
+        }
         event('playing', v);
       }),
       player.stream.buffering.listen((v) => event('buffering', v)),
-      player.stream.completed.listen((v) => event('completed', v)),
+      player.stream.completed.listen((v) {
+        if (v) audioDiagnostics?.cancel();
+        event('completed', v);
+      }),
       player.stream.width.listen((_) => _size()),
       player.stream.height.listen((_) => _size()),
       player.stream.error.listen((message) {
         // 界面只给通用提示；原始错误（解码器、HTTP 状态、解密）留在日志里排查。
         AppLog.w('desktop-player', 'id=$id mpv error: $message');
-        event('error', {'message': '媒体播放失败，请重试或切换清晰度'});
+        event(
+          'error',
+          desktopPlaybackFailure(message, videoDecoderLog: videoDecoderLog),
+        );
+        videoDecoderLog = null;
       }),
       // 默认只有 error 级会到这里；诊断构建放宽到 info，能看到开流、
       // 选轨、编码格式、硬解是否生效等起播过程。
-      player.stream.log.listen(
-        (log) => AppLog.d(
+      player.stream.log.listen((log) {
+        // media_kit emits the structured log before the same error text.
+        // For unknown MP4 tags libmpv omits the codec name entirely, and
+        // only the vd prefix distinguishes video from audio.
+        if (log.level == 'error' && log.prefix == 'vd') {
+          videoDecoderLog = log.text;
+        }
+        AppLog.d(
           'mpv',
           'id=$id [${log.prefix}] ${log.level}: ${log.text.trimRight()}',
-        ),
-      ),
+        );
+      }),
     ]);
     unawaited(
       video.waitUntilFirstFrameRendered.then((_) => event('firstFrame', true)),
@@ -2007,6 +2284,14 @@ class _DesktopPlayer {
     ),
   );
   late final VideoController video;
+  late final WindowsAudioDiagnostics? audioDiagnostics = Platform.isWindows
+      ? WindowsAudioDiagnostics(
+          id: id,
+          readProperty: (key) =>
+              (player.platform as NativePlayer).getProperty(key),
+          log: (message) => AppLog.i('windows-audio', message),
+        )
+      : null;
   final subscriptions = <StreamSubscription<dynamic>>[];
   final ready = Completer<void>();
   DesktopMedia? media;
@@ -2141,12 +2426,18 @@ class _DesktopPlayer {
         await player.seek(
           Duration(milliseconds: (args['positionMs'] as num).toInt()),
         );
+        if (!disposed && player.state.playing) {
+          audioDiagnostics?.schedule('seek');
+        }
       case 'setRate':
         await player.setRate((args['rate'] as num).toDouble());
       case 'setVolume':
-        await player.setVolume(
-          (args['volume'] as num).toDouble().clamp(0, 1) * 100,
-        );
+        final volume = (args['volume'] as num).clamp(0, 1).toDouble() * 100;
+        audioDiagnostics?.requestedVolume = volume;
+        await player.setVolume(volume);
+        if (!disposed && player.state.playing) {
+          audioDiagnostics?.schedule('volume');
+        }
       default:
         throw MissingPluginException(method);
     }
@@ -2155,6 +2446,7 @@ class _DesktopPlayer {
   Future<void> dispose() async {
     if (disposed) return;
     disposed = true;
+    audioDiagnostics?.cancel();
     if (!ready.isCompleted) ready.complete();
     for (final subscription in subscriptions) {
       await subscription.cancel();

@@ -5,6 +5,7 @@ import '../../models/media_item.dart';
 import '../../models/rank.dart';
 import '../../services/app_style_tokens.dart';
 import '../../services/drama_feature_preferences.dart';
+import '../wenku/src/performance_preferences.dart';
 import 'classic_home_rank_rail.dart';
 import 'home_archive.dart';
 import 'home_design.dart';
@@ -230,7 +231,12 @@ class _HomeRankCellState extends State<HomeRankCell> {
             ),
           )
         else if (books.isNotEmpty)
-          HomeRankShelf(books: books, onOpen: widget.onOpen, stepped: stepped),
+          HomeRankShelf(
+            flat: !PerformanceScope.of(context).shelf3d,
+            books: books,
+            onOpen: widget.onOpen,
+            stepped: stepped,
+          ),
       ],
     );
   }

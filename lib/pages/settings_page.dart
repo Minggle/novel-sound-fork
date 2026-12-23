@@ -9,10 +9,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/app_build_info.dart';
 import '../services/app_theme.dart';
+import '../services/renderer_capabilities.dart';
 import '../services/app_theme_style.dart';
 import '../services/app_style_tokens.dart';
 import '../services/audio_preferences.dart';
 import '../services/audio_tone_catalog.dart';
+import '../services/backend_service.dart';
+import '../services/failover_backend_transport.dart';
+import '../services/vps_fallback_preferences.dart';
 import '../widgets/audio/default_voice_sheet.dart';
 import '../services/platform_capabilities.dart';
 import '../services/drama_feature_preferences.dart';
@@ -230,6 +234,7 @@ class _SettingsPageState extends State<SettingsPage> {
           SettingsCategorySection(
             title: '显示与布局',
             items: [
+              _effectsItem(),
               _themeTransitionItem(),
               if (!AppStyleTokens.of(context).isArchive)
                 _shelfHeaderStyleItem(),
@@ -541,8 +546,8 @@ class _SettingsPageState extends State<SettingsPage> {
               SettingsItem(
                 icon: CupertinoIcons.tray_arrow_down,
                 title: '离线缓存',
-                subtitle: '统一查看小说、短剧和听书缓存并清理占用',
-                keywords: const ['下载', '存储', '清理缓存'],
+                subtitle: '查看下载进度、重试失败任务并清理离线缓存占用',
+                keywords: const ['下载', '下载管理', '存储', '清理缓存'],
                 onTap: (context, _) => Navigator.push(
                   context,
                   MaterialPageRoute(builder: (_) => const CachedLibraryPage()),
@@ -616,14 +621,49 @@ class _SettingsPageState extends State<SettingsPage> {
         icon: SettingsCategoryIcons.service,
         title: l10n.settingsNetworkTitle,
         subtitle: (isWindowsDesktop || isLinuxDesktop)
-            ? '代理、局域网传书与接口'
-            : '局域网传书与接口服务',
+            ? '线路与接口、代理设置、局域网传书'
+            : '线路与接口、局域网传书',
         group: SettingsCategoryGroup.dataAndExtensions,
-        keywords: const ['网络设置', '代理', '局域网传书', 'Wi-Fi', '接口服务', '日志'],
+        keywords: const [
+          '网络设置',
+          '代理',
+          'VPS',
+          '兜底',
+          '后端',
+          '线路',
+          '切换',
+          '域名',
+          '局域网传书',
+          'Wi-Fi',
+          '接口服务',
+          '日志',
+        ],
         sections: [
           SettingsCategorySection(
             title: '连接与服务',
             items: [
+              SettingsItem(
+                icon: CupertinoIcons.arrow_branch,
+                title: '线路与接口',
+                subtitle: '本地核心、远程线路、接口共享与运行日志',
+                keywords: const [
+                  '后端线路',
+                  'VPS',
+                  '兜底',
+                  '切换',
+                  '域名',
+                  'HMAC',
+                  '接口服务',
+                  '本地接口',
+                  'API',
+                  '端口',
+                  '局域网共享',
+                  '调试',
+                ],
+                trailingBuilder: (_) => const _BackendRouteTrailing(),
+                onTap: (context, _) =>
+                    Navigator.push(context, ApiServicePage.route()),
+              ),
               if (isWindowsDesktop || isLinuxDesktop)
                 SettingsItem(
                   icon: CupertinoIcons.arrow_right_arrow_left,
@@ -645,16 +685,6 @@ class _SettingsPageState extends State<SettingsPage> {
                 onTap: (context, _) => Navigator.push(
                   context,
                   MaterialPageRoute(builder: (_) => const LanWebTransferPage()),
-                ),
-              ),
-              SettingsItem(
-                icon: SettingsCategoryIcons.service,
-                title: '接口服务',
-                subtitle: '本地接口地址、可用端点与运行日志',
-                keywords: const ['API', '端口', '运行日志', '调试'],
-                onTap: (context, _) => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => const ApiServicePage()),
                 ),
               ),
             ],
@@ -891,6 +921,43 @@ class _SettingsPageState extends State<SettingsPage> {
       }
     }
   }
+
+  SettingsItem _effectsItem() => SettingsItem(
+    icon: Icons.speed,
+    title: '性能与特效',
+    subtitle: '自动模式在低内存设备上减少玻璃、模糊和动效，软件渲染时始终使用轻量模式',
+    keywords: const ['流畅', '玻璃', '轻量模式'],
+    rowBuilder: (context) => ValueListenableBuilder(
+      valueListenable: effectsMode,
+      builder: (context, mode, _) => GlassSettingMenu<EffectsMode>(
+        key: const ValueKey('settings-effects-mode'),
+        icon: Icons.speed,
+        label: '性能与特效',
+        value: mode,
+        valueLabel: usesSoftwareGpuRendering ? '轻量（软件渲染）' : mode.label,
+        options: {
+          for (final option in EffectsMode.values) option: option.label,
+        },
+        reduceMotion: MediaQuery.disableAnimationsOf(context),
+        onChanged: (choice) async {
+          effectsMode.value = choice;
+          try {
+            final sp = await SharedPreferences.getInstance();
+            if (effectsMode.value == choice &&
+                !await sp.setString(effectsModeKey, choice.name)) {
+              throw StateError('Unable to save effects mode');
+            }
+          } catch (_) {
+            if (context.mounted) {
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('特效已更新，但未能保存')));
+            }
+          }
+        },
+      ),
+    ),
+  );
 
   SettingsItem _themeTransitionItem() => SettingsItem(
     icon: Icons.water_drop_outlined,
@@ -1376,6 +1443,33 @@ class _SettingsPageState extends State<SettingsPage> {
         ).showSnackBar(const SnackBar(content: Text('清空失败，请重试')));
       }
     }
+  }
+}
+
+class _BackendRouteTrailing extends StatelessWidget {
+  const _BackendRouteTrailing();
+
+  @override
+  Widget build(BuildContext context) {
+    final failover = BackendService.instance.failoverTransport;
+    if (failover != null) {
+      return ValueListenableBuilder<BackendRouteSnapshot>(
+        valueListenable: failover.state,
+        builder: (_, snapshot, _) => Text(
+          snapshot.summaryLabel,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      );
+    }
+    return ValueListenableBuilder<VpsFallbackConfig>(
+      valueListenable: VpsFallbackPreferences.instance.config,
+      builder: (_, config, _) => Text(
+        config.mode.shortLabel,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+    );
   }
 }
 

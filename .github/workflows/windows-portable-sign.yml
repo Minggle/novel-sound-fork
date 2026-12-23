@@ -1,0 +1,471 @@
+name: Windows portable signing
+run-name: ${{ inputs.preview_normal_sha256 != '' && format('Preview pack v{0} · Windows run {1}', inputs.version, inputs.windows_run_id) || 'Windows portable signing' }}
+
+# Isolated signing for the optional Windows portable ZIP (see
+# windows/portable/README.md). Ordinary build jobs never see the private
+# key: windows.yml only stages an unsigned portable app directory, and
+# the signing job runs in the protected "windows-signing"
+# environment, builds the launcher/signer from the reviewed dispatched
+# ref (github.sha) with windows/portable/public-key.xml, and feeds the
+# private key to Signer.exe over stdin only.
+#
+# Before the first run, a maintainer must create the "windows-signing"
+# environment (required reviewers + deployment branches limited to
+# master and v* tags) and store the RSA-3072 private-key XML exclusively
+# as the environment secret WINDOWS_PORTABLE_SIGNING_KEY. Using a
+# distinct name prevents reading the legacy repository secret
+# WINDOWS_UPDATE_SIGNING_KEY; never create WINDOWS_PORTABLE_SIGNING_KEY
+# at repository or organization scope, because GitHub Actions falls back
+# to same-name repo/org secrets.
+#
+# release.yml can request preview pack only. Review is still required.
+# Manual pack/approve should wait until release.yml has finished publishing.
+#
+# pack    - sign the staged portable app directory from a successful
+#           windows.yml push run, verify it against the target release's
+#           fqapp-windows-v<ver>.zip digest and archive the signed ZIP for
+#           30 days. Only a manual pack can replace a ZIP or delete a stale
+#           .zip.signed. Automated requests publish the reviewed archive
+#           separately without overwriting assets. Neither grants upgrades.
+# approve - after source -> target data compatibility is verified,
+#           sign the outer .zip.signed feed manifest for the tested
+#           source versions (v<ver> release tags or run:<pack_run_id>
+#           artifacts) and upload it next to the portable ZIP.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'pack 签便携包（只手动安装）/ approve 批准已验证的升级路径'
+        required: true
+        type: choice
+        options: [pack, approve]
+      release_tag:
+        description: '目标 Release：preview 或 v<major>.<minor>.<patch>'
+        required: true
+        type: string
+      version:
+        description: '三段版本号，如 1.0.207'
+        required: true
+        type: string
+      windows_run_id:
+        description: 'pack 必填：产出便携应用目录的 windows.yml 成功 push run id'
+        required: false
+        default: ''
+        type: string
+      preview_normal_sha256:
+        description: '仅供预览发布任务申请 pack 时绑定普通 ZIP，手动操作留空'
+        required: false
+        default: ''
+        type: string
+      zip_sha256:
+        description: 'approve 必填：目标便携 ZIP 的小写 SHA-256'
+        required: false
+        default: ''
+        type: string
+      inventory_id:
+        description: 'approve 必填：目标清单摘要（pack 输出的 Inventory）'
+        required: false
+        default: ''
+        type: string
+      sources:
+        description: 'approve 必填：「v<版本> 或 run:<pack_run_id> + 源清单摘要」，多项用分号或换行分隔'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  # A rerun retains its original inputs. Never let a previous ZIP cancel a
+  # newer review, or interrupt a signing job already running for the same ZIP.
+  group: ${{ inputs.preview_normal_sha256 != '' && format('windows-preview-pack-{0}', inputs.preview_normal_sha256) || format('windows-portable-sign-{0}', inputs.release_tag) }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: >-
+      inputs.preview_normal_sha256 != '' && github.ref == 'refs/heads/master' &&
+      github.repository == 'ch6vip/novel-sound'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ready: ${{ steps.preview.outputs.ready }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: windows/portable/preview_pack.ps1
+          sparse-checkout-cone-mode: false
+      - name: Check the current preview before requesting environment review
+        id: preview
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ inputs.version }}
+          WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
+          PREVIEW_NORMAL_SHA256: ${{ inputs.preview_normal_sha256 }}
+          ZIP_SHA256: ${{ inputs.zip_sha256 }}
+          INVENTORY_ID: ${{ inputs.inventory_id }}
+          SOURCES: ${{ inputs.sources }}
+        run: ./windows/portable/preview_pack.ps1 preflight
+
+  sign:
+    needs: preflight
+    # Manual operations skip the preview preflight. Automatic packs require
+    # an explicit positive result before entering the protected environment.
+    if: >-
+      !cancelled() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) &&
+      ((inputs.preview_normal_sha256 == '' && needs.preflight.result == 'skipped') ||
+       (inputs.preview_normal_sha256 != '' && needs.preflight.result == 'success' && needs.preflight.outputs.ready == 'true'))
+    runs-on: windows-latest
+    timeout-minutes: 30
+    environment: windows-signing
+    outputs:
+      release_id: ${{ steps.pack.outputs.release_id }}
+      zip_sha256: ${{ steps.pack.outputs.zip_sha256 }}
+      windows_sha: ${{ steps.source.outputs.windows_sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      MODE: ${{ inputs.mode }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      VERSION: ${{ inputs.version }}
+      WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
+      PREVIEW_NORMAL_SHA256: ${{ inputs.preview_normal_sha256 }}
+      ZIP_SHA256: ${{ inputs.zip_sha256 }}
+      INVENTORY_ID: ${{ inputs.inventory_id }}
+      SOURCES: ${{ inputs.sources }}
+    steps:
+      - name: Validate inputs and resolve target metadata
+        id: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PREVIEW_NORMAL_SHA256 -and ($env:MODE -cne 'pack' -or $env:RELEASE_TAG -cne 'preview' -or
+              $env:GITHUB_REF -cne 'refs/heads/master' -or $env:GITHUB_REPOSITORY -cne 'ch6vip/novel-sound' -or
+              $env:PREVIEW_NORMAL_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or $env:SOURCES -or $env:INVENTORY_ID -or $env:ZIP_SHA256)) {
+            throw 'An automatic request can only pack an official Windows preview'
+          }
+          if ($env:RELEASE_TAG -cne 'preview' -and $env:RELEASE_TAG -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') {
+            throw 'release_tag must be preview or v<major>.<minor>.<patch>'
+          }
+          if ($env:VERSION -cnotmatch '\A(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}\z') {
+            throw 'version must be three numeric segments'
+          }
+          if ($env:RELEASE_TAG -cne 'preview' -and $env:RELEASE_TAG -cne "v$env:VERSION") {
+            throw 'release_tag and version disagree'
+          }
+          $channel = if ($env:RELEASE_TAG -ceq 'preview') { 'preview' } else { 'release' }
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+
+          $tagCommit = ''
+          if ($channel -ceq 'release') {
+            $tagRef = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:RELEASE_TAG" | ConvertFrom-Json
+            if ($LASTEXITCODE -or $tagRef.ref -cne "refs/tags/$env:RELEASE_TAG") {
+              throw "Cannot resolve tag refs/tags/$env:RELEASE_TAG"
+            }
+            $tagObj = $tagRef.object
+            $hops = 0
+            while ($tagObj.type -ceq 'tag' -and $hops -lt 5) {
+              $hops++
+              $tagData = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$($tagObj.sha)" | ConvertFrom-Json
+              if ($LASTEXITCODE) { throw "Cannot dereference annotated tag $env:RELEASE_TAG" }
+              $tagObj = $tagData.object
+            }
+            if ($tagObj.type -cne 'commit' -or $tagObj.sha -cnotmatch '\A[0-9a-f]{40}\z') {
+              throw "Tag $env:RELEASE_TAG does not resolve to a commit"
+            }
+            $tagCommit = $tagObj.sha
+            "tag_commit=$tagCommit" >> $env:GITHUB_OUTPUT
+          }
+
+          if ($env:MODE -ceq 'pack') {
+            if ($env:WINDOWS_RUN_ID -cnotmatch '\A[0-9]+\z') { throw 'windows_run_id is required for pack' }
+            $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:WINDOWS_RUN_ID" | ConvertFrom-Json
+            if ($LASTEXITCODE) { throw 'Cannot read the windows run' }
+            if ($run.path -cne '.github/workflows/windows.yml' -or $run.conclusion -cne 'success' -or $run.event -cne 'push') {
+              throw "Run $env:WINDOWS_RUN_ID is not a successful windows.yml push run"
+            }
+            if ($run.head_sha -cnotmatch '\A[0-9a-f]{40}\z') {
+              throw "Run $env:WINDOWS_RUN_ID has an invalid head_sha"
+            }
+            if ($channel -ceq 'preview') {
+              if ($run.head_branch -cne 'master') {
+                throw "Preview pack requires a windows.yml push run on master, got '$($run.head_branch)'"
+              }
+            } else {
+              if ($run.head_branch -cne $env:RELEASE_TAG -or $run.head_sha -cne $tagCommit) {
+                throw "Release pack run $($run.head_branch)@$($run.head_sha) does not match $env:RELEASE_TAG@$tagCommit"
+              }
+            }
+            "windows_sha=$($run.head_sha)" >> $env:GITHUB_OUTPUT
+          } elseif ($env:MODE -ceq 'approve') {
+            foreach ($pair in @(@('zip_sha256', $env:ZIP_SHA256), @('inventory_id', $env:INVENTORY_ID))) {
+              if ($pair[1] -cnotmatch '\A[0-9a-f]{64}\z') { throw "$($pair[0]) must be a lowercase SHA-256" }
+            }
+            if ([string]::IsNullOrWhiteSpace($env:SOURCES)) { throw 'sources is required for approve' }
+          } else {
+            throw "Unknown mode $env:MODE"
+          }
+
+      - name: Check out reviewed signing source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build launcher and signer with the public key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publicKey = (Get-Content windows/portable/public-key.xml -Raw).Trim()
+          ./windows/portable/build.ps1 -PublicKey $publicKey -OutDir "$env:RUNNER_TEMP\portable-tools"
+
+      - name: Pack the portable ZIP (manual install only)
+        id: pack
+        if: inputs.mode == 'pack'
+        shell: pwsh
+        env:
+          CHANNEL: ${{ steps.source.outputs.channel }}
+          WINDOWS_SHA: ${{ steps.source.outputs.windows_sha }}
+          SIGNING_KEY: ${{ secrets.WINDOWS_PORTABLE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signingKey = $env:SIGNING_KEY
+          Remove-Item Env:SIGNING_KEY -ErrorAction SilentlyContinue
+          if ([string]::IsNullOrWhiteSpace($signingKey)) {
+            throw 'Environment secret WINDOWS_PORTABLE_SIGNING_KEY is not configured; see windows/portable/README.md'
+          }
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" | ConvertFrom-Json
+          if ($LASTEXITCODE) {
+            throw "Target release $env:RELEASE_TAG does not exist; wait for release.yml to publish it first"
+          }
+          $normalAssetName = "fqapp-windows-v$env:VERSION.zip"
+          $normalAsset = @($release.assets | Where-Object { $_.name -ceq $normalAssetName })
+          if ($normalAsset.Count -ne 1) {
+            throw "Target release $env:RELEASE_TAG is missing $normalAssetName"
+          }
+          if ($normalAsset[0].digest -cnotmatch '\Asha256:([0-9a-f]{64})\z') {
+            throw "Target release asset $normalAssetName has no valid sha256 digest"
+          }
+          $releaseNormalHash = $Matches[1]
+          if ($env:PREVIEW_NORMAL_SHA256) {
+            if ($releaseNormalHash -cne $env:PREVIEW_NORMAL_SHA256) { throw 'Preview has changed since dispatch' }
+            ./windows/portable/preview_pack.ps1 check -ReleaseId $release.id
+          }
+
+          gh run download $env:WINDOWS_RUN_ID --name novel-sound-windows-x64-preview --dir normal
+          if ($LASTEXITCODE) { throw 'Cannot download the normal Windows artifact' }
+          gh run download $env:WINDOWS_RUN_ID --name novel-sound-windows-portable-app --dir portable
+          if ($LASTEXITCODE) { throw 'Cannot download the portable app artifact' }
+          $meta = Get-Content portable/portable-build.json -Raw | ConvertFrom-Json
+          if ($meta.channel -cne $env:CHANNEL -or $meta.sha -cne $env:WINDOWS_SHA -or $meta.version -cne $env:VERSION) {
+            throw "Staged portable build $($meta.channel)/$($meta.sha)/$($meta.version) does not match this request"
+          }
+          $normalZip = (Resolve-Path normal/fqapp-windows-x64-preview.zip).Path
+          $normalHash = (Get-FileHash $normalZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($normalHash -cne $meta.normal_zip_sha256) {
+            throw 'Normal ZIP hash does not match the staged metadata'
+          }
+          if ($normalHash -cne $releaseNormalHash) {
+            throw "Normal ZIP hash ($normalHash) does not match $env:RELEASE_TAG asset $normalAssetName ($releaseNormalHash)"
+          }
+
+          $appDir = Join-Path $env:RUNNER_TEMP 'portable-app'
+          Expand-Archive portable/fqapp-windows-portable-app.zip -DestinationPath $appDir
+          $outDir = Join-Path $env:RUNNER_TEMP 'portable-signed'
+          $signer = Join-Path $env:RUNNER_TEMP 'portable-tools\Signer.exe'
+          try {
+            $output = $signingKey | & $signer pack $env:CHANNEL $env:WINDOWS_SHA $env:VERSION $normalZip $appDir $outDir
+          } finally {
+            $signingKey = $null
+          }
+          if ($LASTEXITCODE) { throw 'Signer pack failed' }
+          $output | ForEach-Object { Write-Output $_ }
+          $assetName = "fqapp-windows-portable-v$env:VERSION.zip"
+          $zip = Join-Path $outDir $assetName
+          if (-not (Test-Path $zip)) { throw "Signed portable ZIP missing: $zip" }
+
+          if ($env:PREVIEW_NORMAL_SHA256) {
+            # Bind the upload to these signed bytes and the page checked after review.
+            "release_id=$($release.id)" >> $env:GITHUB_OUTPUT
+            "zip_sha256=$((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          } else {
+            # Only an explicit manual re-pack may replace assets or revoke approval.
+            $staleManifest = "$assetName.signed"
+            if (@($release.assets | Where-Object { $_.name -ceq $staleManifest }).Count -gt 0) {
+              gh release delete-asset --yes -- $env:RELEASE_TAG $staleManifest
+              if ($LASTEXITCODE) { throw "Cannot remove stale $staleManifest from $env:RELEASE_TAG" }
+            }
+            gh release upload --clobber -- $env:RELEASE_TAG $zip
+            if ($LASTEXITCODE) { throw 'Release upload failed' }
+          }
+          "zip_path=$zip" >> $env:GITHUB_OUTPUT
+          @(
+            '### Windows portable ZIP packed (manual install only)'
+            ''
+            "- Release: ``$env:RELEASE_TAG``"
+            "- Asset: ``$assetName``"
+            "- Windows commit: ``$env:WINDOWS_SHA``"
+            "- Normal ZIP SHA-256: ``$releaseNormalHash``"
+            "- Pack run (for preview approve): ``run:$env:GITHUB_RUN_ID``"
+            ($output | ForEach-Object { "- $_" })
+            ''
+            'Auto-update stays disabled until an approve run signs the .zip.signed feed for tested source versions.'
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Archive packed portable ZIP for future preview approvals
+        if: inputs.mode == 'pack'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-portable-packed
+          retention-days: 30
+          path: ${{ steps.pack.outputs.zip_path }}
+          if-no-files-found: error
+
+      - name: Approve tested upgrade paths and upload the feed manifest
+        if: inputs.mode == 'approve'
+        shell: pwsh
+        env:
+          CHANNEL: ${{ steps.source.outputs.channel }}
+          TAG_COMMIT: ${{ steps.source.outputs.tag_commit }}
+          SIGNING_KEY: ${{ secrets.WINDOWS_PORTABLE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signingKey = $env:SIGNING_KEY
+          Remove-Item Env:SIGNING_KEY -ErrorAction SilentlyContinue
+          if ([string]::IsNullOrWhiteSpace($signingKey)) {
+            throw 'Environment secret WINDOWS_PORTABLE_SIGNING_KEY is not configured; see windows/portable/README.md'
+          }
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw "Cannot read target release $env:RELEASE_TAG" }
+          $normalAssetName = "fqapp-windows-v$env:VERSION.zip"
+          $normalAsset = @($release.assets | Where-Object { $_.name -ceq $normalAssetName })
+          if ($normalAsset.Count -ne 1 -or $normalAsset[0].digest -cnotmatch '\Asha256:([0-9a-f]{64})\z') {
+            throw "Target release $env:RELEASE_TAG is missing $normalAssetName with a valid sha256 digest"
+          }
+          $releaseNormalHash = $Matches[1]
+
+          $asset = "fqapp-windows-portable-v$env:VERSION.zip"
+          $portableAsset = @($release.assets | Where-Object { $_.name -ceq $asset })
+          if ($portableAsset.Count -ne 1 -or $portableAsset[0].digest -cne "sha256:$env:ZIP_SHA256") {
+            throw "Target release $env:RELEASE_TAG asset $asset does not match zip_sha256"
+          }
+
+          gh release download --pattern $asset --dir target -- $env:RELEASE_TAG
+          if ($LASTEXITCODE) { throw "Cannot download $asset from $env:RELEASE_TAG" }
+          $zip = (Resolve-Path "target/$asset").Path
+          $signerArgs = @('approve', $zip, $env:ZIP_SHA256, $env:INVENTORY_ID)
+          $index = 0
+          foreach ($entry in ($env:SOURCES -split '[\r\n,;]+')) {
+            $entry = $entry.Trim()
+            if (-not $entry) { continue }
+            $fields = $entry -split '\s+'
+            if ($fields.Count -ne 2 -or $fields[1] -cnotmatch '\A[0-9a-f]{64}\z') {
+              throw "Each sources entry must be '<vX.Y.Z|run:<pack_run_id>> <inventory sha256>': $entry"
+            }
+            $sourceRef = $fields[0]
+            $sourceInventory = $fields[1]
+            $index++
+            $dir = "source-$index"
+            if ($sourceRef -cmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') {
+              $sourceAsset = "fqapp-windows-portable-$sourceRef.zip"
+              gh release download --pattern $sourceAsset --dir $dir -- $sourceRef
+              if ($LASTEXITCODE) { throw "Cannot download $sourceAsset from $sourceRef" }
+            } elseif ($sourceRef -cmatch '\Arun:([0-9]+)\z') {
+              $packRunId = $Matches[1]
+              $srcRun = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$packRunId" | ConvertFrom-Json
+              if ($LASTEXITCODE -or $srcRun.path -cne '.github/workflows/windows-portable-sign.yml' -or $srcRun.conclusion -cne 'success') {
+                throw "Source run $packRunId is not a successful windows-portable-sign.yml run"
+              }
+              gh run download $packRunId --name windows-portable-packed --dir $dir
+              if ($LASTEXITCODE) { throw "Cannot download windows-portable-packed from run $packRunId" }
+            } elseif ($sourceRef -ceq 'preview') {
+              throw "Preview releases are mutable; pass 'run:<pack_run_id>' from the prior pack run instead of 'preview'"
+            } else {
+              throw "Unsupported source reference '$sourceRef'; use v<major>.<minor>.<patch> or run:<pack_run_id>"
+            }
+            $sourceZips = @(Get-ChildItem $dir -Filter 'fqapp-windows-portable-v*.zip')
+            if ($sourceZips.Count -ne 1) { throw "Expected one source portable ZIP for $sourceRef, found $($sourceZips.Count)" }
+            Expand-Archive $sourceZips[0].FullName -DestinationPath "$dir\extracted"
+            $slot = (Resolve-Path "$dir\extracted\versions\A").Path
+            if (-not (Test-Path (Join-Path $slot 'slot.signed'))) { throw "Source slot missing slot.signed: $sourceRef" }
+            $signerArgs += @($slot, $sourceInventory)
+          }
+          if ($index -eq 0) { throw 'sources has no usable entry' }
+
+          $signer = Join-Path $env:RUNNER_TEMP 'portable-tools\Signer.exe'
+          try {
+            $output = $signingKey | & $signer @signerArgs
+          } finally {
+            $signingKey = $null
+          }
+          if ($LASTEXITCODE) { throw 'Signer approve failed' }
+          $output | ForEach-Object { Write-Output $_ }
+          $manifestPath = "$zip.signed"
+          if (-not (Test-Path $manifestPath)) { throw 'Feed manifest was not generated' }
+
+          $feedLines = @(Get-Content $manifestPath)
+          if ($feedLines.Count -lt 7) { throw 'Generated feed manifest is malformed' }
+          $feedBuild = $feedLines[2] -split ' '
+          if ($feedBuild.Count -ne 4 -or $feedBuild[0] -cne $env:CHANNEL -or $feedBuild[2] -cne $env:VERSION -or $feedBuild[3] -cne $releaseNormalHash) {
+            throw "Feed build metadata '$($feedLines[2])' does not match target release $env:RELEASE_TAG ($env:CHANNEL/$env:VERSION/$releaseNormalHash)"
+          }
+          if ($env:CHANNEL -ceq 'release' -and $feedBuild[1] -cne $env:TAG_COMMIT) {
+            throw "Feed commit $($feedBuild[1]) does not match tag $env:RELEASE_TAG ($env:TAG_COMMIT)"
+          }
+
+          gh release upload --clobber -- $env:RELEASE_TAG $manifestPath
+          if ($LASTEXITCODE) { throw 'Release upload failed' }
+          @(
+            '### Windows portable upgrade approved'
+            ''
+            "- Release: ``$env:RELEASE_TAG``"
+            "- Asset: ``$asset.signed``"
+            "- Normal ZIP SHA-256: ``$releaseNormalHash``"
+            ($output | ForEach-Object { "- $_" })
+          ) >> $env:GITHUB_STEP_SUMMARY
+
+  publish-preview-pack:
+    needs: sign
+    if: inputs.mode == 'pack' && inputs.preview_normal_sha256 != ''
+    # Never block a regular release while a reviewer is deciding. Only
+    # serialize the final write with release.yml's preview recreation.
+    concurrency: release-assets-preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: windows/portable/preview_pack.ps1
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-portable-packed
+          path: packed
+      - name: Publish only the approved pack job's ZIP
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ inputs.version }}
+          WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
+          WINDOWS_SHA: ${{ needs.sign.outputs.windows_sha }}
+          PREVIEW_NORMAL_SHA256: ${{ inputs.preview_normal_sha256 }}
+          RELEASE_ID: ${{ needs.sign.outputs.release_id }}
+          PACKED_SHA256: ${{ needs.sign.outputs.zip_sha256 }}
+        run: |
+          ./windows/portable/preview_pack.ps1 publish -ReleaseId $env:RELEASE_ID `
+            -Zip "packed/fqapp-windows-portable-v$env:VERSION.zip" -ZipSHA256 $env:PACKED_SHA256

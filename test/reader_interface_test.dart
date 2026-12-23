@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/reader_page.dart';
 import 'package:fqapp/services/reader_device.dart';
+import 'package:fqapp/services/desktop_platform.dart' show isMediaDesktop;
 import 'package:fqapp/services/listening_session.dart';
 import 'package:fqapp/services/reader_preferences.dart';
 import 'package:fqapp/services/platform_capabilities.dart';
@@ -528,12 +529,19 @@ void main() {
       await pumpReaderWidget(tester, _app(_reader()));
       await pumpReaderAndSettle(tester);
       await _openMenu(tester);
-      // 「听书方式」在「听书」分类里；从底部「界面」打开分类网格。
-      await tester.tap(find.byKey(const ValueKey('reader-settings')));
-      await pumpReaderAndSettle(tester);
-      await openReaderSettingsCategory(tester, 'listening');
-      await tester.ensureVisible(find.text('听书方式'));
-      await tester.tap(find.text('听书方式'));
+      if (isMediaDesktop) {
+        await tester.tap(
+          find.byKey(const ValueKey('desktop-reader-listen-more')),
+        );
+        await pumpReaderAndSettle(tester);
+        await tester.tap(find.text('继续上次听书'));
+      } else {
+        await tester.tap(find.byKey(const ValueKey('reader-settings')));
+        await pumpReaderAndSettle(tester);
+        await openReaderSettingsCategory(tester, 'listening');
+        await tester.ensureVisible(find.text('听书方式'));
+        await tester.tap(find.text('听书方式'));
+      }
       // The entry's busy indicator runs until the source sheet closes.
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
@@ -600,21 +608,20 @@ void main() {
     await pumpReaderWidget(tester, _app(_reader(localOnly: true)));
     await pumpReaderAndSettle(tester);
     await _openMenu(tester);
-    expect(
-      find.byKey(const ValueKey('reader-dock-listen-entry')),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('desktop-reader-listen')), findsOneWidget);
     expect(
       tester
-          .getSemantics(find.byKey(const ValueKey('reader-dock-listen-entry')))
+          .getSemantics(find.byKey(const ValueKey('desktop-reader-listen')))
           .getSemanticsData()
           .hasAction(SemanticsAction.tap),
       isFalse,
     );
-    await tester.tap(find.byKey(const ValueKey('reader-settings')));
+    await tester.tap(find.byKey(const ValueKey('desktop-reader-listen-more')));
     await pumpReaderAndSettle(tester);
-    await openReaderSettingsCategory(tester, 'listening');
-    expect(find.text('听书方式'), findsNothing);
+    await tester.tap(find.text('听书方式'));
+    await pumpReaderAndSettle(tester);
+    expect(find.text('使用自定义在线朗读规则'), findsOneWidget);
+    expect(find.text('使用作品自带音频'), findsNothing);
     expect(find.text('系统朗读'), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());

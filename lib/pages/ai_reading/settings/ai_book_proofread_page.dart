@@ -1202,6 +1202,7 @@ class _AiBookProofreadPageState extends State<AiBookProofreadPage> {
         ? 0.0
         : (processed / bookTotal).clamp(0.0, 1.0);
     final headline = switch (runner.phase) {
+      AiProofreadPhase.running when runner.loadingComments => '正在加载读者留言…',
       AiProofreadPhase.running =>
         '正在校对 第 ${(runner.done + 1).clamp(1, runner.total)} / ${runner.total} 章',
       AiProofreadPhase.stopping => '正在停止…',

@@ -11,8 +11,10 @@ import '../services/library_store.dart';
 import '../services/plugin_manager.dart';
 import '../services/plugin_media_router.dart';
 import '../services/reader_history.dart';
+import '../services/reading_progress.dart';
 import '../services/search_history_store.dart';
 import '../services/shelf_store.dart';
+import '../widgets/book_export_dialog.dart';
 import '../widgets/book_source_error.dart';
 import '../widgets/book_source_switcher.dart';
 import '../widgets/detail/classic_detail_directory_section.dart';
@@ -491,11 +493,13 @@ class PluginNovelDetailPage extends StatefulWidget {
     this.detailLoader,
     this.chaptersLoader,
     this.commentsLoader,
+    this.autoOpenReader = false,
   });
 
   final InstalledPlugin plugin;
   final String bookId;
   final String initialTitle;
+  final bool autoOpenReader;
   final PluginDiscoverItem? initialItem;
   final String channelId;
   final Future<PluginBookDetail> Function(
@@ -528,6 +532,7 @@ class _PluginNovelDetailPageState extends State<PluginNovelDetailPage> {
   bool _inShelf = false;
   bool _expandIntro = false;
   int? _resumeIndex;
+  Map<String, dynamic>? _resumeHistory;
   Object? _error;
 
   String get _scopedBookId =>
@@ -644,25 +649,17 @@ class _PluginNovelDetailPageState extends State<PluginNovelDetailPage> {
     _load();
   }
 
-  Future<void> _loadResume(List<PluginChapterItem> chapters) async {
-    if (_kind != 'book' || chapters.isEmpty) return;
+  Future<void> _loadResume() async {
+    if (_kind != 'book' || _chapters.isEmpty) return;
     try {
-      final saved = await ReaderHistory(
+      final resume = await ReaderHistory(
         LibraryStore.instance,
-      ).load(_scopedBookId);
-      if (!mounted || saved == null) return;
-      final savedId = saved['chapterId']?.toString();
-      var idx = -1;
-      if (savedId != null && savedId.isNotEmpty) {
-        idx = chapters.indexWhere((c) => c.chapterId == savedId);
-      }
-      if (idx < 0 && saved['chapterIndex'] is int) {
-        final raw = saved['chapterIndex'] as int;
-        if (raw >= 0 && raw < chapters.length) idx = raw;
-      }
-      if (idx >= 0) {
-        setState(() => _resumeIndex = idx);
-      }
+      ).bookResume(_scopedBookId, _readerChapters);
+      if (!mounted) return;
+      setState(() {
+        _resumeIndex = resume?.index;
+        _resumeHistory = resume?.history;
+      });
     } catch (_) {
       // Optional history must not block detail page rendering.
     }
@@ -712,10 +709,24 @@ class _PluginNovelDetailPageState extends State<PluginNovelDetailPage> {
       setState(() {
         _detail = d;
         _chapters = ch;
-        _loading = false;
       });
-      unawaited(_loadResume(ch));
       unawaited(_loadComments());
+      if (widget.autoOpenReader && _kind == 'book') {
+        // Keep the loading state until history resolves, so an explicit
+        // directory selection never races an automatic replacement.
+        await _loadResume();
+        if (!mounted) return;
+        final index = _resumeIndex;
+        if (index != null &&
+            widget.plugin.supportsContent &&
+            ModalRoute.isCurrentOf(context) == true) {
+          unawaited(_openInMainReader(index, replace: true));
+          return;
+        }
+      } else {
+        unawaited(_loadResume());
+      }
+      setState(() => _loading = false);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -734,36 +745,39 @@ class _PluginNovelDetailPageState extends State<PluginNovelDetailPage> {
     ).showSnackBar(SnackBar(content: Text(added ? '已加入书架' : '已移出书架')));
   }
 
-  Future<void> _openInMainReader(int index) async {
+  Future<void> _openInMainReader(int index, {bool replace = false}) async {
     if (!widget.plugin.supportsContent) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('「${widget.plugin.name}」不提供正文，请切换书源后再找这本书')),
       );
       return;
     }
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => ReaderPage(
-          bookId: _scopedBookId,
-          title: _detail?.title ?? widget.initialTitle,
-          cover: _coverUrl,
-          chapters: _readerChapters,
-          startIndex: index,
-          localOnly: true,
-          canRefreshChapter: true,
-          shelfItem: _buildShelfItem(),
-          chapterLoader: (chapter) async {
-            final res = await PluginManager.instance.content(
-              widget.plugin,
-              widget.bookId,
-              chapter.itemId,
-            );
-            return res.paragraphs.join('\n');
-          },
-        ),
+    final route = MaterialPageRoute<void>(
+      builder: (_) => ReaderPage(
+        bookId: _scopedBookId,
+        title: _detail?.title ?? widget.initialTitle,
+        cover: _coverUrl,
+        chapters: _readerChapters,
+        startIndex: index,
+        localOnly: true,
+        canRefreshChapter: true,
+        shelfItem: _buildShelfItem(),
+        chapterLoader: (chapter) async {
+          final res = await PluginManager.instance.content(
+            widget.plugin,
+            widget.bookId,
+            chapter.itemId,
+          );
+          return res.paragraphs.join('\n');
+        },
       ),
     );
-    if (mounted) unawaited(_loadResume(_chapters));
+    if (replace) {
+      await Navigator.of(context).pushReplacement(route);
+      return;
+    }
+    await Navigator.of(context).push(route);
+    if (mounted) unawaited(_loadResume());
   }
 
   Future<void> _openDirectory() async {
@@ -972,6 +986,21 @@ class _PluginNovelDetailPageState extends State<PluginNovelDetailPage> {
         actions: [
           if (_kind == 'book' && chapters.isNotEmpty)
             IconButton(
+              key: const Key('detail_action_export'),
+              tooltip: '导出书籍',
+              onPressed: () => unawaited(
+                showBookExportFlow(
+                  context,
+                  item: media,
+                  authorOverride: author,
+                  coverOverride: media.cover,
+                  initialChapters: chapters,
+                ),
+              ),
+              icon: const Icon(LucideIcons.hard_drive_download, size: 20),
+            ),
+          if (_kind == 'book' && chapters.isNotEmpty)
+            IconButton(
               key: const Key('detail_action_ai'),
               tooltip: '本书 AI 阅读优化',
               onPressed: () => Navigator.push(
@@ -1085,6 +1114,17 @@ class _PluginNovelDetailPageState extends State<PluginNovelDetailPage> {
                                   ),
                                   resumeIndex: _resumeIndex,
                                   chapterCount: chapters.length,
+                                  kind: _kind,
+                                  progressPercent:
+                                      _resumeIndex != null &&
+                                          chapters.isNotEmpty
+                                      ? computeReadingProgress(
+                                          kind: _kind,
+                                          history: _resumeHistory,
+                                          episodeOverride: _resumeIndex,
+                                          totalUnits: chapters.length,
+                                        ).percent
+                                      : null,
                                   emptyMessage: widget.plugin.supportsChapters
                                       ? '暂无章节目录'
                                       : '当前书源不提供章节目录',

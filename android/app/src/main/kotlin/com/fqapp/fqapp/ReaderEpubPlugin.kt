@@ -367,6 +367,18 @@ private class ReaderEpubView(
                     result?.error("PREPARE_REQUIRED", "跨章跳转须先准备目标章节投影", null); return
                 }
                 value.put("requestId", "native-${++sequence}")
+                val name = value.optString("name")
+                if ((name == "page" || name == "fraction") && !value.optBoolean("animate", true)) {
+                    val iter = movements.iterator()
+                    while (iter.hasNext()) {
+                        val queued = iter.next()
+                        val queuedName = queued.value.optString("name")
+                        if ((queuedName == "page" || queuedName == "fraction") && !queued.value.optBoolean("animate", true)) {
+                            queued.result?.success(null)
+                            iter.remove()
+                        }
+                    }
+                }
                 movements.add(Movement(value, result)); dispatchMovement()
             }
             "decorations" -> {

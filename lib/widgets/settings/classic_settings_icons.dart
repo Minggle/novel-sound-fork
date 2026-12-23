@@ -25,6 +25,7 @@ IconData classicSettingsIcon(String title, IconData fallback) =>
       'Legado 书源' => LucideIcons.file_search,
       '核心库' => LucideIcons.layers,
       '服务' || '网络与服务' || '接口服务' => LucideIcons.wifi,
+      '线路与接口' => LucideIcons.server,
       '代理设置' => LucideIcons.arrow_right_left,
       '局域网传书' => LucideIcons.router,
       '关于' => LucideIcons.info,

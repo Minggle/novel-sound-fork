@@ -544,6 +544,7 @@ class _AiFeedbackDetailSheetState extends State<AiFeedbackDetailSheet> {
               subtitle: '正文版本 ${_case.canonicalVersion}',
               value: _chapterText,
             ),
+            _FieldRow(title: '来源', value: aiFeedbackSourceLabel(_case)),
             _kindPicker(palette),
             if (_case.kind == AiFeedbackKind.good)
               _FieldRow(
@@ -845,6 +846,7 @@ class _AiFeedbackDetailSheetState extends State<AiFeedbackDetailSheet> {
             '第 ${_case.anchor.paragraphIndex + 1} 段',
       ),
       ('正文哈希', _case.canonicalHash),
+      ('来源', aiFeedbackSourceLabel(_case)),
       if (protection != null) ('保护 ID', protection.protectionId),
       if (protection?.approvedEdit?.sourceEditIndex != null)
         ('保护来源 edit 序号', '${protection!.approvedEdit!.sourceEditIndex}'),

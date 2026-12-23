@@ -141,6 +141,23 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
     }
   }
 
+  bool get _canExportSingleSelected {
+    final selected = _selectedShelfEntries;
+    return selected.length == 1 && selected.single.item.kind == 'book';
+  }
+
+  Future<void> _exportSelectedBook() async {
+    final selected = _selectedShelfEntries;
+    if (selected.length != 1) return;
+    final target = selected.single;
+    if (target.item.kind != 'book') {
+      _showSnack('仅小说书籍支持导出为 TXT 或 EPUB');
+      return;
+    }
+    _exitEdit();
+    await _exportShelfBook(target);
+  }
+
   Future<void> _editSelectedBookInfo() async {
     final selected = _selectedShelfEntries;
     if (selected.length != 1) return;
@@ -183,46 +200,27 @@ mixin _LibraryPageActions on _LibraryPageStateBase {
       case ShelfQuickAction.moveCategory:
         await _moveSingleToCategory(entry);
       case ShelfQuickAction.exportEpub:
-        await _exportImportedBookEpub(entry.item.id);
+        await _exportShelfBook(entry);
       case ShelfQuickAction.remove:
         await _removeSingleFromShelf(entry);
     }
   }
 
-  Future<void> _exportImportedBookEpub(String bookId) async {
-    if (_exportingImportedEpub || !ImportedBookStore.isLocalBookId(bookId)) {
+  Future<void> _exportShelfBook(_ShelfEntry entry) async {
+    if (_exportingImportedEpub) return;
+    if (entry.item.kind != 'book') {
+      _showSnack('仅小说书籍支持导出为 TXT 或 EPUB');
       return;
     }
     _exportingImportedEpub = true;
-    _showSnack('正在从本地章节生成 EPUB…');
-    final exporter = BookEpubExport(sink: const PlatformEpubSink());
     try {
-      final source = await loadImportedBookEpubSource(
-        ImportedBookStore.instance,
-        bookId,
+      await showBookExportFlow(
+        context,
+        item: entry.item,
+        authorOverride: entry.item.author,
+        coverOverride: entry.item.cover,
       );
-      if (source == null) {
-        _showSnack('导出失败：找不到可用的本地 TXT / EPUB 章节');
-        return;
-      }
-      await exporter.start(
-        bookId: source.book.id,
-        title: source.book.title,
-        author: source.book.author,
-        directoryLoader: (_) async => source.chapters,
-        chapterLoader: (chapter) async =>
-            source.chapterBodies[chapter.itemId] ??
-            (throw StateError('本地章节正文不可用')),
-        sourceResources: source.resources,
-        coverBytes: source.coverBytes,
-        coverExtension: source.coverExtension,
-      );
-      final message = exporter.value.message;
-      if (message != null) _showSnack(message);
-    } catch (_) {
-      _showSnack('导出失败：本地书籍读取失败，未写入文件');
     } finally {
-      exporter.dispose();
       _exportingImportedEpub = false;
     }
   }

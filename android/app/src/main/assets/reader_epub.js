@@ -280,7 +280,8 @@
     const scrolling = document.scrollingElement || document.documentElement;
     const maxScroll = Math.max(0, options.embedded ? contentHeight() - height : options.paged ? scrolling.scrollWidth - width : scrolling.scrollHeight - height);
     pages = Math.max(1, Math.ceil((maxScroll - .5) / (options.paged ? width : height)) + 1);
-    page = clamp(options.paged ? Math.round(scrollX / width) : Math.floor((options.embedded ? clipTop : scrollY) / height), 0, pages - 1);
+    const scrollPos = options.embedded ? clipTop : scrollY;
+    page = clamp(options.paged ? Math.round(scrollX / width) : (maxScroll > 0 && scrollPos >= maxScroll - 1 ? pages - 1 : Math.floor(scrollPos / height)), 0, pages - 1);
     return maxScroll;
   }
   function contentHeight() {
@@ -774,7 +775,7 @@
       }
       const scroll=clamp(-box.top,0,chapterMax),count=Math.max(1,Math.ceil((chapterMax-.5)/viewport)+1);
       const point=child(item).measure(bounds.offset,bounds.offset).rect,anchorRect=translateRect(point,box.top);
-      const result=emit(Object.assign({type:type||'position',authoritative:true,moving:!!moving,requestId:id||null,scroll,maxScroll:chapterMax,viewportHeight:viewport,viewportWidth:innerWidth,viewportY:anchorRect?anchorRect.top:box.top,anchorRect,pageIndex:clamp(Math.floor(scroll/viewport),0,count-1),pageCount:count},bounds),item);
+      const result=emit(Object.assign({type:type||'position',authoritative:true,moving:!!moving,requestId:id||null,scroll,maxScroll:chapterMax,viewportHeight:viewport,viewportWidth:innerWidth,viewportY:anchorRect?anchorRect.top:box.top,anchorRect,pageIndex:clamp(chapterMax>0&&scroll>=chapterMax-1?count-1:Math.floor(scroll/viewport),0,count-1),pageCount:count},bounds),item);
       state.lastAnchor={docKey:item.docKey,offset:bounds.offset,viewportY:anchorRect?anchorRect.top:Math.max(0,box.top)};
       if(scrollY<viewport*.65&&state.hasPrevious)requestEdge(-1);
       if(maxScroll()-scrollY<viewport*.65&&state.hasNext)requestEdge(1);
@@ -867,7 +868,7 @@
           const delta=name==='scrollAdvance'?number(value.delta,number(value.amount,innerHeight*.1)):direction*innerHeight*.85;
           if(delta>0?scrollY>=max-1:scrollY<=1){requestEdge(delta>0?1:-1,id);return;}
           scrollTo(0,clamp(scrollY+delta,0,max));
-        }else if(name==='page')scrollTo(0,clamp(item.host.offsetTop+Math.max(0,Math.floor(number(value.index,0)))*innerHeight,0,max));
+        }else if(name==='page')scrollTo(0,clamp(item.host.offsetTop+Math.min(Math.max(0,item.height-innerHeight),Math.max(0,Math.floor(number(value.index,0)))*innerHeight),0,max));
         else if(name==='fraction')scrollTo(0,clamp(item.host.offsetTop+Math.max(0,item.height-innerHeight)*clamp(number(value.fraction,0),0,1),0,max));
         else{
           const offset=value.fragment?child(item).fragmentSource(value.fragment):number(value.offset,0);

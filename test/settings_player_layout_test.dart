@@ -278,7 +278,7 @@ void main() {
 
         await openCategory(tester, '数据与同步');
         expect(find.text('离线缓存'), findsOneWidget);
-        expect(find.text('统一查看小说、短剧和听书缓存并清理占用'), findsOneWidget);
+        expect(find.text('查看下载进度、重试失败任务并清理离线缓存占用'), findsOneWidget);
         Navigator.of(tester.element(find.byType(SettingsCategoryPage))).pop();
         await tester.pumpAndSettle();
 

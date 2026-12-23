@@ -107,13 +107,13 @@ class NativePlayerPlugin internal constructor(
 
         @Volatile private var instance: NativePlayerPlugin? = null
 
-        fun dispatchNotificationAction(action: String) {
+        fun dispatchNotificationAction(action: String, extras: Map<String, Any> = emptyMap()) {
             instance?.let { plugin ->
                 plugin.handler.post {
                     if (plugin.attachedToEngine) {
                         plugin.methodChannel.invokeMethod(
                             "onNotificationAction",
-                            mapOf("action" to action)
+                            extras + ("action" to action)
                         )
                     }
                 }
@@ -567,6 +567,10 @@ class NativePlayerPlugin internal constructor(
                 val intent = Intent(context, ListenKeepAliveService::class.java).apply {
                     putExtra(ListenKeepAliveService.EXTRA_TITLE, call.argument<String>("title"))
                     putExtra(ListenKeepAliveService.EXTRA_EPISODE, call.argument<String>("episode"))
+                    putExtra(ListenKeepAliveService.EXTRA_OWNER, call.argument<String>("owner"))
+                    putExtra(ListenKeepAliveService.EXTRA_CHAPTER_ID, call.argument<String>("chapterId"))
+                    putExtra(ListenKeepAliveService.EXTRA_SEEK_SUPPORTED, call.argument<Boolean>("seekSupported") == true)
+                    putExtra(ListenKeepAliveService.EXTRA_TEXT_PERCENT, call.argument<Int>("textProgressPercent") ?: -1)
                     // 通知大图与媒体卡封面用当前作品封面（issue #123）。空串时
                     // 服务退回应用图标。
                     putExtra(
@@ -576,6 +580,10 @@ class NativePlayerPlugin internal constructor(
                     putExtra(
                         ListenKeepAliveService.EXTRA_PLAYING,
                         call.argument<Boolean>("playing") ?: true
+                    )
+                    putExtra(
+                        ListenKeepAliveService.EXTRA_PLAY_WHEN_READY,
+                        call.argument<Boolean>("playWhenReady") ?: call.argument<Boolean>("playing") ?: true
                     )
                     putExtra(
                         ListenKeepAliveService.EXTRA_HAS_PREV,
@@ -1218,7 +1226,19 @@ class NativePlayerPlugin internal constructor(
         if (!attachedToEngine) return
         // ExoPlayer's output replacement waits for its renderer messages here.
         // Posting this work would let SurfaceHolder destroy the old output first.
-        players[playerId]?.videoOutput?.detachPictureInPictureSurface(surface, generation, reason)
+        val instance = players[playerId] ?: return
+        instance.videoOutput.detachPictureInPictureSurface(surface, generation, reason)
+        // Re-sync rotation correction back to Flutter's SurfaceProducer/Texture
+        // on the next looper turn so rotated streams do not stay double-rotated
+        // after leaving PiP.
+        handler.post {
+            if (!attachedToEngine || players[playerId] !== instance) return@post
+            try {
+                publishVideoSize(instance, instance.player.videoSize)
+            } catch (error: Throwable) {
+                Log.w(TAG, "video size delivery after PiP detach failed for player $playerId", error)
+            }
+        }
     }
 
     private fun publishVideoSize(instance: PlayerInstance, videoSize: VideoSize) {

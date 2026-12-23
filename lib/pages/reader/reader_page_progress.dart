@@ -3,6 +3,12 @@ part of '../reader_page.dart';
 /// Paging layout, scroll/progress persistence, chapter turns and e-ink refresh
 /// bookkeeping.
 extension _ReaderPageProgress on _ReaderPageState {
+  /// True while the layout on screen may still belong to the previous page
+  /// mode or slice job; callers must not write the reading anchor from it.
+  bool get _layoutInTransition =>
+      _foregroundLayoutJob != null ||
+      (_chapterLayout != null && _layoutMode != _effectivePageMode);
+
   ReaderLayoutSpec _readerLayoutSpec(BoxConstraints constraints) =>
       ReaderLayoutSpec(
         viewport: constraints.biggest,
@@ -35,12 +41,22 @@ extension _ReaderPageProgress on _ReaderPageState {
         _layoutDisplayRevision == _aiRevision) {
       return existing;
     }
-    return _prepareLayout(constraints);
+    return _prepareLayout(constraints, allowSliced: false)!;
   }
 
-  ReaderChapterLayout _prepareLayout(BoxConstraints constraints) {
+  bool _layoutRulesMatchStores(ReaderChapterLayout layout) =>
+      layout.highlightRuleRevision ==
+          ReaderHighlightRuleStore.instance.revision &&
+      layout.characterRuleRevision == ReaderCharacterStore.instance.revision;
+
+  ReaderChapterLayout? _prepareLayout(
+    BoxConstraints constraints, {
+    bool allowSliced = true,
+  }) {
     final spec = _readerLayoutSpec(constraints);
     if (_chapterLayout?.spec == spec &&
+        _chapterLayout!.spec.sameVisual(spec) &&
+        _layoutRulesMatchStores(_chapterLayout!) &&
         _layoutMode == _effectivePageMode &&
         _layoutIdeasRevision == _ideasRevision &&
         _layoutUnderlineRevision == _underlineRevision &&
@@ -59,6 +75,7 @@ extension _ReaderPageProgress on _ReaderPageState {
     final bubblesVisible = _preferences.showParagraphBubbles;
     final reusable =
         _chapterLayout?.spec == spec &&
+        _layoutRulesMatchStores(_chapterLayout!) &&
         _layoutIdeasRevision == _ideasRevision &&
         _layoutUnderlineRevision == _underlineRevision &&
         _layoutBubblesVisible == bubblesVisible &&
@@ -69,6 +86,7 @@ extension _ReaderPageProgress on _ReaderPageState {
     if (!_paged &&
         !_needsRestore &&
         previous != null &&
+        _layoutRulesMatchStores(previous) &&
         previous.spec != spec &&
         previous.spec.hasSameLayoutExceptHeight(spec) &&
         _layoutIdeasRevision == _ideasRevision &&
@@ -79,11 +97,7 @@ extension _ReaderPageProgress on _ReaderPageState {
       final joinedPosition = _joinedKey.currentState?.position;
       final scroll = _joined
           ? (joinedPosition?.index == _index ? joinedPosition?.scroll : null)
-          : (_scrollController.hasClients
-                ? (_preferences.textLayoutMode == ReaderTextLayoutMode.vertical
-                      ? -_scrollController.offset
-                      : _scrollController.offset)
-                : null);
+          : (_scrollController.hasClients ? _scrollController.offset : null);
       if (scroll != null) {
         heightChangeRemainder =
             scroll - previous.scrollForTextOffset(_textOffset);
@@ -92,39 +106,41 @@ extension _ReaderPageProgress on _ReaderPageState {
     final layoutChapter = _chapter;
     final layoutIdeas = _ideas;
     var layout = reusable
-        ? _chapterLayout!
-        : _takePreparedLayout(spec, bubblesVisible) ??
-              ReaderChapterLayout(
-                title: _chapter.title,
-                content: _chapterContent,
-                replacement: _replacement,
-                spec: spec,
-                inlineImages: _readerSceneImages(_chapter.itemId),
-                inlineImageHeight: _readerSceneHeight,
-                illustrationScope: _illustrationScopeFor(layoutChapter),
-                paragraphBubbles: bubblesVisible
-                    ? _ideas.bubbleCounts
-                    : const {},
-                paragraphBubbleVariants: bubblesVisible
-                    ? _ideas.bubbleVariants
-                    : const {},
-                underlinedParagraphs: _underlines,
-                paragraphUnderlineColors: {
-                  for (final entry in _paragraphUnderlineColors.entries)
-                    entry.key: Color(entry.value),
-                },
-                defaultParagraphUnderlineColor:
-                    _effectivePreset.selectionUnderlineColor,
-                bubbleBuilder: bubblesVisible
-                    ? (paraIndex, count, variant) => _buildParagraphBubble(
-                        paraIndex,
-                        count,
-                        variant,
-                        sourceChapter: layoutChapter,
-                        sourceIdeas: layoutIdeas,
-                      )
-                    : null,
-              );
+        ? _chapterLayout!.withVisualSpec(spec)
+        : _takePreparedLayout(spec, bubblesVisible);
+    if (layout == null) {
+      if (allowSliced) {
+        layout = _stepForegroundLayout(
+          spec,
+          bubblesVisible,
+          layoutChapter,
+          layoutIdeas,
+        );
+        if (layout == null) return null;
+      } else {
+        final builder = _createChapterLayoutBuilder(
+          chapter: layoutChapter,
+          content: _chapterContent,
+          replacement: _replacement,
+          spec: spec,
+          ideas: layoutIdeas,
+          underlines: _underlines,
+          underlineColors: _paragraphUnderlineColors,
+          bubblesVisible: bubblesVisible,
+          bubbleBuilder: bubblesVisible
+              ? (paraIndex, count, variant) => _buildParagraphBubble(
+                  paraIndex,
+                  count,
+                  variant,
+                  sourceChapter: layoutChapter,
+                  sourceIdeas: layoutIdeas,
+                )
+              : null,
+        );
+        builder.measureAll();
+        layout = builder.result!;
+      }
+    }
     _layoutIdeasRevision = _ideasRevision;
     _layoutUnderlineRevision = _underlineRevision;
     _layoutBubblesVisible = bubblesVisible;
@@ -176,6 +192,7 @@ extension _ReaderPageProgress on _ReaderPageState {
       layout = layout.withPageStartAt(_textOffset);
     }
     _chapterLayout = layout;
+    _desktopComments?.rememberQuote(_chapter, layout);
     _pageIndex = layout.pageForOffset(_textOffset);
     _needsRestore = false;
     _progressReady = false;
@@ -242,28 +259,57 @@ extension _ReaderPageProgress on _ReaderPageState {
   ReaderChapterLayout? _takePreparedLayout(
     ReaderLayoutSpec spec,
     bool bubblesVisible,
-  ) {
+  ) => _takePreparedLayoutFor(
+    chapter: _chapter,
+    spec: spec,
+    bubblesVisible: bubblesVisible,
+    contentText: _content,
+    replacement: _replacement,
+    ideas: _ideas,
+    underlines: _underlines,
+    paragraphUnderlineColors: _paragraphUnderlineColors,
+  );
+
+  ReaderChapterLayout? _takePreparedLayoutFor({
+    required Chapter chapter,
+    required ReaderLayoutSpec spec,
+    required bool bubblesVisible,
+    required String contentText,
+    required TextReplacementResult? replacement,
+    required ChapterIdeas ideas,
+    required Set<int> underlines,
+    required Map<int, int> paragraphUnderlineColors,
+  }) {
     if (_preparedLayouts.isEmpty) return null;
-    final key = _preparedLayoutKey(_chapter, spec, bubblesVisible);
+    final key = _preparedLayoutKey(chapter, spec, bubblesVisible);
     final prepared = _preparedLayouts.remove(key);
     if (prepared == null) return null;
-    if (prepared.spec != spec ||
-        prepared.contentText != _content ||
-        prepared.replacementSignature != _replacementSignature(_replacement) ||
-        !_sameChapterIdeas(prepared.ideas, _ideas) ||
-        !setEquals(prepared.underlines, _underlines) ||
+    if (prepared.chapterId != chapter.itemId ||
+        prepared.version != chapter.version ||
+        prepared.spec != spec ||
+        prepared.contentText != contentText ||
+        prepared.replacementSignature != _replacementSignature(replacement) ||
+        !_sameChapterIdeas(prepared.ideas, ideas) ||
+        !setEquals(prepared.underlines, underlines) ||
         !mapEquals(
           prepared.paragraphUnderlineColors,
-          _paragraphUnderlineColors,
+          paragraphUnderlineColors,
         )) {
       return null;
     }
-    return prepared.layout;
+    if (prepared.layout.spec != spec ||
+        !_layoutRulesMatchStores(prepared.layout)) {
+      return null;
+    }
+    return prepared.layout.withVisualSpec(spec);
   }
 
   void _onScroll() {
     _saveTimer?.cancel();
-    if (!_progressReady || _paged) return;
+    // While a sliced foreground layout is pending, the old layout can still be
+    // on screen in the new page mode; its scroll offset must not overwrite the
+    // reading position before the fresh layout restores it.
+    if (!_progressReady || _paged || _layoutInTransition) return;
     if (_progressPreviewActive || _settingsPreviewActive) {
       _captureScrollProgress(updateTextOffset: !_settingsPreviewActive);
       return;
@@ -306,6 +352,9 @@ extension _ReaderPageProgress on _ReaderPageState {
 
   void _captureScrollProgress({bool updateTextOffset = false}) {
     if (_nativeEpub) return;
+    // A held layout from another page mode keeps the previous anchor; its
+    // scroll offset belongs to the new mode and must not replace it.
+    if (_layoutInTransition) return;
     final layout = _chapterLayout;
     if (_paged) {
       if (layout != null) {
@@ -317,8 +366,6 @@ extension _ReaderPageProgress on _ReaderPageState {
     if (!_scrollController.hasClients) return;
     _lastPosition = _joined
         ? _joinedKey.currentState?.position?.scroll ?? _lastPosition
-        : _preferences.textLayoutMode == ReaderTextLayoutMode.vertical
-        ? -_scrollController.offset
         : _scrollController.offset;
     _lastMaxScroll = _joined
         ? layout?.maxScroll ?? 0
@@ -335,7 +382,12 @@ extension _ReaderPageProgress on _ReaderPageState {
     }
     // Layout restoration and explicit location jumps also report a page. They
     // already own the exact text anchor; only a real page change replaces it.
-    if (!_progressReady || _changingChapter || page == _pageIndex) return;
+    if (!_progressReady ||
+        _changingChapter ||
+        _layoutInTransition ||
+        page == _pageIndex) {
+      return;
+    }
     if (_autoRead.isActive) _resetAutoRead();
     // Turning the page cancels the selection: the handles belong to the text,
     // the action bar's anchor would be stale. Reselecting is one long press.
@@ -351,9 +403,8 @@ extension _ReaderPageProgress on _ReaderPageState {
     }
     if (_progressPreviewActive || _settingsPreviewActive) return;
     _keepChapterEndAnchor = false;
-    // PageView reports the new page around the animation midpoint. Do not
-    // start Hive writes, sync capture and AI prefetch in the remaining frames.
-    // Consecutive turns coalesce; chapter changes and dispose still save directly.
+    // Coalesce progress writes and AI prefetch during consecutive turns.
+    // Chapter changes and disposal still save directly.
     _saveTimer?.cancel();
     void save() {
       if (!mounted) return;
@@ -481,7 +532,7 @@ extension _ReaderPageProgress on _ReaderPageState {
     if (!_progressReady || _changingChapter || _loading) return;
     if (direction < 0) {
       if (_index == 0) {
-        _showMessage('已是第一页');
+        _showMessage('已是第一页', pageBoundary: true);
       } else {
         await _prev(startAtEnd: true, fromGesture: _autoReadResumeAfterGesture);
       }
@@ -513,9 +564,16 @@ extension _ReaderPageProgress on _ReaderPageState {
           _bookmarkedPagesFor(layout).contains(_pageIndex),
       bookmarkColor: _effectivePreset.selectionAccentColor,
       rippleOriginY: _pagedKey.currentState?.rippleOriginY ?? 0.5,
-      queuedDirections: _preferences.pageTurnStyle.usesPageShader
-          ? _pagedKey.currentState?.pendingTurnDirections ?? <int>[]
-          : <int>[],
+      chrome: ReaderPageChromeSnapshot(
+        chapterTitle: _displayChapterTitle,
+        chapterIndex: _index,
+        chapterCount: _chapters.length,
+        pageIndex: _pageIndex,
+        pageCount: _readerPageCount,
+        progress: _chapterProgress(),
+      ),
+      queuedDirections:
+          _pagedKey.currentState?.pendingTurnDirections ?? <int>[],
     );
   }
 
@@ -534,10 +592,16 @@ extension _ReaderPageProgress on _ReaderPageState {
         ++_ideasRevision;
       }
       if (pendingUnderlines != null) {
+        final underlinesChanged =
+            !setEquals(_underlines, pendingUnderlines.ids) ||
+            !mapEquals(
+              _paragraphUnderlineColors,
+              pendingUnderlines.paragraphColors,
+            );
         _underlines = pendingUnderlines.ids;
         _paragraphUnderlineColors = pendingUnderlines.paragraphColors;
         _rangeUnderlines = pendingUnderlines.ranges;
-        ++_underlineRevision;
+        if (underlinesChanged) ++_underlineRevision;
       }
     });
   }
@@ -550,6 +614,11 @@ extension _ReaderPageProgress on _ReaderPageState {
     // Turning AI display off is also a signal to stop spending on chapters
     // the reader may never display in optimized mode.
     if (effective.displayMode != AiDisplayMode.aiOptimized) return;
+    // 与 maybePrefetch 保持同一门槛：未同意/本机停用时不拉评论也不预取。
+    if (!controller.settings.device.hasCloudConsent ||
+        controller.settings.device.deviceDisabled) {
+      return;
+    }
     if (_index + 1 >= _chapters.length) return;
     final progress = _paged
         ? ((_readerPageCount ?? 1) > 1
@@ -558,6 +627,8 @@ extension _ReaderPageProgress on _ReaderPageState {
         : (_lastMaxScroll > 0
               ? (_lastPosition / _lastMaxScroll).clamp(0.0, 1.0)
               : 0.0);
+    // 进度未到阈值时不排预取，避免每滚动一次都拉正文和读者评论。
+    if (progress < effective.prefetchTriggerRatio) return;
     final sourceIndex = _index;
     final ahead = effective.maxPrefetchChapters.clamp(1, 3);
     for (var offset = 1; offset <= ahead; offset++) {
@@ -595,6 +666,8 @@ extension _ReaderPageProgress on _ReaderPageState {
         return;
       }
       final content = ChapterContent.fromCacheText(loaded.text);
+      // 预取的结果要和用户自己点校对时一致，所以同样带上读者留言；评论改
+      // 成惰性加载，只有真正要发模型请求（未命中正式缓存等）时才拉取。
       await AiReadingController.instance.maybePrefetch(
         bookId: widget.bookId,
         nextChapterId: chapter.itemId,
@@ -602,6 +675,12 @@ extension _ReaderPageProgress on _ReaderPageState {
         nextContent: content,
         nextChapterVersion: chapter.version,
         chapterProgress: progress,
+        commentsLoader: () => _chapterReaderComments(
+          itemId: chapter.itemId,
+          version: chapter.version,
+          content: content,
+          title: chapter.title,
+        ),
       );
     } catch (_) {
       // Prefetch is opportunistic; reading stays on the current chapter.
@@ -630,6 +709,13 @@ extension _ReaderPageProgress on _ReaderPageState {
     final item = widget.shelfItem;
     final source = item?.source ?? (shuqiId != null ? shuqiSourceId : 'fanqie');
     final contentId = shuqiId ?? item?.id ?? widget.bookId;
+    final isLastChapter = _chapters.isNotEmpty && index >= _chapters.length - 1;
+    final onPagedLastPage =
+        (_paged || _nativeEpub) &&
+        _chapterLayout != null &&
+        _chapterLayout!.pages.isNotEmpty &&
+        _pageIndex >= _chapterLayout!.pages.length - 1;
+    final completed = isLastChapter && (onPagedLastPage || progress >= 1.0);
     final entry = {
       'id': widget.bookId,
       'kind': 'book',
@@ -650,10 +736,31 @@ extension _ReaderPageProgress on _ReaderPageState {
             )
           : _chapterLayout?.sourceOffsetForDisplay(_textOffset) ?? _textOffset,
       'progress': progress,
+      if (completed) 'completed': true,
       'cover': widget.cover,
       'time': DateTime.now().millisecondsSinceEpoch,
     };
     await _history.save(entry, createHistory: createHistory);
+  }
+
+  double _pagedProgressFor(
+    ReaderChapterLayout layout,
+    int pageIndex, {
+    int? chapterIndex,
+  }) {
+    if (_chapters.isEmpty) return 0;
+    if (chapterIndex == null &&
+        identical(layout, _chapterLayout) &&
+        pageIndex == _pageIndex) {
+      return _chapterProgress();
+    }
+    final offset = layout.pages.isEmpty
+        ? 0
+        : layout.pages[pageIndex.clamp(0, layout.pages.length - 1)].start;
+    final fraction = layout.sourceTextLength > 0
+        ? layout.sourceOffsetForDisplay(offset) / layout.sourceTextLength
+        : 0.0;
+    return ((chapterIndex ?? _index) + fraction) / _chapters.length;
   }
 
   double _chapterProgress({double? position, double? maxScroll, int? index}) {
@@ -689,9 +796,7 @@ extension _ReaderPageProgress on _ReaderPageState {
     final fraction = denominator > 0
         ? (position ??
                   (_scrollController.hasClients
-                      ? (vertical
-                            ? -_scrollController.offset
-                            : _scrollController.offset)
+                      ? _scrollController.offset
                       : 0)) /
               denominator
         : 0.0;
@@ -741,7 +846,10 @@ extension _ReaderPageProgress on _ReaderPageState {
         return;
       }
       final turn = _captureChapterTurn(-1);
-      _setState(() => _index--);
+      _setState(() {
+        _index--;
+        _followDesktopChapter();
+      });
       await _load(startAtEnd: startAtEnd, chapterTurn: turn);
     } finally {
       _changingChapter = false;
@@ -764,7 +872,11 @@ extension _ReaderPageProgress on _ReaderPageState {
     final generation = ++_readerNavigationGeneration;
     if (_changingChapter) return;
     if (_index >= _chapters.length - 1) {
-      _showMessage('已是最后一章');
+      if (automatic) {
+        _showMessage('已是最后一章', pageBoundary: true);
+      } else {
+        unawaited(_maybeOfferBookEndRecommendation());
+      }
       return;
     }
     // 同 [_prev]：主动翻到下一章也要退出跟随。
@@ -783,7 +895,10 @@ extension _ReaderPageProgress on _ReaderPageState {
         return;
       }
       final turn = _captureChapterTurn(1);
-      _setState(() => _index++);
+      _setState(() {
+        _index++;
+        _followDesktopChapter();
+      });
       await _load(chapterTurn: turn);
     } finally {
       _changingChapter = false;
@@ -837,7 +952,10 @@ extension _ReaderPageProgress on _ReaderPageState {
           isCurrent?.call() == false) {
         return;
       }
-      _setState(() => _index = index);
+      _setState(() {
+        _index = index;
+        _followDesktopChapter();
+      });
       await _load();
     } finally {
       _changingChapter = false;
@@ -847,7 +965,18 @@ extension _ReaderPageProgress on _ReaderPageState {
     }
   }
 
-  Future<void> _turnPage(int direction, {bool automatic = false}) async {
+  Future<void> _turnPage(
+    int direction, {
+    bool automatic = false,
+    bool fromKey = false,
+  }) async {
+    if (fromKey &&
+        _paged &&
+        (_changingChapter ||
+            _loading ||
+            (_pagedKey.currentState?.isTurning ?? false))) {
+      return;
+    }
     if (!automatic) {
       _pauseAutoReadForGesture();
       if (_autoRead.isActive) _resetAutoRead();
@@ -867,7 +996,8 @@ extension _ReaderPageProgress on _ReaderPageState {
         if (!automatic &&
             _paged &&
             !einkModeNotifier.value &&
-            _preferences.pageTurnStyle.usesPageShader) {
+            _preferences.pageTurnStyle != ReaderPageTurnStyle.none &&
+            !_preferences.instantSwipeTurn) {
           if (turn != null && turn.queuedDirections.length < 3) {
             turn.queuedDirections.add(direction.sign);
           } else if (turn == null &&
@@ -909,7 +1039,11 @@ extension _ReaderPageProgress on _ReaderPageState {
         return;
       }
       if (_paged) {
-        await _pagedKey.currentState?.turnPage(direction, animate: !automatic);
+        await _pagedKey.currentState?.turnPage(
+          direction,
+          animate: !automatic,
+          fromKey: fromKey,
+        );
         return;
       }
       // 滚动模式的离散翻页（音量键/点按边缘/自动翻页）记一次，连续拖拽不计入。
@@ -920,28 +1054,19 @@ extension _ReaderPageProgress on _ReaderPageState {
       if (!_scrollController.hasClients) return;
       final position = _scrollController.position;
       const boundaryTolerance = 2.0;
-      final vertical =
-          _preferences.textLayoutMode == ReaderTextLayoutMode.vertical;
       if (direction < 0 &&
-          (vertical
-              ? position.pixels >= position.maxScrollExtent - boundaryTolerance
-              : position.pixels <=
-                    position.minScrollExtent + boundaryTolerance)) {
+          position.pixels <= position.minScrollExtent + boundaryTolerance) {
         await _prev(startAtEnd: true, fromGesture: !automatic);
         return;
       }
       if (direction > 0 &&
-          (vertical
-              ? position.pixels <= position.minScrollExtent + boundaryTolerance
-              : position.pixels >=
-                    position.maxScrollExtent - boundaryTolerance)) {
+          position.pixels >= position.maxScrollExtent - boundaryTolerance) {
         await _next(fromGesture: !automatic);
         return;
       }
 
       if (!fullScrollTurn) _recordEinkPageTurn();
-      final delta =
-          position.viewportDimension * 0.86 * direction * (vertical ? -1 : 1);
+      final delta = position.viewportDimension * 0.86 * direction;
       final target = (position.pixels + delta).clamp(
         position.minScrollExtent,
         position.maxScrollExtent,

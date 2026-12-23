@@ -124,12 +124,12 @@ class _AiBookSettingsPageState extends State<AiBookSettingsPage> {
       ],
     );
     if (choice == null || !mounted) return;
-    if (choice == 'on' && !_settings.device.cloudConsent) {
-      final profile = _settings.provider(_settings.global.providerId);
+    if (choice == 'on' && !_settings.device.hasCloudConsent) {
+      final profile = _settings.provider(effective.providerId);
       final agreed = await showAiConsentDialog(
         context,
         host: profile?.host ?? '尚未配置的提供商',
-        model: _settings.global.modelId,
+        model: effective.modelId,
       );
       if (!agreed || !mounted) return;
       await AiReadingController.instance.setCloudConsent(true);

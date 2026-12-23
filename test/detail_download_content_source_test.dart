@@ -88,6 +88,8 @@ void main() {
     await tester.tap(find.byKey(const Key('detail_action_下载')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('detail_download_all')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('detail_download_confirm_submit')));
     await _pumpUntil(
       tester,
       () => find.textContaining('缓存未完成').evaluate().isNotEmpty,

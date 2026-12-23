@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../services/reader_preferences.dart';
 import '../../services/reader_style_store.dart';
+import '../system_insets_scope.dart';
 import 'reader_theme.dart';
 
 Future<void> showReaderPresetsSheet(
@@ -19,10 +20,12 @@ Future<void> showReaderPresetsSheet(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (_) => _ReaderPresets(
-      bookId: bookId,
-      preferences: preferences,
-      onChanged: onChanged,
+    builder: (_) => RawSystemInsets(
+      child: _ReaderPresets(
+        bookId: bookId,
+        preferences: preferences,
+        onChanged: onChanged,
+      ),
     ),
   );
 }
