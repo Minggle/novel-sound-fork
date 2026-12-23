@@ -83,7 +83,10 @@ jobs:
           printf 'Publishing %d files:\n' "${#FILES[@]}"
           ls -lh "${FILES[@]}"
 
-          cat <<'EOF' > release-notes.md
+          IOS_IPA_NAME=$(find release-assets/ios -type f -name "*.ipa" -exec basename {} \; | sort | head -n 1)
+          IOS_IPA_NAME="${IOS_IPA_NAME:-fqapp-ios-unsigned.ipa}"
+
+          cat <<EOF > release-notes.md
           ## 个人二开更新内容
 
           - **Cloudflare Workers + D1 个人云端增量同步**（纯免费、免绑信用卡）：支持全数据源（番茄/书旗/Legado/插件/同指纹本地书）的阅读与播放进度、浏览记录、短剧已看集数、书架分组、书签划线与阅读时长同步。
@@ -91,9 +94,9 @@ jobs:
           - **Android TV 极简剧场版**：同一 Android APK 原生支持手机完整版与 Android TV 剧场版（自动识别硬件，也可在设置中手动切换）。
 
           ## 安装包说明（Android APK 已自动完成个人固定证书 V2/V3/V4 签名，可直接安装并支持后续覆盖升级）
-          - **iPhone (iOS)**：`fqapp-1.0.207+219-ios-unsigned.ipa`（使用 Sideloadly 原位覆盖签名安装，可无损保留手机现有数据）
-          - **Android 手机（64 位）**：`app-arm64-v8a-release.apk`
-          - **Android TV 电视（32 位）**：`app-armeabi-v7a-release.apk`（配套提供 `.apk.idsig` 支持 3 秒 ADB 增量安装）
+          - **iPhone (iOS)**：\`${IOS_IPA_NAME}\`（使用 Sideloadly 原位覆盖签名安装，可无损保留手机现有数据）
+          - **Android 手机（64 位）**：\`app-arm64-v8a-release.apk\`
+          - **Android TV 电视（32 位）**：\`app-armeabi-v7a-release.apk\`（配套提供 \`.apk.idsig\` 支持 3 秒 ADB 增量安装）
           EOF
 
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
