@@ -14,7 +14,7 @@ on:
         default: ''
         type: string
       ios_run_id:
-        description: 'Optional iOS unsigned IPA run ID (leave blank to pick latest successful master run)'
+        description: 'Optional iOS unsigned IPA run ID (leave blank for latest successful run, or "skip" to upload IPA separately)'
         required: false
         default: ''
         type: string
@@ -42,15 +42,21 @@ jobs:
           if [ -z "$ANDROID_RUN_ID" ]; then
             ANDROID_RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow="android-apk.yml" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
           fi
-          if [ -z "$IOS_RUN_ID" ]; then
-            IOS_RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow="ios.yml" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          if [ "$IOS_RUN_ID" != "skip" ]; then
+            if [ -z "$IOS_RUN_ID" ]; then
+              IOS_RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow="ios.yml" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+            fi
           fi
 
           echo "Using Android run: $ANDROID_RUN_ID"
           echo "Using iOS run: $IOS_RUN_ID"
 
           gh run download "$ANDROID_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*arm*" -D release-assets/android
-          gh run download "$IOS_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*ios-unsigned*" -D release-assets/ios
+          if [ "$IOS_RUN_ID" != "skip" ]; then
+            gh run download "$IOS_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*ios-unsigned*" -D release-assets/ios
+          else
+            echo "Skipping iOS artifact download (expected to be uploaded separately)."
+          fi
 
           # Sign unsigned Android APKs with the personal fork PKCS#12 keystore (V2 + V3 + V4 .idsig)
           if [ -n "${FORK_KEYSTORE_BASE64:-}" ] && [ -n "${FORK_KEYSTORE_PASS:-}" ]; then
