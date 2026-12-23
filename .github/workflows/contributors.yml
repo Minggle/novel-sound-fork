@@ -1,16 +1,17 @@
 name: Contributors avatar wall
 
-# Keeps .github/contributors.svg (README 「参与贡献」) in sync with GitHub's
+# Keeps both README avatar grids in sync with GitHub's
 # contributor list. Runs the generator and commits back only when the wall
 # actually changed. The bot's own commit cannot retrigger this workflow:
-# pushes made with GITHUB_TOKEN never start workflow runs, and the SVG path
-# is ignored below as a second guard.
+# pushes made with GITHUB_TOKEN never start workflow runs, and the SVG paths
+# are ignored below as a second guard.
 
 on:
   push:
     branches: [master]
     paths-ignore:
       - '.github/contributors.svg'
+      - '.github/contributors-mobile.svg'
   schedule:
     # GitHub's contributor list is cached for hours; a weekly pass catches
     # anyone the push-triggered runs were too early to see.
@@ -32,19 +33,21 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
+      - name: Check avatar layouts
+        run: node --test scripts/contributors-wall.test.mjs
       - name: Regenerate avatar wall
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/contributors.mjs
       - name: Commit if changed
         run: |
-          if git diff --quiet -- .github/contributors.svg; then
+          git add .github/contributors.svg .github/contributors-mobile.svg
+          if git diff --cached --quiet; then
             echo "Avatar wall unchanged."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/contributors.svg
           git commit -m "docs: 自动更新贡献者头像墙"
           git pull --rebase origin master
           git push origin master

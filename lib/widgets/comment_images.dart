@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../services/chapter_text_formatter.dart';
 import '../services/comment_image_saver.dart';
+import '../services/desktop_platform.dart';
 import 'reader/reader_illustration.dart';
 
 class CommentImages extends StatelessWidget {
@@ -10,10 +11,12 @@ class CommentImages extends StatelessWidget {
     required this.imageUrls,
     this.imageSaver,
     this.docked = false,
+    this.desktopGallery = false,
   });
 
   final List<String> imageUrls;
   final bool docked;
+  final bool desktopGallery;
 
   /// Optional test seam for saving images without network or platform channels.
   final CommentImageSaver? imageSaver;
@@ -24,24 +27,32 @@ class CommentImages extends StatelessWidget {
   static const maxDecodeWidth = 480;
   static const maxDecodeHeight = 600;
 
-  Widget _image(String url, {BoxFit? fit}) => ReaderIllustration(
-    image: ChapterImage(url: url, alt: '评论配图'),
-    maxDecodeWidth: maxDecodeWidth,
-    maxDecodeHeight: maxDecodeHeight,
-    thumbnailFit: fit,
-    allowSave: true,
-    viewerTitle: '评论配图',
-    imageSaver: imageSaver,
-  );
-
   @override
   Widget build(BuildContext context) {
+    final images = [
+      for (final url in imageUrls) ChapterImage(url: url, alt: '评论配图'),
+    ];
+    Widget image(int index, {BoxFit? fit}) => ReaderIllustration(
+      image: images[index],
+      gallery: desktopGallery && isMediaDesktop
+          ? (images: images, index: index)
+          : null,
+      maxDecodeWidth: maxDecodeWidth,
+      maxDecodeHeight: maxDecodeHeight,
+      thumbnailFit: fit,
+      allowSave: true,
+      viewerTitle: '评论配图',
+      imageSaver: imageSaver,
+    );
     if (docked && imageUrls.length == 1) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(8),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 284, maxHeight: 292),
-          child: _image(imageUrls.single, fit: BoxFit.contain),
+        // Reserve the same slot before and after decoding. In particular,
+        // a late landscape image above the visible comment must not move it.
+        child: SizedBox(
+          width: 284,
+          height: 292,
+          child: image(0, fit: BoxFit.contain),
         ),
       );
     }
@@ -61,12 +72,12 @@ class CommentImages extends StatelessWidget {
               spacing: gap,
               runSpacing: gap,
               children: [
-                for (final url in imageUrls)
+                for (var i = 0; i < images.length; i++)
                   ClipRRect(
                     borderRadius: BorderRadius.circular(8),
                     child: SizedBox.square(
                       dimension: edge,
-                      child: _image(url, fit: BoxFit.cover),
+                      child: image(i, fit: BoxFit.cover),
                     ),
                   ),
               ],
@@ -79,13 +90,13 @@ class CommentImages extends StatelessWidget {
       spacing: 8,
       runSpacing: 8,
       children: [
-        for (final url in imageUrls)
+        for (var i = 0; i < images.length; i++)
           ClipRRect(
             borderRadius: BorderRadius.circular(8),
             child: SizedBox(
               width: imageUrls.length == 1 ? 144 : 96,
               height: imageUrls.length == 1 ? 180 : 96,
-              child: _image(url),
+              child: image(i),
             ),
           ),
       ],

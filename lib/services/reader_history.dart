@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show mapEquals;
+
 import '../models/media_item.dart';
 import 'library_store.dart';
 import 'reader_chapter_order.dart';
@@ -6,6 +8,7 @@ import 'reader_chapter_order.dart';
 class ReaderHistory {
   static final _writes = Expando<Future<void>>('reader history writes');
   final ReaderStore store;
+  Map<String, dynamic>? _lastSavedProgress;
 
   ReaderHistory(this.store);
 
@@ -37,17 +40,34 @@ class ReaderHistory {
     return index == null ? null : (index: index, history: saved);
   }
 
-  Future<void> save(Map<String, dynamic> entry, {bool createHistory = false}) {
+  Future<void> save(
+    Map<String, dynamic> entry, {
+    bool createHistory = false,
+    bool skipUnchanged = false,
+  }) {
     final guard = ReadingDataWriteGuard(store);
     final snapshot = Map<String, dynamic>.from(entry);
     final previous = _writes[store] ?? Future<void>.value();
     final write = previous.then((_) async {
       if (!guard.canWriteHistory) return;
+      // A download may have replaced the stored chapter while this page
+      // stayed idle. Do not turn a lifecycle flush into a fresh read.
+      // Compare inside the queue, and retry if the previous write failed.
+      if (skipUnchanged &&
+          !createHistory &&
+          _lastSavedProgress != null &&
+          mapEquals({
+            ..._lastSavedProgress!,
+            'time': snapshot['time'],
+          }, snapshot)) {
+        return;
+      }
       try {
         // Every caller already supplies the full snapshot. Retrying it also
         // retries a failed first insert; a partial update could otherwise
         // overwrite a legacy record belonging to another media kind.
         await store.addHistory(snapshot);
+        _lastSavedProgress = snapshot;
       } catch (_) {
         // Storage errors must not interrupt reading or poison later saves.
       }

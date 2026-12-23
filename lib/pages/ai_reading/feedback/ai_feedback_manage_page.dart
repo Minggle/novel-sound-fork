@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
+import '../../../widgets/app_popup_menu.dart';
 import '../../../services/ai_reading/ai_chapter_snapshot.dart';
 import '../../../services/ai_reading/ai_controller.dart';
 import '../../../services/ai_reading/ai_feedback.dart';
@@ -644,7 +645,7 @@ class _AiFeedbackManagePageState extends State<AiFeedbackManagePage> {
                       style: TextStyle(fontSize: 12, color: palette.muted),
                     ),
                     if (!_selecting)
-                      PopupMenuButton<_CardAction>(
+                      AppPopupMenuButton<_CardAction>(
                         tooltip: '更多操作',
                         icon: Icon(
                           LucideIcons.ellipsis_vertical,
@@ -660,18 +661,25 @@ class _AiFeedbackManagePageState extends State<AiFeedbackManagePage> {
                               feedback.status == AiFeedbackStatus.superseded)
                             const PopupMenuItem(
                               value: _CardAction.archive,
-                              child: Text('归档'),
+                              child: AppMenuLabel(LucideIcons.archive, '归档'),
                             ),
                           if (feedback.status == AiFeedbackStatus.archived ||
                               feedback.status == AiFeedbackStatus.deleted)
                             const PopupMenuItem(
                               value: _CardAction.restore,
-                              child: Text('恢复'),
+                              child: AppMenuLabel(
+                                LucideIcons.archive_restore,
+                                '恢复',
+                              ),
                             ),
                           if (feedback.status != AiFeedbackStatus.deleted)
                             const PopupMenuItem(
                               value: _CardAction.delete,
-                              child: Text('删除'),
+                              child: AppMenuLabel(
+                                LucideIcons.trash,
+                                '删除',
+                                destructive: true,
+                              ),
                             ),
                         ],
                       ),

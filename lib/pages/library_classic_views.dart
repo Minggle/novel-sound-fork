@@ -138,7 +138,7 @@ mixin _LibraryClassicViews on _LibraryClassicHeader {
           ),
         ),
       ),
-      bottomNavigationBar: _editing ? _classicEditBottomBar(palette) : null,
+      bottomNavigationBar: _editing ? _editBottomBar(palette) : null,
     );
   }
 

@@ -848,6 +848,344 @@ void main() {
       },
     );
 
+    Map<String, dynamic> progress(String chapter, int? time) => {
+      'id': 'progress',
+      'kind': 'book',
+      'chapterId': chapter,
+      'time': ?time,
+    };
+
+    // Byte-for-byte responses from the 09f860b exchange. Both peers started
+    // at c2. The c9 read synced before the older c5 read. The stats case
+    // also has 60 and 30 seconds respectively on the same day.
+    group('upgrade WebDAV journals', () {
+      const key = 'h|book|progress';
+      const statKey = 'rt|progress';
+      const day = '2026-12-20';
+
+      Uint8List fixture(String name) =>
+          File('test/fixtures/pr860/$name.json').readAsBytesSync();
+      for (final (scenario, publicName, journalName) in [
+        ('legacy pending before public PUT', 'before', 'pending'),
+        ('legacy pending after public PUT', 'after', 'pending'),
+        ('legacy committed with daily stats', 'stats_public', 'stats_journal'),
+        ('Control: committed without stats', 'after', 'committed'),
+      ]) {
+        for (final preview in [true, false]) {
+          test('$scenario, preview=$preview', () async {
+            dav.public.seed(fixture(publicName));
+            dav.journal.seed(fixture(journalName));
+
+            final result = preview
+                ? (await exchange.preview(
+                    SyncDocument(),
+                    requireJournal: true,
+                  )).document
+                : await exchange.sync(SyncDocument(), requireJournal: true);
+            const expected = 'c9';
+            expect(result.visible[key]?['chapterId'], expected);
+            if (journalName == 'stats_journal') {
+              expect(result.visible[statKey]?['days'][day], 60.0);
+            }
+            if (preview) {
+              expect((dav.public.writes, dav.journal.writes), (0, 0));
+            } else {
+              // Recovery must not first publish the obsolete chapter, even
+              // when the crash happened just before the original public PUT.
+              expect(dav.public.writes, lessThanOrEqualTo(1));
+              final writes = (dav.public.writes, dav.journal.writes);
+              await exchange.sync(result, requireJournal: true);
+              expect((dav.public.writes, dav.journal.writes), writes);
+              final backup = WebDavSyncDocument.decode(
+                dav.public.bytes!,
+              ).backup;
+              expect(backup.history.single['chapterId'], expected);
+              if (journalName == 'stats_journal') {
+                expect(backup.readingStats!.days['progress']![day], 60.0);
+              }
+            }
+          });
+        }
+      }
+      test(
+        'a different chapter in a legacy pending projection is still rejected',
+        () async {
+          dav.seed(fixture('before'));
+          final journal = jsonDecode(utf8.decode(fixture('pending')));
+          final pending = journal['pending'];
+          pending['projection'] = (pending['projection'] as String).replaceAll(
+            'c5',
+            'c8',
+          );
+          dav.journal.seed(
+            Uint8List.fromList(utf8.encode(jsonEncode(journal))),
+          );
+          await expectLater(
+            exchange.sync(SyncDocument()),
+            throwsFormatException,
+          );
+          expect((dav.public.writes, dav.journal.writes), (0, 0));
+        },
+      );
+      test(
+        'legacy pending cannot overwrite an unrelated public revision',
+        () async {
+          dav.seed(fixture('stats_public'));
+          dav.journal.seed(fixture('pending'));
+          await expectLater(
+            exchange.sync(SyncDocument()),
+            throwsA(isA<SyncFailure>()),
+          );
+          expect((dav.public.writes, dav.journal.writes), (0, 0));
+        },
+      );
+
+      for (final seconds in [45, 90]) {
+        test(
+          'unknown stats ($seconds) with stale progress still block writes',
+          () async {
+            final file = jsonDecode(utf8.decode(fixture('stats_public')));
+            file['backup']['readingStats']['days']['progress'][day] = seconds;
+            dav.seed(Uint8List.fromList(utf8.encode(jsonEncode(file))));
+            dav.journal.seed(fixture('stats_journal'));
+            await expectLater(
+              exchange.sync(SyncDocument()),
+              throwsA(isA<SyncFailure>()),
+            );
+            expect((dav.public.writes, dav.journal.writes), (0, 0));
+          },
+        );
+      }
+    });
+
+    test(
+      'real capture persists read time on subsequent book changes only',
+      () async {
+        final service = MultiDeviceSyncService.instance;
+        service.resetForTesting();
+        try {
+          await service.initialize();
+          await service.configure({
+            'provider': 'webdav',
+            'enabled': 'false',
+            'endpoint': config.directory,
+            'username': config.username,
+            'password': config.password,
+          });
+          Future<void> read(String chapter, int time) async {
+            await LibraryStore.instance.addHistory(progress(chapter, time));
+            await LibraryStore.instance.addHistory({
+              'id': 'listen',
+              'kind': 'audio',
+              'time': time,
+              'chapterId': chapter,
+            });
+            await service.captureForTesting();
+          }
+
+          await read('c2', 200);
+          final start = DateTime.now().millisecondsSinceEpoch;
+          await read('c5', 500);
+          final end = DateTime.now().millisecondsSinceEpoch;
+          const key = 'h|book|progress';
+          final doc = service.documentForTesting;
+          expect(doc.records[key]!.single.wall, 500);
+          expect(
+            doc.records['h|audio|listen']!.single.wall,
+            inInclusiveRange(start, end),
+          );
+          await service.shutdown();
+          service.resetForTesting();
+          await service.initialize();
+          final restored = service.documentForTesting;
+          expect(restored.records[key]!.single.wall, 500);
+          expect(restored.visible[key]?['chapterId'], 'c5');
+          final remote = SyncDocument()
+            ..change(
+              key,
+              progress('c9', 900),
+              actor: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+              wall: 900,
+            );
+          await exchange.sync(remote);
+          final result = await exchange.sync(restored);
+          expect(result.visible[key]?['chapterId'], 'c9');
+        } finally {
+          await service.shutdown();
+          service.resetForTesting();
+        }
+      },
+    );
+
+    test('equal read times converge and a concurrent removal still wins', () {
+      const key = 'h|book|progress';
+      const other = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      final a = SyncDocument()
+        ..change(key, progress('c2', 200), actor: local.actor, wall: 300);
+      final b = SyncDocument()
+        ..change(key, progress('c4', 200), actor: other, wall: 200);
+      final ab = a.copy()..merge(b);
+      final ba = b.copy()..merge(a);
+      expect(ab.visible[key], ba.visible[key]);
+      a.change(key, null, actor: local.actor, wall: 400);
+      b.merge(a);
+      expect(b.visible, isNot(contains(key)));
+      b.change(key, progress('c1', 100), actor: other, wall: 500);
+      expect(b.visible[key]?['chapterId'], 'c1');
+    });
+
+    test('undated reads cannot outrank dated reads; audio still uses wall', () {
+      const other = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      final a = SyncDocument()
+        ..change(
+          'h|book|progress',
+          progress('c2', null),
+          actor: local.actor,
+          wall: 900,
+        )
+        ..change(
+          'h|audio|progress',
+          {...progress('c2', 100), 'kind': 'audio'},
+          actor: local.actor,
+          wall: 900,
+        );
+      final b = SyncDocument()
+        ..change(
+          'h|book|progress',
+          progress('c4', 400),
+          actor: other,
+          wall: 400,
+        )
+        ..change(
+          'h|audio|progress',
+          {...progress('c4', 400), 'kind': 'audio'},
+          actor: other,
+          wall: 400,
+        );
+      a.merge(b);
+      expect(a.visible['h|book|progress']?['chapterId'], 'c4');
+      expect(a.visible['h|audio|progress']?['chapterId'], 'c2');
+    });
+
+    test('a delayed sync cannot win by capturing an earlier read last', () async {
+      const key = 'h|book|progress';
+      const other = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      final base = SyncDocument()
+        ..change(key, progress('c2', 200), actor: local.actor, wall: 200);
+      // Existing journals can timestamp versions when sync runs, not when read.
+      final early = base.copy()
+        ..change(key, progress('c5', 500), actor: local.actor, wall: 1200);
+      final late = base.copy()
+        ..change(key, progress('c9', 900), actor: other, wall: 1000);
+      for (final (first, second) in [(early, late), (late, early)]) {
+        final merged = first.copy()..merge(second);
+        expect(merged.visible[key]?['chapterId'], 'c9');
+        expect(merged.records[key], hasLength(2));
+      }
+
+      await exchange.sync(late);
+      final merged = await exchange.sync(early);
+      expect(merged.visible[key]?['chapterId'], 'c9');
+      expect(
+        WebDavSyncDocument.decode(
+          dav.public.bytes!,
+        ).backup.history.single['chapterId'],
+        'c9',
+      );
+      // A local reader who has seen both versions can still go back.
+      merged.change(key, progress('c3', 300), actor: local.actor, wall: 1300);
+      expect((await exchange.sync(merged)).visible[key]?['chapterId'], 'c3');
+    });
+
+    test(
+      'restoring only an old public file keeps newer progress and permits a later reread',
+      () async {
+        await LibraryStore.instance.addHistory(progress('c2', 200));
+        await local.sync(exchange);
+        final oldFile = dav.public.bytes!;
+        await LibraryStore.instance.addHistory(progress('c9', 900));
+        await local.sync(exchange);
+        dav.seed(oldFile);
+
+        final preview = await exchange.preview(SyncDocument());
+        expect(preview.document.visible['h|book|progress']?['chapterId'], 'c9');
+        expect(dav.public.bytes, oldFile);
+        await local.sync(exchange);
+        expect(
+          (await LibraryStore.instance.historyEntry('progress'))?['chapterId'],
+          'c9',
+        );
+        expect(
+          WebDavSyncDocument.decode(
+            dav.public.bytes!,
+          ).backup.history.single['chapterId'],
+          'c9',
+        );
+        final writes = (dav.public.writes, dav.journal.writes);
+        await local.sync(exchange);
+        expect((dav.public.writes, dav.journal.writes), writes);
+
+        dav.seed(
+          WebDavSyncDocument(backup(history: [progress('c4', 1100)])).encode(),
+        );
+        await local.sync(exchange);
+        expect(
+          (await LibraryStore.instance.historyEntry('progress'))?['chapterId'],
+          'c4',
+        );
+      },
+    );
+
+    test(
+      'a stale public file cannot implicitly delete newer records',
+      () async {
+        await LibraryStore.instance.addHistory(progress('c9', 900));
+        await ShelfStore.instance.add(item('keep'));
+        await local.sync(exchange);
+        dav.seed(
+          WebDavSyncDocument(backup(history: [progress('c2', null)])).encode(),
+        );
+        final writes = (dav.public.writes, dav.journal.writes);
+        await expectLater(local.sync(exchange), throwsA(isA<SyncFailure>()));
+        expect((dav.public.writes, dav.journal.writes), writes);
+        expect(ShelfStore.instance.contains('book', 'keep'), isTrue);
+        expect(
+          (await LibraryStore.instance.historyEntry('progress'))?['chapterId'],
+          'c9',
+        );
+      },
+    );
+
+    test('an old public file cannot resurrect a removed book', () async {
+      final book = item('removed');
+      await ShelfStore.instance.add(book);
+      await LibraryStore.instance.addHistory(progress('c2', 200));
+      await local.sync(exchange);
+      final oldFile = dav.public.bytes!;
+      await ShelfStore.instance.removeKeys([ShelfStore.keyOf(book)]);
+      await LibraryStore.instance.addHistory(progress('c9', 900));
+      await local.sync(exchange);
+      final current = dav.public.bytes!;
+      dav.seed(oldFile);
+
+      final writes = (dav.public.writes, dav.journal.writes);
+      await expectLater(
+        exchange.preview(local.document),
+        throwsA(isA<SyncFailure>()),
+      );
+      await expectLater(local.sync(exchange), throwsA(isA<SyncFailure>()));
+      expect((dav.public.writes, dav.journal.writes), writes);
+      expect(ShelfStore.instance.containsItem(book), isFalse);
+
+      dav.seed(current);
+      await local.sync(exchange);
+      expect(ShelfStore.instance.containsItem(book), isFalse);
+      expect(
+        (await LibraryStore.instance.historyEntry('progress'))?['chapterId'],
+        'c9',
+      );
+    });
+
     test('a later reader rewind supersedes the older synced chapter', () async {
       dav.seed(
         WebDavSyncDocument(
@@ -1613,7 +1951,67 @@ Future<void> _expectSyncSkipsUnchangedRecords(
   };
   await http.runWithClient(() async {
     final preview = await service.previewWebDav(connection);
-    await service.configure({...connection, 'webdavPreview': preview.revision});
+    expect(dav.probe.writes, 0);
+    final prior = Map.of(service.config);
+    final attempted = {...connection, 'webdavPreview': preview.revision};
+    for (final provider in ['webdav', 'webdav-compat']) {
+      final requests = <String>[];
+      await http.runWithClient(
+        () async {
+          await expectLater(
+            service.configure({...attempted, 'provider': provider}),
+            throwsA(
+              isA<SyncFailure>().having(
+                (e) => e.message,
+                'write',
+                allOf(contains('目录不可写'), contains('403')),
+              ),
+            ),
+          );
+        },
+        () => MockClient((request) async {
+          if (!request.url.pathSegments.last.startsWith('fqapp-probe-')) {
+            expect(request.method, 'GET');
+            return http.Response('', 404);
+          }
+          requests.add(request.method);
+          return http.Response('', request.method == 'GET' ? 404 : 403);
+        }),
+      );
+      expect(requests, ['GET', 'PUT']);
+      expect(service.config, prior);
+      expect(service.enabled, isFalse);
+    }
+    final concurrent = _TestDav();
+    concurrent.onProbeWrite = () => concurrent.seed(
+      WebDavSyncDocument(
+        backup(
+          history: [
+            {'id': 'during-probe', 'kind': 'book', 'time': 100},
+          ],
+        ),
+        const {},
+      ).encode(),
+    );
+    await http.runWithClient(() async {
+      await expectLater(
+        service.configure(attempted),
+        throwsA(
+          isA<SyncFailure>().having(
+            (e) => e.message,
+            'stale preview',
+            contains('重新预览'),
+          ),
+        ),
+      );
+    }, concurrent.client);
+    expect(concurrent.probe.writes, 1);
+    expect(concurrent.probe.bytes, isNull);
+    expect(concurrent.public.writes, 0);
+    expect(service.config, prior);
+    await service.configure(attempted);
+    expect(dav.probe.writes, 1);
+    expect(dav.probe.bytes, isNull);
     await service.sync();
     expect(service.status, '同步完成');
 
@@ -1783,10 +2181,20 @@ class _DelayedSecureStorage extends TestFlutterSecureStoragePlatform {
 class _TestDav {
   final public = _TestDavResource();
   final journal = _TestDavResource();
+  final probe = _TestDavResource();
+  void Function()? onProbeWrite;
   final log = <String>[];
   bool offline = false;
 
   http.Client client() => MockClient((request) {
+    if (request.url.pathSegments.last.startsWith('fqapp-probe-')) {
+      if (request.method == 'DELETE') {
+        probe.remove();
+        return Future.value(http.Response('', 204));
+      }
+      if (request.method == 'PUT') onProbeWrite?.call();
+      return probe.handle(request, offline);
+    }
     final metadata = request.url.pathSegments.last == WebDavClient.metadataName;
     log.add('${metadata ? 'journal' : 'public'} ${request.method}');
     return (metadata ? journal : public).handle(request, offline);

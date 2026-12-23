@@ -1137,6 +1137,7 @@ class _DesktopSettingsPanelState extends State<_DesktopSettingsPanel> {
       _title('鼠标与键盘', LucideIcons.mouse),
       _row('点击区域', _link('调整', _tapZones)),
       _row('上一页 / 下一页', const Text('← / →    或    Page Up / Page Down')),
+      _row('正文字号', const Text('Ctrl + 滚轮 或 Ctrl + 加减号，Ctrl + 0 重置')),
       _row('阅读位置后退 / 前进', const Text('Alt + ← / →    或    鼠标侧键')),
       _row('目录 / 迷你窗 / 全屏', const Text('Ctrl+B    /    Ctrl+M    /    F11')),
       _row('翻页与按键', _link('更多设置', () => _go(reader._showReaderPageTurning))),

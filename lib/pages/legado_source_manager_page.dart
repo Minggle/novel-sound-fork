@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../widgets/app_popup_menu.dart';
 import '../models/legado_book_source.dart';
 import '../services/legado_book_service.dart';
 import '../services/legado_source_io.dart';
@@ -132,13 +134,14 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   }
 
   Future<void> _importFromUrlDialog() async {
-    final ctrl = TextEditingController();
+    var input = '';
     final url = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('网络 URL 导入 Legado 书源'),
-        content: TextField(
-          controller: ctrl,
+        content: TextFormField(
+          initialValue: input,
+          onChanged: (value) => input = value,
           autofocus: true,
           decoration: const InputDecoration(
             hintText: 'https://raw.githubusercontent.com/.../shuyuan',
@@ -151,13 +154,12 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
             child: const Text('取消'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            onPressed: () => Navigator.pop(ctx, input.trim()),
             child: const Text('导入'),
           ),
         ],
       ),
     );
-    ctrl.dispose();
     if (url == null || url.isEmpty || !mounted) return;
     try {
       setState(() => _statusBanner = '正在从网络拉取书源...');
@@ -292,9 +294,13 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
     for (final src in targets) {
       if (!mounted) return;
       final res = await validator(src);
-      await _store.recordCheckResult(res);
+      final applied = await _store.recordCheckResult(res, checked: src);
       if (!mounted) return;
       setState(() {
+        if (!applied) {
+          _checkTotal--;
+          return;
+        }
         _checkedCount++;
         if (!res.ok) _failedCount++;
       });
@@ -308,13 +314,14 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
   }
 
   Future<void> _editGroupDialog(LegadoBookSource source) async {
-    final ctrl = TextEditingController(text: source.bookSourceGroup);
+    var input = source.bookSourceGroup;
     final updated = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('编辑分组 · ${source.bookSourceName}'),
-        content: TextField(
-          controller: ctrl,
+        content: TextFormField(
+          initialValue: input,
+          onChanged: (value) => input = value,
           autofocus: true,
           decoration: const InputDecoration(
             hintText: '多个分组用逗号分隔，例如：精选,小说',
@@ -327,13 +334,12 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
             child: const Text('取消'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            onPressed: () => Navigator.pop(ctx, input.trim()),
             child: const Text('保存'),
           ),
         ],
       ),
     );
-    ctrl.dispose();
     if (updated == null) return;
     await _store.setGroup(source.bookSourceUrl, updated);
   }
@@ -356,7 +362,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
             onPressed: _checking ? null : _runBatchValidation,
             icon: const Icon(Icons.fact_check_outlined),
           ),
-          PopupMenuButton<String>(
+          AppPopupMenuButton<String>(
             tooltip: '导入书源',
             icon: const Icon(Icons.add),
             onSelected: (v) {
@@ -368,39 +374,26 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
             itemBuilder: (_) => const [
               PopupMenuItem(
                 value: 'file',
-                child: ListTile(
-                  dense: true,
-                  leading: Icon(Icons.folder_open),
-                  title: Text('本地文件导入 (.json)'),
-                ),
+                child: AppMenuLabel(LucideIcons.folder_open, '本地文件导入 (.json)'),
               ),
               PopupMenuItem(
                 value: 'clipboard',
-                child: ListTile(
-                  dense: true,
-                  leading: Icon(Icons.content_paste),
-                  title: Text('剪贴板导入 (JSON / URL)'),
+                child: AppMenuLabel(
+                  LucideIcons.clipboard_paste,
+                  '剪贴板导入 (JSON / URL)',
                 ),
               ),
               PopupMenuItem(
                 value: 'url',
-                child: ListTile(
-                  dense: true,
-                  leading: Icon(Icons.link),
-                  title: Text('网络 URL 导入'),
-                ),
+                child: AppMenuLabel(LucideIcons.link, '网络 URL 导入'),
               ),
               PopupMenuItem(
                 value: 'qr',
-                child: ListTile(
-                  dense: true,
-                  leading: Icon(Icons.qr_code_scanner),
-                  title: Text('二维码图片导入'),
-                ),
+                child: AppMenuLabel(LucideIcons.qr_code, '二维码图片导入'),
               ),
             ],
           ),
-          PopupMenuButton<String>(
+          AppPopupMenuButton<String>(
             tooltip: '更多操作',
             onSelected: (v) async {
               if (v == 'export_clipboard') {
@@ -415,13 +408,16 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
             itemBuilder: (_) => const [
               PopupMenuItem(
                 value: 'export_clipboard',
-                child: Text('导出当前列表到剪贴板'),
+                child: AppMenuLabel(LucideIcons.clipboard_copy, '导出当前列表到剪贴板'),
               ),
               PopupMenuItem(
                 value: 'export_file',
-                child: Text('导出当前列表为 JSON 文件'),
+                child: AppMenuLabel(LucideIcons.file_down, '导出当前列表为 JSON 文件'),
               ),
-              PopupMenuItem(value: 'disable_failed', child: Text('一键禁用失效源')),
+              PopupMenuItem(
+                value: 'disable_failed',
+                child: AppMenuLabel(LucideIcons.ban, '一键禁用失效源'),
+              ),
             ],
           ),
         ],
@@ -639,7 +635,7 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                                     icon: const Icon(Icons.qr_code, size: 16),
                                     label: const Text('二维码'),
                                   ),
-                                  PopupMenuButton<String>(
+                                  AppPopupMenuButton<String>(
                                     tooltip: '书源操作',
                                     onSelected: (act) async {
                                       if (act == 'copy') {
@@ -667,15 +663,26 @@ class _LegadoSourceManagerPageState extends State<LegadoSourceManagerPage> {
                                     itemBuilder: (_) => const [
                                       PopupMenuItem(
                                         value: 'copy',
-                                        child: Text('复制 JSON'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.copy,
+                                          '复制 JSON',
+                                        ),
                                       ),
                                       PopupMenuItem(
                                         value: 'clear_session',
-                                        child: Text('清除独立登录态与 Cookie'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.eraser,
+                                          '清除独立登录态与 Cookie',
+                                          destructive: true,
+                                        ),
                                       ),
                                       PopupMenuItem(
                                         value: 'delete',
-                                        child: Text('删除书源'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.trash,
+                                          '删除书源',
+                                          destructive: true,
+                                        ),
                                       ),
                                     ],
                                   ),

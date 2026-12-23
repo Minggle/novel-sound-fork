@@ -542,7 +542,9 @@ extension _ReaderPageConfiguration on _ReaderPageState {
       onChangeEnd: chapters
           ? (index) {
               _setState(() => _desktopSeek = null);
-              if (index != _index) unawaited(_jumpToChapter(index));
+              if (index != _index && index >= 0 && index < _chapters.length) {
+                unawaited(_jumpToChapterId(_chapters[index].itemId));
+              }
             }
           : _commitChapterPage,
       onCancel: chapters

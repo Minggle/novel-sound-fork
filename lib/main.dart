@@ -3,6 +3,7 @@ import 'dart:io' show Platform, stderr;
 import 'services/tablet_preferences.dart';
 import 'services/tv_mode.dart';
 import 'tv/tv_shell_page.dart';
+import 'pages/drama_calendar_page.dart';
 import 'widgets/tablet_layout.dart';
 import 'widgets/liquid_theme_reveal.dart';
 import 'widgets/system_insets_scope.dart';
@@ -54,6 +55,8 @@ import 'services/app_style_tokens.dart';
 import 'services/classic_shelf_header_preferences.dart';
 import 'services/api_client.dart';
 import 'services/ai_reading/ai_controller.dart';
+import 'services/ai_reading/ai_request_foreground.dart';
+import 'pages/ai_reading/settings/ai_task_routes.dart';
 import 'services/sync/multi_device_sync_service.dart';
 // [FORK: cloud-sync]
 import 'services/cloud_sync/cloud_sync_engine.dart';
@@ -528,6 +531,14 @@ class _FqAppState extends State<FqApp> {
   final _localDataReady = Completer<void>();
   bool _lastMaterialEink = einkModeNotifier.value;
 
+  @override
+  void initState() {
+    super.initState();
+    AiRequestForeground.onOpen = _aiTaskRoutes.open;
+  }
+
+  final _aiTaskRoutes = AiTaskRoutes();
+
   Future<void> _initializeData() async {
     await (widget.initializer ?? _initializeLocalData)();
     if (!_localDataReady.isCompleted) _localDataReady.complete();
@@ -543,6 +554,9 @@ class _FqAppState extends State<FqApp> {
 
   @override
   void dispose() {
+    if (AiRequestForeground.onOpen == _aiTaskRoutes.open) {
+      AiRequestForeground.onOpen = null;
+    }
     if (!_localDataReady.isCompleted) _localDataReady.complete();
     BackendService.instance.cancelStartupTimeout();
     _audioRoutes.dispose();
@@ -586,6 +600,7 @@ class _FqAppState extends State<FqApp> {
                       navigatorKey: _navigatorKey,
                       navigatorObservers: [
                         _audioRoutes,
+                        _aiTaskRoutes,
                         if (isWindowsDesktop) _desktopRoutes,
                       ],
                       builder: (context, child) {
@@ -1019,6 +1034,13 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   /// 首页 feed 的滚动控制器，由壳层持有以便底部栏触发回顶部。
   final ScrollController _homeScroll = ScrollController();
 
+  bool _libraryEditing = false;
+
+  void _onLibraryEditingChanged(bool editing) {
+    if (!editing) _dockAutoHide.reveal();
+    setState(() => _libraryEditing = editing);
+  }
+
   /// 底栏滚动自动隐藏状态（对齐 PiliPlus）：body 的用户拖动驱动，
   /// bottomNavigationBar 经 [DockAutoHideSlide] 滑入滑出，切 tab 强制露出。
   ///
@@ -1055,7 +1077,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
   /// 首页头部是普通 sliver（不是折叠 AppBar），把 offset 归零即等价，吸顶的
   /// 分类栏会自己重新吸住。
   void _selectTab(int index) {
-    if (index == 1 && !DramaFeaturePreferences.instance.enabled.value) return;
+    if (index == 1 && !DramaFeaturePreferences.visible) return;
     _lastBackPressedAt = null;
     // 切 tab 是「回到入口」的明确动作：dock 收起时用户够不到它，必须在
     // 这类操作里无条件露出（与 DockAutoHide.reveal 的约定一致）。
@@ -1152,8 +1174,9 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
         // 空书架上的「去书城找书」切回首页 tab；收藏空态的「找短剧」
         // 切到短剧 tab。
         return LibraryPage(
+          onEditingChanged: _onLibraryEditingChanged,
           onBrowse: () => _selectTab(0),
-          onFindDrama: DramaFeaturePreferences.instance.enabled.value
+          onFindDrama: DramaFeaturePreferences.visible
               ? () => _selectTab(1)
               : null,
         );
@@ -1164,9 +1187,11 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
 
   String? _backendError;
 
+  late final DramaReminder _dramaReminder;
   @override
   void initState() {
     super.initState();
+    _dramaReminder = DramaReminder(context);
     // 短剧频道在推荐（视频流）与浅色页之间切换时，悬浮 dock 和系统导航栏
     // 要跟着换肤，所以停在壳层的 build 里监听。
     dramaLightPageNotifier.addListener(_onDramaChromeChanged);
@@ -1179,9 +1204,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
       desktopTab.value = _index;
     }
     shellVisibleTab.value = _index;
-    DramaFeaturePreferences.instance.enabled.addListener(
-      _onDramaFeatureChanged,
-    );
+    DramaFeaturePreferences.visibility.addListener(_onDramaFeatureChanged);
     _scheduleAutoOpenLastRead();
     _startBackend();
   }
@@ -1255,7 +1278,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
 
   void _onDramaFeatureChanged() {
     if (!mounted) return;
-    final enabled = DramaFeaturePreferences.instance.enabled.value;
+    final enabled = DramaFeaturePreferences.visible;
     if (!enabled && desktopTab.value == 1) desktopTab.value = 0;
     setState(() {
       _tabCache.remove(2);
@@ -1264,7 +1287,11 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
       _tabCache.remove(1);
       if (_index == 1 || _premount == 1) {
         ++_premountGeneration;
-        if (_index == 1) _index = 0;
+        if (_index == 1) {
+          _index = 0;
+          // 默认启动页可能就是短剧，此时首页还没挂载。
+          _visitedTabs.add(_index);
+        }
         _premount = null;
         _pageFrom = _index.toDouble();
         _pageMotion.value = 1;
@@ -1355,13 +1382,12 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _dramaReminder.dispose();
     dramaLightPageNotifier.removeListener(_onDramaChromeChanged);
     PluginManager.instance.removeListener(_onDramaChromeChanged);
     LegadoSourceStore.instance.removeListener(_onDramaChromeChanged);
     einkModeNotifier.removeListener(_onEinkModeChanged);
-    DramaFeaturePreferences.instance.enabled.removeListener(
-      _onDramaFeatureChanged,
-    );
+    DramaFeaturePreferences.visibility.removeListener(_onDramaFeatureChanged);
     _dockReveal.detach();
     _homeScroll.dispose();
     _dockAutoHide.dispose();
@@ -1400,13 +1426,13 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
             index: index,
             children: [
               HomePage(cueLoader: ApiClient.instance.searchCue),
-              if (DramaFeaturePreferences.instance.enabled.value)
+              if (DramaFeaturePreferences.visible)
                 const PluginDramaTabPage()
               else
                 const SizedBox.shrink(),
               LibraryPage(
                 onBrowse: () => desktopTab.value = 0,
-                onFindDrama: DramaFeaturePreferences.instance.enabled.value
+                onFindDrama: DramaFeaturePreferences.visible
                     ? () => desktopTab.value = 1
                     : null,
               ),
@@ -1417,7 +1443,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
       );
     }
     final tablet = TabletLayout.activeOf(context);
-    final showDrama = DramaFeaturePreferences.instance.enabled.value;
+    final showDrama = DramaFeaturePreferences.visible;
     AudioFloatingRouteScope.configure(
       context,
       hidden: _index == 1,
@@ -1546,7 +1572,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
           // DockAutoHideSlide 把底栏包成“下滚收起 / 上滑露出”（PiliPlus 同参：
           // 500ms 强调三段曲线）。收起只平移不改变槽位高度（extendBody 下内容
           // 本来就画在 dock 下方），滚动位置与安全区都不因它变化。
-          bottomNavigationBar: tablet
+          bottomNavigationBar: tablet || (_index == 2 && _libraryEditing)
               ? null
               : DockAutoHideSlide(
                   hide: _dockAutoHide,
@@ -1561,7 +1587,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
                     staticMaterial: shellDockStaticMaterial(
                       overVideo: dramaOnVideo,
                     ),
-                    showDrama: DramaFeaturePreferences.instance.enabled.value,
+                    showDrama: showDrama,
                   ),
                 ),
         ),

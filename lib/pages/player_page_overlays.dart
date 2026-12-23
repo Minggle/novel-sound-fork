@@ -8,11 +8,11 @@ extension _PlayerPageOverlays on _PlayerPageState {
   /// （`comment_cnt`，官方入口「评论/抢首评」的判据）。
   /// 自吞异常——band 是装饰，接口再差也不能影响播放。
   Future<void> _loadBandExtras() async {
-    final initial = widget.initialSeriesDetail;
+    final initial = _page.initialSeriesDetail;
     final series = initial != null && !initial.isEmpty
         ? initial
-        : await (widget.seriesLoader?.call(widget.bookId) ??
-                  ApiClient.instance.seriesDetail(widget.bookId))
+        : await (_page.seriesLoader?.call(_page.bookId) ??
+                  ApiClient.instance.seriesDetail(_page.bookId))
               .catchError((Object _) => SeriesDetail.empty);
     if (!mounted) return;
     // 评论计数与评论入口同源：有计数才显示入口（官方该项默认 gone，
@@ -28,13 +28,13 @@ extension _PlayerPageOverlays on _PlayerPageState {
     final book = series.originalBook;
     final episodes = series.episodeCount > 0
         ? series.episodeCount
-        : widget.eps.length;
+        : _page.eps.length;
     _setState(() {
       _seriesDetail = series;
       _seriesStatus = status;
       _seriesTitle = series.title;
       _seriesCover = series.cover;
-      _episodeLabel = !hasCompleteEpisodeCatalogue(widget.eps)
+      _episodeLabel = !hasCompleteEpisodeCatalogue(_page.eps)
           ? '完整目录暂不可用'
           : seriesEpisodeLabel(
               status: series.status,
@@ -104,7 +104,7 @@ extension _PlayerPageOverlays on _PlayerPageState {
   /// 原著 → 阅读/听书）时视频也不会在下面一直播（#39）。
   /// 详情页点「继续播放/选集」只是关掉详情并切集，不叠第二个播放器。
   void _openSeriesDetail() {
-    if (!widget.shortSeries || widget.bookId.isEmpty) return;
+    if (!_page.shortSeries || _page.bookId.isEmpty) return;
     unawaited(
       _withPlayerOverlay(
         () => _pauseWhileRouteOnTop(
@@ -112,19 +112,19 @@ extension _PlayerPageOverlays on _PlayerPageState {
             context,
             MaterialPageRoute<void>(
               builder: (_) => SeriesDetailPage(
-                seriesId: widget.bookId,
-                kind: widget.kind,
+                seriesId: _page.bookId,
+                kind: _page.kind,
                 title: _seriesTitle,
                 cover: _seriesCover,
-                episodes: widget.eps,
+                episodes: _page.eps,
                 qualities: _currentSource?.variants ?? const [],
                 startIndex: _index,
                 watchedIds: _watchedIds,
                 initialDetail: _seriesDetail,
-                historyStore: widget.historyStore,
+                historyStore: _page.historyStore,
                 hasPlaybackProgress:
                     (_player?.position.inMilliseconds ?? 0) > 0,
-                seriesLoader: widget.seriesLoader,
+                seriesLoader: _page.seriesLoader,
                 onOpenRelatedSeries: (entry) {
                   Navigator.of(context).pop();
                   unawaited(_switchRelatedSeries(entry));
@@ -142,22 +142,60 @@ extension _PlayerPageOverlays on _PlayerPageState {
     );
   }
 
-  Future<void> _openRelatedSeries() => _withPlayerOverlay(() async {
-    // 横屏与选集抽屉/视频设置同一形态：右侧面板（宽屏上的底部弹层会被拉
-    // 成一条通栏）。竖屏仍是官方底部 sheet。
-    final size = MediaQuery.sizeOf(context);
-    final landscape = size.width > size.height;
-    final entry = landscape
-        ? await RelatedSeriesSheet.showSidePanel(context, widget.bookId)
-        : await RelatedSeriesSheet.show(context, widget.bookId);
-    if (entry != null && mounted) await _switchRelatedSeries(entry);
-  });
+  void _offerSeason(int generation, NativePlayer player) {
+    if (_offeredSeason == generation ||
+        _paging ||
+        _externalPanelOpen ||
+        _seriesDetail?.status != 1 ||
+        _seriesDetail?.hasRelatedSeries != true ||
+        !hasCompleteEpisodeCatalogue(_page.eps) ||
+        (_seriesDetail?.episodeCount ?? 0) > _page.eps.length ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    _offeredSeason = generation;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        persist: false,
+        content: const Text('本季已播完'),
+        action: SnackBarAction(
+          label: '选季续播',
+          onPressed: () {
+            if (_current(generation, player) &&
+                player.completed &&
+                !_paging &&
+                ModalRoute.of(context)?.isCurrent == true) {
+              unawaited(_openRelatedSeries(resume: true));
+            }
+          },
+        ),
+      ),
+    );
+  }
 
-  Future<void> _switchRelatedSeries(RelatedSeries entry) async {
+  Future<void> _openRelatedSeries({bool resume = false}) =>
+      _withPlayerOverlay(() async {
+        final generation = _loadGeneration;
+        // 横屏与选集抽屉/视频设置同一形态：右侧面板（宽屏上的底部弹层会被拉
+        // 成一条通栏）。竖屏仍是官方底部 sheet。
+        final size = MediaQuery.sizeOf(context);
+        final landscape = size.width > size.height;
+        final entry = landscape
+            ? await RelatedSeriesSheet.showSidePanel(context, _page.bookId)
+            : await RelatedSeriesSheet.show(context, _page.bookId);
+        if (entry != null && _current(generation)) {
+          await _switchRelatedSeries(entry, resume: resume);
+        }
+      });
+
+  Future<void> _switchRelatedSeries(
+    RelatedSeries entry, {
+    bool resume = false,
+  }) async {
     if (!mounted ||
         _switchingSeries ||
         entry.unavailable ||
-        entry.id == widget.bookId) {
+        entry.id == _page.bookId) {
       return;
     }
     _setState(() => _switchingSeries = true);
@@ -174,7 +212,7 @@ extension _PlayerPageOverlays on _PlayerPageState {
     _loadTrace?.finish('relatedSeries');
     try {
       // Capture progress synchronously, then release even if storage is slow.
-      final saved = _persistProgress();
+      final saved = _persistProgress(completed: _player?.completed == true);
       await _teardownPlayer();
       await saved;
       if (!mounted) return;
@@ -182,11 +220,12 @@ extension _PlayerPageOverlays on _PlayerPageState {
         MaterialPageRoute<void>(
           builder: (_) => SeriesDetailPage(
             seriesId: entry.id,
+            resumeOnReady: resume,
             kind: entry.kind,
             title: entry.title,
             cover: entry.cover,
-            historyStore: widget.historyStore,
-            seriesLoader: widget.seriesLoader,
+            historyStore: _page.historyStore,
+            seriesLoader: _page.seriesLoader,
           ),
         ),
       );
@@ -199,12 +238,12 @@ extension _PlayerPageOverlays on _PlayerPageState {
   }
 
   void _openComments() {
-    if (!widget.shortSeries) return;
+    if (!_page.shortSeries) return;
     unawaited(
       _withPlayerOverlay(
         () => PlayletCommentPanel.show(
           context,
-          seriesId: widget.bookId,
+          seriesId: _page.bookId,
           total: _commentCount,
         ),
       ),
@@ -218,17 +257,14 @@ extension _PlayerPageOverlays on _PlayerPageState {
   /// 请求按**当前集**的 vid 取（官方 `groupID = jVar.y()` 是单集 vid），
   /// 切集重拉；晚到的旧集响应按 vid 丢弃。
   Future<void> _loadHotComments() async {
-    if (!widget.shortSeries || widget.bookId.isEmpty) return;
-    final vid = widget.eps.isEmpty ? '' : widget.eps[_index].itemId;
+    if (!_page.shortSeries || _page.bookId.isEmpty) return;
+    final vid = _page.eps.isEmpty ? '' : _page.eps[_index].itemId;
     try {
-      final loader = widget.hotCommentsLoader;
+      final loader = _page.hotCommentsLoader;
       final page = loader != null
-          ? await loader(widget.bookId, vid)
-          : await ApiClient.instance.playletHotComments(
-              widget.bookId,
-              vid: vid,
-            );
-      final current = widget.eps.isEmpty ? '' : widget.eps[_index].itemId;
+          ? await loader(_page.bookId, vid)
+          : await ApiClient.instance.playletHotComments(_page.bookId, vid: vid);
+      final current = _page.eps.isEmpty ? '' : _page.eps[_index].itemId;
       if (!mounted || current != vid) return;
       _setState(() {
         if (page.totalCount > 0) _commentCount = page.totalCount;
@@ -250,7 +286,7 @@ extension _PlayerPageOverlays on _PlayerPageState {
       _withPlayerOverlay(
         () => PlayletCommentPanel.show(
           context,
-          seriesId: widget.bookId,
+          seriesId: _page.bookId,
           total: _commentCount,
           focusCommentId: target,
           focusReplyId: isReply ? comment.id : '',
@@ -263,15 +299,15 @@ extension _PlayerPageOverlays on _PlayerPageState {
   ///
   /// 迁移只标记**旧记录里那一集**，绝不补造中间的集（工单 F07 的硬要求）。
   Future<void> _loadWatched() async {
-    if (!widget.shortSeries || widget.bookId.isEmpty) return;
+    if (!_page.shortSeries || _page.bookId.isEmpty) return;
     try {
-      final saved = await _history.load(widget.bookId);
+      final saved = await _history.load(_page.bookId);
       final migrated = await _watched.migrateFromHistory(
-        seriesId: widget.bookId,
+        seriesId: _page.bookId,
         saved: saved,
-        episodes: widget.eps,
+        episodes: _page.eps,
       );
-      final ids = await _watched.ids(widget.bookId);
+      final ids = await _watched.ids(_page.bookId);
       if (!mounted) return;
       _setState(
         () => _watchedIds = migrated.isEmpty ? ids : {...ids, ...migrated},
@@ -284,18 +320,18 @@ extension _PlayerPageOverlays on _PlayerPageState {
   /// 标记一集已看（按剧集 id）。同一集只写一次存储：进度保存点里
   /// 含 5 秒定时器，不去重会反复落盘。
   Future<void> _markWatched(int index) async {
-    if (!widget.shortSeries ||
-        widget.bookId.isEmpty ||
+    if (!_page.shortSeries ||
+        _page.bookId.isEmpty ||
         index < 0 ||
-        index >= widget.eps.length) {
+        index >= _page.eps.length) {
       return;
     }
-    final id = widget.eps[index].itemId;
+    final id = _page.eps[index].itemId;
     if (id.isEmpty || _watchedIds.contains(id)) return;
     // 进度保存点会在页面销毁（dispose）时触发，元素已 defunct，
     // 不能 setState；直接改字段，可见态由下一次既有 rebuild 带出。
     _watchedIds = {..._watchedIds, id};
-    await _watched.mark(widget.bookId, [id]);
+    await _watched.mark(_page.bookId, [id]);
   }
 
   /// 更多面板的两个开关：画面撑满读 SP，默认静音取进程内静态值。
@@ -376,7 +412,7 @@ extension _PlayerPageOverlays on _PlayerPageState {
     return ApiClient.instance.withCancellation(flight, () {
       return ApiClient.instance.playletDanmaku(
         request.vid,
-        seriesId: widget.bookId,
+        seriesId: _page.bookId,
         startOffsetMs: request.startOffsetMs,
         duration: _duration,
         cursor: request.cursor,
@@ -389,8 +425,8 @@ extension _PlayerPageOverlays on _PlayerPageState {
   /// 失败不显示弹幕，不影响播放。调度（预取/补数/竞态）都在
   /// [DanmakuLoader] 里。
   void _loadDanmaku() {
-    if (!widget.shortSeries || widget.eps.isEmpty) return;
-    final vid = widget.eps[_index].itemId;
+    if (!_page.shortSeries || _page.eps.isEmpty) return;
+    final vid = _page.eps[_index].itemId;
     if (vid.isEmpty) return;
     _danmakuFlight?.cancel();
     _danmakuFlight = null;
@@ -409,9 +445,9 @@ extension _PlayerPageOverlays on _PlayerPageState {
   }
 
   void _rememberDanmakuResume(int index, int positionMs) {
-    if (!widget.shortSeries || positionMs <= 0) return;
-    if (index < 0 || index >= widget.eps.length) return;
-    if (_danmakuLoader.videoId == widget.eps[index].itemId) return;
+    if (!_page.shortSeries || positionMs <= 0) return;
+    if (index < 0 || index >= _page.eps.length) return;
+    if (_danmakuLoader.videoId == _page.eps[index].itemId) return;
     _danmakuResumeIndex = index;
     _danmakuResumeMs = positionMs;
   }
@@ -419,7 +455,7 @@ extension _PlayerPageOverlays on _PlayerPageState {
   /// chrome 上报的最终 seek 目标（官方 `ON_SEEK_FINISH`）：调度器自行
   /// 判断目标是否已被覆盖、是否需要清游标重拉。
   void _onDanmakuSeek(Duration target) {
-    if (!widget.shortSeries) return;
+    if (!_page.shortSeries) return;
     _danmakuLoader.onSeek(target.inMilliseconds);
   }
 
@@ -482,26 +518,26 @@ extension _PlayerPageOverlays on _PlayerPageState {
   /// 分屏下半区（竖屏）/ 右侧栏（横屏）。非短剧返回 null，chrome 自动
   /// 退回沉浸式整屏；桌面走 [DesktopVideoChrome]，不会走到这里。
   Widget? _buildSplitPanel() {
-    if (!widget.shortSeries) return null;
+    if (!_page.shortSeries) return null;
     final relatedSeries = (_seriesDetail?.hasRelatedSeries ?? false)
         ? () => unawaited(_openRelatedSeries())
         : null;
-    final hasEpisodes = widget.eps.isNotEmpty;
+    final hasEpisodes = _page.eps.isNotEmpty;
     return PlayerSplitPanel(
-      seriesId: widget.bookId,
-      title: _seriesTitle.isNotEmpty ? _seriesTitle : widget.title,
+      seriesId: _page.bookId,
+      title: _seriesTitle.isNotEmpty ? _seriesTitle : _page.title,
       cover: ApiClient.instance.absoluteUrl(_seriesCover),
       episodeLabel: _episodeLabel,
       status: _seriesStatus,
       synopsis: _seriesDetail?.intro ?? '',
-      episodes: widget.eps,
+      episodes: _page.eps,
       currentIndex: _index,
       playingIndex: _activeIndex,
       playing: _playing,
-      watched: watchedIndexes(_watchedIds, widget.eps),
+      watched: watchedIndexes(_watchedIds, _page.eps),
       commentCount: _commentCount,
       onSelectEpisode: (index) => unawaited(_selectEpisode(index)),
-      onOpenSeriesDetail: widget.bookId.isEmpty ? null : _openSeriesDetail,
+      onOpenSeriesDetail: _page.bookId.isEmpty ? null : _openSeriesDetail,
       onOpenRelatedSeries: relatedSeries,
       // 简介不是选集弹窗，不受 relate_book_in_episodes_dialog 的实验门控制。
       relateBook: _relateBook,
@@ -524,14 +560,15 @@ extension _PlayerPageOverlays on _PlayerPageState {
   Future<void> _openDownloadSheet() async {
     await DramaDownloadSheet.show(
       context,
-      seriesId: widget.bookId,
-      kind: widget.kind,
+      seriesId: _page.bookId,
+      kind: _page.kind,
       title: _seriesTitle,
-      cover: widget.cover,
-      episodes: widget.eps,
+      cover: _page.cover,
+      episodes: _page.eps,
       currentIndex: _index,
       // 画质只列这部剧真实给到的档位，避免"选了 720 实际只有 360"。
       qualities: _currentSource?.variants ?? const [],
+      episodeDuration: _duration,
     );
   }
 
@@ -549,8 +586,8 @@ extension _PlayerPageOverlays on _PlayerPageState {
       MaterialPageRoute<(int, Duration)>(
         builder: (_) => ListenModePage(
           seriesTitle: _seriesTitle,
-          coverUrl: widget.cover,
-          episodes: widget.eps,
+          coverUrl: _page.cover,
+          episodes: _page.eps,
           initialIndex: _index,
           resolveSource: _resolveSource,
         ),
@@ -558,7 +595,7 @@ extension _PlayerPageOverlays on _PlayerPageState {
     );
     if (!mounted || player == null) return;
     final (listenIndex, position) = result ?? (_index, Duration.zero);
-    final targetIndex = listenIndex >= 0 && listenIndex < widget.eps.length
+    final targetIndex = listenIndex >= 0 && listenIndex < _page.eps.length
         ? listenIndex
         : _index;
     if (targetIndex != _index) {

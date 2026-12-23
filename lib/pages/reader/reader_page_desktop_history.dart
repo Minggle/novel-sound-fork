@@ -2,7 +2,12 @@ part of '../reader_page.dart';
 
 /// Session-local navigation. Unlike saved reading progress, this records only
 /// deliberate jumps. Page turns and scrolling simply change the return point.
-typedef _DesktopAnchor = ({String book, String chapter, int offset});
+typedef _DesktopAnchor = ({
+  String book,
+  String chapter,
+  int offset,
+  double? distanceToNext,
+});
 
 extension _DesktopReaderHistory on _ReaderPageState {
   _DesktopAnchor? _desktopAnchor() {
@@ -30,6 +35,13 @@ extension _DesktopReaderHistory on _ReaderPageState {
       book: widget.bookId,
       chapter: chapter.itemId,
       offset: layout.sourceOffsetForDisplay(display),
+      // A single chapter clamps every line in the final viewport to maxScroll.
+      // Preserve where the next chapter actually begins on this screen.
+      distanceToNext: joined != null && joined.scroll > layout.maxScroll
+          ? _joinedKey.currentState!.chapterStart(joined.index + 1) -
+                joined.start -
+                joined.scroll
+          : null,
     );
   }
 
@@ -136,7 +148,30 @@ extension _DesktopReaderHistory on _ReaderPageState {
       final layout = _chapterLayout;
       if (!current() || layout == null || !_progressReady) return;
       final offset = layout.displayOffsetForSource(target.offset);
-      await _landAtOffset(offset, end: offset, isCurrent: current);
+      double? joinedScroll;
+      final joined = _joinedKey.currentState;
+      final distance = target.distanceToNext;
+      if (_joined &&
+          joined != null &&
+          distance != null &&
+          joined.chapterAt(index) != null) {
+        final height =
+            joined.chapterStart(index + 1) - joined.chapterStart(index);
+        joinedScroll = (height - distance).clamp(0.0, height);
+        await joined.ensureScrollExtent(index, joinedScroll);
+        if (!current() ||
+            !identical(joined, _joinedKey.currentState) ||
+            !identical(layout, _chapterLayout) ||
+            _chapter.itemId != target.chapter) {
+          return;
+        }
+      }
+      await _landAtOffset(
+        offset,
+        end: offset,
+        isCurrent: current,
+        joinedScroll: joinedScroll,
+      );
       if (!current() || _chapter.itemId != target.chapter) return;
       from.removeLast();
       to.add(origin);

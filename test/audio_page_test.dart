@@ -787,6 +787,55 @@ void main() {
     expect(find.text('暂无可选音色'), findsNothing);
   });
 
+  testWidgets('speed sheet keeps exact defaults, steps and presets in sync', (
+    tester,
+  ) async {
+    await AudioPreferences.instance.setDefaultRate(1.25);
+    final session = _Session();
+    await _mount(tester, session);
+    final opener = find.byKey(const ValueKey('audio-speed'));
+    await tester.ensureVisible(opener);
+    await tester.tap(opener);
+    await tester.pumpAndSettle();
+
+    void checkRate(double rate, String label) {
+      expect(session.players.single.rate, rate);
+      expect(
+        tester
+            .widget<Slider>(find.byKey(const ValueKey('audio-speed-slider')))
+            .value,
+        rate,
+      );
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('audio-speed-value')))
+            .data,
+        label,
+      );
+    }
+
+    checkRate(1.25, '1.25×');
+    await tester.tap(find.byTooltip('减慢 0.05 倍'));
+    await tester.pumpAndSettle();
+    checkRate(1.2, '1.2×');
+    await tester.tap(find.byTooltip('加快 0.05 倍'));
+    await tester.pumpAndSettle();
+    checkRate(1.25, '1.25×');
+    await tester.tap(find.text('1.75×'));
+    await tester.pumpAndSettle();
+    checkRate(1.75, '1.75×');
+    expect(session.store.entry?['rate'], 1.75);
+    await tester.tap(find.byTooltip('关闭'));
+    await tester.pumpAndSettle();
+    await tester.tap(opener);
+    await tester.pumpAndSettle();
+    checkRate(1.75, '1.75×');
+    await tester.tap(find.text('原速'));
+    await tester.pumpAndSettle();
+    checkRate(1, '1.0×');
+    expect(AudioPreferences.instance.defaultRate.value, 1.25);
+  });
+
   testWidgets('a chosen speed is applied to later chapters and saved', (
     tester,
   ) async {
@@ -795,8 +844,7 @@ void main() {
     await tester.ensureVisible(find.byKey(const ValueKey('audio-speed')));
     await tester.tap(find.byKey(const ValueKey('audio-speed')));
     await tester.pumpAndSettle();
-    // 语速面板是可拖的滑条（0.1 一档），没有固定档位按钮可点：直接把 1.5
-    // 交给 onChanged，等价于把滑块拖到 1.5。
+    // 模拟把滑块拖到 1.5，检查切章时的倍速与持久化记录。
     tester
         .widget<Slider>(find.byKey(const ValueKey('audio-speed-slider')))
         .onChanged!(1.5);

@@ -596,16 +596,35 @@ extension _ReaderPagePreferences on _ReaderPageState {
     }
   }
 
-  void _previewPreferences(ReaderPreferences preferences) {
+  void _previewPreferences(
+    ReaderPreferences preferences, {
+    bool desktopFontChange = false,
+  }) {
     if (!preferences.showVideoButton ||
         preferences.videoChapterSync != _preferences.videoChapterSync) {
       _cancelVideoOpen();
     }
-    if (!_settingsPreviewActive) {
-      _captureScrollProgress(updateTextOffset: true);
-    } else if (_settingsPreviewSourceOffset case final source?) {
-      _textOffset =
-          _chapterLayout?.displayOffsetForSource(source) ?? _textOffset;
+    // Each reflow rounds to a line boundary. Reusing the original source
+    // offset avoids walking up the text on successive zoom in/out cycles.
+    final layout = _chapterLayout;
+    final anchor = _desktopFontAnchor;
+    if (desktopFontChange && !_paged && !_nativeEpub && layout != null) {
+      if (anchor != null && anchor.generation == _loadGeneration) {
+        _textOffset = layout.displayOffsetForSource(anchor.source);
+      } else {
+        _captureScrollProgress(updateTextOffset: true);
+        _desktopFontAnchor = (
+          generation: _loadGeneration,
+          source: layout.sourceOffsetForDisplay(_textOffset),
+        );
+      }
+    } else {
+      _desktopFontAnchor = null;
+      if (!_settingsPreviewActive) {
+        _captureScrollProgress(updateTextOffset: true);
+      } else if (_settingsPreviewSourceOffset case final source?) {
+        _textOffset = layout?.displayOffsetForSource(source) ?? _textOffset;
+      }
     }
     _preferencesDirty = true;
     final titleFontChanged =
@@ -712,7 +731,7 @@ extension _ReaderPagePreferences on _ReaderPageState {
         oledOverride: oledActive(),
         onTextReplacement: _showTextReplacement,
         onListeningSource: _supportsReaderListening
-            ? () => unawaited(_openListening())
+            ? () => unawaited(_openListening(chooseSource: true))
             : null,
         initialSection: section,
         onPresets: () => unawaited(

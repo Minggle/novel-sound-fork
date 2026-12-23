@@ -160,6 +160,10 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
         if (task.snapshot.status == AudioDownloadStatus.paused ||
             task.snapshot.status == AudioDownloadStatus.failed ||
             task.snapshot.status == AudioDownloadStatus.completed) {
+          // Rejoin this batch only once its catalogue is prepared. Keep
+          // the persisted chapter index separate from scheduling order.
+          task.prepared = false;
+          task.priority = index;
           _resumeTask(task);
         }
       }
@@ -170,7 +174,11 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
       if (pending.any((entry) => identical(_tasks[entry.$1], entry.$2))) {
         await _store.ensureBook(book);
         for (final (key, task) in pending) {
-          if (identical(_tasks[key], task)) task.prepared = true;
+          if (!identical(_tasks[key], task)) continue;
+          task.prepared = true;
+          // A failed cancellation keeps its file reservation even when the
+          // old task is gone. A fresh enqueue must retry it just like resume.
+          if (_runs[key]?.settled == true) unawaited(_retryBlocked(key));
         }
       }
     } catch (error) {
@@ -321,6 +329,33 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
     return true;
   }
 
+  // Withdraw the entire batch before any I/O or listener can pump another
+  // item. Completed and already-committing files belong to the cache.
+  Future<void> cancelPendingBook(
+    String bookId, {
+    required String toneId,
+  }) async {
+    final cleanup = <Future<void>>[];
+    for (final entry in _tasks.entries.toList(growable: false)) {
+      final task = entry.value.snapshot;
+      if (task.bookId != bookId || task.toneId != toneId) continue;
+      final key = entry.key;
+      if (task.status == AudioDownloadStatus.completed ||
+          _runs[key]?.stage == DownloadRunStage.committing) {
+        _tasks.remove(key);
+        continue;
+      }
+      _reserveDiscard(
+        key,
+        DownloadKey(DownloadKind.audio, task.itemId, toneId),
+        pendingOnly: true,
+      );
+      cleanup.add(_waitDeletion(key));
+    }
+    _publish();
+    await Future.wait(cleanup);
+  }
+
   /// Removes finished or failed task records from memory without deleting
   /// cached audio files on disk.
   void dismissFinished({String? bookId, String? toneId}) {
@@ -369,21 +404,26 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
       return Future<void>.error(error, stack);
     }
     final key = taskId(itemId, resolvedTone);
+    _reserveDiscard(key, downloadKey);
+    _publish();
+    return Future<void>.value();
+  }
+
+  void _reserveDiscard(
+    String key,
+    DownloadKey downloadKey, {
+    bool pendingOnly = false,
+  }) {
     final task = _tasks.remove(key);
     final existing = _runs[key];
     final run = existing ?? _AudioRun(downloadKey, task);
     _runs[key] = run;
-    run.discard();
-    _publish();
+    run.discard(pendingOnly: pendingOnly);
     if (existing == null) {
       unawaited(_deleteIdle(key, run));
     } else if (run.settled) {
       unawaited(_retryCleanup(key, run));
     }
-    // The deletion reservation is installed synchronously. Cleanup continues
-    // in the background; _pump keeps a re-enqueued task waiting until the
-    // reservation is gone.
-    return Future<void>.value();
   }
 
   /// Discards one audio chapter and waits until its owned files/record settle.
@@ -417,6 +457,10 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
     try {
       final ids = <String>{
         ...itemIds,
+        // A cancelled batch hides commits before they enter the cache index.
+        for (final run in _runs.values)
+          if (run.task?.snapshot.bookId == bookId && run.key.toneId == toneId)
+            run.key.itemId,
         for (final task in _tasks.values)
           if (task.snapshot.bookId == bookId && task.snapshot.toneId == toneId)
             task.snapshot.itemId,
@@ -479,6 +523,7 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
           await _cleanup(run);
         }
         run.cleanupError = null;
+        if (identical(_runs[key], run)) _runs.remove(key);
         final task = _tasks[key];
         if (task != null && task.cleanupBlocked) {
           task.cleanupBlocked = false;
@@ -488,8 +533,12 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
                 : null,
             clearError: true,
           );
+          // The first cleanup attempt may have invalidated a replacement
+          // task that was already prepared while the old run was closing.
+          if (task.snapshot.status == AudioDownloadStatus.waiting) {
+            unawaited(_prepareForResume(key, task));
+          }
         }
-        if (identical(_runs[key], run)) _runs.remove(key);
       } catch (error) {
         run.cleanupError = error;
         rethrow;
@@ -584,7 +633,7 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
               _runs.containsKey(entry.key)) {
             continue;
           }
-          if (next == null || task.snapshot.index < next.snapshot.index) {
+          if (next == null || task.priority < next.priority) {
             next = task;
           }
         }
@@ -650,10 +699,12 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
         while (true) {
           _check(key, run);
           try {
-            final source = await _resolve(
-              task.snapshot.bookId,
-              run.key.itemId,
-              run.key.toneId,
+            final source = await run.resolve(
+              () => _resolve(
+                task.snapshot.bookId,
+                run.key.itemId,
+                run.key.toneId,
+              ),
             );
             _check(key, run);
             if (source.itemId != run.key.itemId ||
@@ -764,7 +815,7 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
     }
     if (run.cleanupError != null) _markCleanupBlocked(key, run.cleanupError!);
     run.settle();
-    _publish();
+    if (_tasks.containsKey(key)) _publish();
     if (_tasks[key]?.snapshot.status == AudioDownloadStatus.completed &&
         !_runs.containsKey(key)) {
       unawaited(_forgetRemovedDownloads(onlyKey: key));
@@ -890,6 +941,13 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
   Future<void> _cleanup(_AudioRun run) async {
     run.stage = DownloadRunStage.cleaning;
     run.entry ??= await _journal.read(run.key);
+    if (run.preserveCached) {
+      final skip =
+          await _store.isDownloaded(run.key.itemId, toneId: run.key.toneId) ||
+          !await run.hasPartialDownload(_store.directory);
+      // A concurrent explicit deletion can supersede cancellation.
+      if (skip && run.preserveCached) return;
+    }
     var entry =
         run.entry ??
         DownloadResumeEntry(run.key, DownloadResumeStage.discarding);
@@ -954,7 +1012,8 @@ class AudioDownloader extends ValueNotifier<List<AudioDownloadTask>> {
 }
 
 class _MutableTask {
-  _MutableTask(this.snapshot, this.catalogue);
+  _MutableTask(this.snapshot, this.catalogue) : priority = snapshot.index;
+  int priority;
   AudioDownloadTask snapshot;
   final CachedAudioBook catalogue;
   int generation = 0;

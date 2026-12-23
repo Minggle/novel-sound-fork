@@ -16,7 +16,7 @@ class _AudioPlaybackController extends ChangeNotifier
     notifyListeners();
   }
 
-  /// 听书语速范围。滑条按 0.1 一档。
+  /// 听书语速范围。
   ///
   /// 上限之所以能到 3.0：变速走的是 native/audio_tempo 里移植的 YAE atempo，
   /// 其接受范围是 0.5–100（`sp_atempo.c` 的 YAE_ATEMPO_MIN/MAX），不是 ffmpeg
@@ -26,7 +26,7 @@ class _AudioPlaybackController extends ChangeNotifier
 
   /// 偏好里存的、路由里传的倍速是否可用。
   ///
-  /// 以前是拿一张固定档位表 `contains` 比对；滑条改成 0.1 步进后，1.1 / 1.6
+  /// 以前是拿一张固定档位表 `contains` 比对；允许滑条微调后，1.1 / 1.6
   /// 这种值不在表里，会被判为非法而回落到 1.0 —— 所以改成范围判断。
   static bool isSupportedRate(double rate) =>
       rate.isFinite && rate >= minRate && rate <= maxRate;
@@ -1877,6 +1877,7 @@ class _AudioPlaybackController extends ChangeNotifier
       'inShelf': _inShelf,
       'completed': _completed,
       'time': DateTime.now().millisecondsSinceEpoch,
+      ...?request.pluginMedia?.historyFields(_chapters[index].itemId),
     }, listenedSeconds: seconds);
   }
 
@@ -2215,7 +2216,8 @@ class _AudioPlaybackController extends ChangeNotifier
 
   /// 听书条目的归一化模型：本地收藏库同时服务书架页与这一页。
   MediaItem get _shelfItem => MediaItem(
-    id: _bookId,
+    id: request.pluginMedia?.book ?? _bookId,
+    source: request.pluginMedia?.plugin.id ?? 'fanqie',
     title: _title,
     cover: _cover,
     author: '',

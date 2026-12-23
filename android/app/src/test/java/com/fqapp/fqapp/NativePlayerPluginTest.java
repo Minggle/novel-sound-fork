@@ -30,6 +30,26 @@ import org.mockito.MockedStatic;
 
 public class NativePlayerPluginTest {
     @Test
+    public void aiProgressOnlyPromotesOngoingMeasuredWork() {
+        Map<String, Object> args = new java.util.HashMap<>();
+        args.put("title", "AI");
+        args.put("text", "Checking");
+        args.put("live", true);
+        assertEquals(null, AiTaskProgress.Companion.parse(args));
+        args.put("leaseId", "lease");
+        assertEquals(false, AiTaskProgress.Companion.parse(args).getLive());
+        args.put("total", 4);
+        args.put("completed", 1);
+        AiTaskProgress task = AiTaskProgress.Companion.parse(args);
+        assertEquals(true, task.getLive());
+        assertEquals(25, task.getPercent());
+        args.put("finished", true);
+        assertEquals(false, AiTaskProgress.Companion.parse(args).getLive());
+        args.put("completed", 12);
+        assertEquals(4, AiTaskProgress.Companion.parse(args).getCompleted());
+    }
+
+    @Test
     public void bufferingOffersPauseWithoutAdvancingTheClock() {
         ListenProgress stalled = new ListenProgress(15_000, 60_000, 2f, false, 0, true);
         assertEquals(PlaybackStateCompat.STATE_BUFFERING, stalled.getPlaybackState());
@@ -50,6 +70,20 @@ public class NativePlayerPluginTest {
         assertEquals(1, playing.remainingMinutesAt(61_000));
         assertEquals(Integer.valueOf(100), playing.percentAt(151_000));
         assertEquals(0, playing.remainingMinutesAt(151_000));
+    }
+
+    @Test
+    public void notificationWakesForPercentOrMinuteOnlyDuringPlayback() {
+        ListenProgress clip = new ListenProgress(0, 120_000, 1f, true, 300);
+        assertEquals(Long.valueOf(1200), clip.nextUpdateDelayMs(300));
+        assertEquals(Long.valueOf(1000), clip.nextUpdateDelayMs(1200));
+        assertNull(clip.nextUpdateDelayMs(120_300));
+        ListenProgress chapter = new ListenProgress(0, 6_010_000, 2f, true, 0);
+        assertEquals(Long.valueOf(5000), chapter.nextUpdateDelayMs(0));
+        assertEquals(Long.valueOf(25050), chapter.nextUpdateDelayMs(5000));
+        assertNull(new ListenProgress(0, 0, 1f, true, 0).nextUpdateDelayMs(0));
+        assertNull(new ListenProgress(0, 5000, 1f, false, 0).nextUpdateDelayMs(0));
+        assertNull(new ListenProgress(0, 5000, 1f, false, 0, true).nextUpdateDelayMs(0));
     }
 
     @Test

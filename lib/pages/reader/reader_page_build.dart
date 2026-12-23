@@ -261,6 +261,7 @@ extension _ReaderPageBuild on _ReaderPageState {
         null) {
       return KeyEventResult.ignored;
     }
+    if (_desktopFontKey(key, keyboard)) return KeyEventResult.handled;
     if (_handleMouseSelectionKey(event)) return KeyEventResult.handled;
     if (_desktopImmersive &&
         noModifiers &&
@@ -342,7 +343,7 @@ extension _ReaderPageBuild on _ReaderPageState {
     }
     final chromeColors = _desktopChromePalette();
     final hasFrame = DesktopShellScope.hasFrameOf(context);
-    return ListenableBuilder(
+    final desktop = ListenableBuilder(
       listenable: Listenable.merge([
         DesktopPlatform.fullscreen,
         DesktopPlatform.miniWindowMode,
@@ -562,6 +563,24 @@ extension _ReaderPageBuild on _ReaderPageState {
           },
         );
       },
+    );
+    void trackPointer(PointerEvent event) {
+      if (event.kind == PointerDeviceKind.mouse) {
+        _desktopPointer = event.position;
+      }
+    }
+
+    return MouseRegion(
+      onEnter: trackPointer,
+      onHover: trackPointer,
+      onExit: (_) => _desktopPointer = null,
+      // A pressed mouse sends move/up events instead of hover events.
+      child: Listener(
+        onPointerDown: trackPointer,
+        onPointerMove: trackPointer,
+        onPointerUp: trackPointer,
+        child: desktop,
+      ),
     );
   }
 

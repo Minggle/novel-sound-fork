@@ -217,6 +217,16 @@ extension _ReaderPageProgress on _ReaderPageState {
         _readStart = DateTime.now();
       }
       unawaited(_persistProgress(createHistory: initialRestore));
+      if (widget.listenOnOpen && !_initialListenHandled) {
+        _initialListenHandled = true;
+        if (_appActive &&
+            ModalRoute.isCurrentOf(context) == true &&
+            widget.startIndex >= 0 &&
+            widget.startIndex < widget.chapters.length &&
+            _chapter.itemId == widget.chapters[widget.startIndex].itemId) {
+          unawaited(_openListening(fromPage: true));
+        }
+      }
     });
     // Keep what we just measured: flipping back to this chapter should not
     // measure it again. The entry carries the same inputs _takePreparedLayout
@@ -310,6 +320,7 @@ extension _ReaderPageProgress on _ReaderPageState {
     // on screen in the new page mode; its scroll offset must not overwrite the
     // reading position before the fresh layout restores it.
     if (!_progressReady || _paged || _layoutInTransition) return;
+    _desktopFontAnchor = null;
     if (_progressPreviewActive || _settingsPreviewActive) {
       _captureScrollProgress(updateTextOffset: !_settingsPreviewActive);
       return;
@@ -689,7 +700,10 @@ extension _ReaderPageProgress on _ReaderPageState {
     }
   }
 
-  Future<void> _persistProgress({bool createHistory = false}) async {
+  Future<void> _persistProgress({
+    bool createHistory = false,
+    bool lifecycleFlush = false,
+  }) async {
     if (!_progressReady || _progressPreviewActive || _settingsPreviewActive) {
       return;
     }
@@ -740,7 +754,11 @@ extension _ReaderPageProgress on _ReaderPageState {
       'cover': widget.cover,
       'time': DateTime.now().millisecondsSinceEpoch,
     };
-    await _history.save(entry, createHistory: createHistory);
+    await _history.save(
+      entry,
+      createHistory: createHistory,
+      skipUnchanged: lifecycleFlush,
+    );
   }
 
   double _pagedProgressFor(

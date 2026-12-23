@@ -208,7 +208,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   @override
   void initState() {
     super.initState();
-    DramaFeaturePreferences.instance.enabled.addListener(_onDramaChanged);
+    DramaFeaturePreferences.visibility.addListener(_onDramaChanged);
     final store = LibraryStore.instance;
     if (store.isInitialized) {
       _historyListenable = store.historyListenable
@@ -242,6 +242,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   void _onDramaChanged() {
     _tabProgress.value = 0;
     _blocksBody = null;
+    _gridSliver = null;
     _onLocalDataChanged();
     final index = ref.read(homeProvider).tabIndex;
     if (index < homeCategories.length &&
@@ -340,7 +341,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     for (final controller in _tabScrolls.values) {
       controller.dispose();
     }
-    DramaFeaturePreferences.instance.enabled.removeListener(_onDramaChanged);
+    DramaFeaturePreferences.visibility.removeListener(_onDramaChanged);
     _tabProgress.dispose();
     super.dispose();
   }
@@ -404,7 +405,7 @@ class _HomePageState extends ConsumerState<HomePage> {
     final kind = _kindOf(state);
     return [
       for (final item in state.items)
-        if (item.kind == kind) item,
+        if (item.kind == kind && _allowsCard(item)) item,
     ];
   }
 
@@ -484,10 +485,7 @@ class _HomePageState extends ConsumerState<HomePage> {
                 children: [
                   if (isWindowsDesktop && DesktopShellScope.hasFrameOf(context))
                     DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: palette.canvas,
-                        border: Border(bottom: BorderSide(color: palette.line)),
-                      ),
+                      decoration: BoxDecoration(color: palette.canvas),
                       child: Padding(
                         padding: const EdgeInsets.only(right: homeGutter),
                         child: Row(
@@ -1186,17 +1184,18 @@ class _HomePageState extends ConsumerState<HomePage> {
     ];
   }
 
+  bool _allowsCard(MediaItem item) =>
+      DramaFeaturePreferences.visible ||
+      (!item.fromDramaCell && DramaFeaturePreferences.allowsKind(item.kind));
+
   HomeCell? _visibleCell(HomeCell cell) {
     if (DramaFeaturePreferences.visible) return cell;
     if (!DramaFeaturePreferences.allowsLabel(cell.name)) return null;
-    final items = cell.items
-        .where((item) => DramaFeaturePreferences.allowsKind(item.kind))
-        .toList();
+    final items = cell.items.where(_allowsCard).toList();
     final children = [for (final child in cell.children) ?_visibleCell(child)];
-    if (cell.showType != kHomeCellRank &&
-        !cell.isEmpty &&
-        items.isEmpty &&
-        children.every((child) => child.isEmpty)) {
+    if (items.isEmpty &&
+        children.every((child) => child.isEmpty) &&
+        (cell.showType != kHomeCellRank || !hasVisibleRankChoices(cell))) {
       return null;
     }
     return HomeCell(
@@ -1212,7 +1211,7 @@ class _HomePageState extends ConsumerState<HomePage> {
   }
 
   void _openItem(MediaItem item) {
-    if (!DramaFeaturePreferences.allowsKind(item.kind)) return;
+    if (!_allowsCard(item)) return;
     openBookDetail(context, item);
   }
 

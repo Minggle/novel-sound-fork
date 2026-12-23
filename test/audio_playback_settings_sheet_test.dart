@@ -1,3 +1,4 @@
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/audio_extra.dart';
 import 'package:fqapp/models/audio_time_track.dart';
@@ -8,6 +9,7 @@ import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/audio_preferences.dart';
 import 'package:fqapp/services/audio_playback_choice.dart';
 import 'package:fqapp/widgets/audio/audio_sleep_timer.dart';
+import 'package:fqapp/widgets/audio/audio_speed_controls.dart';
 import 'package:fqapp/widgets/audio/audio_quick_rows.dart';
 import 'package:fqapp/widgets/home/home_sheet.dart';
 import 'package:fqapp/widgets/settings/settings_widgets.dart';
@@ -30,6 +32,73 @@ void main() {
     oledModeNotifier.value = false;
     einkModeNotifier.value = false;
   });
+
+  testWidgets(
+    'speed presets wrap on a small screen and the slider respects both limits',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 568));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.platformDispatcher.textScaleFactorTestValue = 1.8;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      var rate = 1.2;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.createTheme(Brightness.dark),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) => HomeSheetFrame(
+                title: '播放速度',
+                children: [
+                  AudioSpeedControls(
+                    rate: rate,
+                    minRate: .5,
+                    maxRate: 3,
+                    onChanged: (value) => setState(() => rate = value),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(
+        tester.getTopLeft(find.widgetWithText(TextButton, '1.25×')).dy,
+        greaterThanOrEqualTo(
+          tester.getBottomLeft(find.widgetWithText(TextButton, '原速')).dy,
+        ),
+      );
+      final slider = find.byKey(const ValueKey('audio-speed-slider'));
+      expect(tester.widget<Slider>(slider).divisions, 50);
+      await tester.drag(slider, const Offset(-300, 0));
+      await tester.pumpAndSettle();
+      expect(rate, .5);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.widgetWithIcon(IconButton, LucideIcons.minus),
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.drag(slider, const Offset(300, 0));
+      await tester.pumpAndSettle();
+      expect(rate, 3);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.widgetWithIcon(IconButton, LucideIcons.plus),
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.ensureVisible(find.text('2.5×'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('2.5×'));
+      await tester.pumpAndSettle();
+      expect(rate, 2.5);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('sleep timer stays usable on a narrow screen with large text', (
     tester,

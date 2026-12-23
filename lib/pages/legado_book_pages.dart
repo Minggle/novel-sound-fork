@@ -10,6 +10,7 @@ import '../services/legado_reader_bridge.dart';
 import '../services/legado_source_store.dart';
 import '../services/legado_webview_client.dart';
 import '../services/aggregated_novel_search.dart';
+import '../services/drama_feature_preferences.dart';
 import '../services/plugin_media_router.dart';
 import '../services/shelf_store.dart';
 import '../widgets/book_export_dialog.dart';
@@ -558,6 +559,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       case AggregatedNovelSourceKind.thirdPartyPlugin:
         final plugin = entry.plugin!;
         final book = entry.pluginBook!;
+        if (!allowsPluginMedia(book.category, book.tags)) return;
         Navigator.push(
           context,
           MaterialPageRoute<void>(
@@ -613,13 +615,23 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       };
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+    valueListenable: DramaFeaturePreferences.visibility,
+    builder: (context, _, _) => _buildResults(context),
+  );
+
+  Widget _buildResults(BuildContext context) {
     final palette = HomePalette.of(context);
-    final visibleResults = _exactOnly
-        ? _results
-              .where((entry) => entry.exactMatchField(_searchedQuery) != null)
-              .toList(growable: false)
-        : _results;
+    // 分组前过滤，避免同名候选仍可从来源选择菜单打开。
+    final visibleResults = _results
+        .where((entry) {
+          final book = entry.pluginBook;
+          if (book != null && !allowsPluginMedia(book.category, book.tags)) {
+            return false;
+          }
+          return !_exactOnly || entry.exactMatchField(_searchedQuery) != null;
+        })
+        .toList(growable: false);
     final candidateGroups = groupNovelSearchCandidates(visibleResults);
 
     return Scaffold(

@@ -1,3 +1,4 @@
+import '../widgets/app_popup_menu.dart';
 import '../widgets/tablet_layout.dart';
 // [FORK: cloud-sync]
 import '../widgets/cloud_sync/sync_progress_prompt.dart';
@@ -216,6 +217,9 @@ class ReaderPage extends StatefulWidget {
   final List<Chapter> chapters;
   final int startIndex;
 
+  /// Start narration once, after restoring the first visible reading position.
+  final bool listenOnOpen;
+
   /// Disable Fanqie-specific online reader actions (comments, listening/video,
   /// manual downloads and share). This is not a source identifier or a blanket
   /// disk-cache switch: imported files stay local, while Shuqi uses its own
@@ -262,6 +266,7 @@ class ReaderPage extends StatefulWidget {
     required this.chapters,
     required this.startIndex,
     this.localOnly = false,
+    this.listenOnOpen = false,
     this.chapterLoader,
     this.canRefreshChapter,
     this.readerStore,
@@ -492,7 +497,7 @@ class _ReaderPageState extends State<ReaderPage>
     _index = _chapters.isEmpty
         ? 0
         : widget.startIndex.clamp(0, _chapters.length - 1);
-    DramaFeaturePreferences.instance.enabled.addListener(_onDramaChanged);
+    DramaFeaturePreferences.visibility.addListener(_onDramaChanged);
     _chrome = AnimationController(
       vsync: this,
       duration: WenkuMotion.enter,
@@ -675,8 +680,9 @@ class _ReaderPageState extends State<ReaderPage>
     _unsubscribeChapterOrder?.call();
     _autoReadDisposed = true;
     _autoRead.removeListener(_autoReadChangedListener);
-    DramaFeaturePreferences.instance.enabled.removeListener(_onDramaChanged);
+    DramaFeaturePreferences.visibility.removeListener(_onDramaChanged);
     _desktopReturnTimer?.cancel();
+    _desktopFontHint?.cancel();
     _desktopExitHint?.cancel();
     if (_desktopImmersive) {
       DesktopPlatform.fullscreen.removeListener(_desktopFullscreenListener);
@@ -746,7 +752,7 @@ class _ReaderPageState extends State<ReaderPage>
     _saveTimer?.cancel();
     _settleReadTime();
     _sessionActive = false;
-    unawaited(_persistProgress());
+    unawaited(_persistProgress(lifecycleFlush: true));
     EinkRefreshService.instance.flashRequest.removeListener(
       _onEinkFlashRequest,
     );
@@ -786,7 +792,7 @@ class _ReaderPageState extends State<ReaderPage>
       _settleReadTime();
       _sessionActive = false;
       _appActive = false;
-      unawaited(_persistProgress());
+      unawaited(_persistProgress(lifecycleFlush: true));
     } else if (resumed && !_appActive) {
       _appActive = true;
       if (!_loading && _content.isNotEmpty) {

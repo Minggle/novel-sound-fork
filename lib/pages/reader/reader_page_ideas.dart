@@ -230,15 +230,20 @@ extension _ReaderPageIdeas on _ReaderPageState {
     _setState(() => _desktopComments = null);
   }
 
-  void _dockComments(Chapter chapter, ChapterIdeas ideas, int? paragraph) {
-    final index = _chapters.indexWhere((item) => item.itemId == chapter.itemId);
-    if (index < 0) return;
+  _DesktopComments? _desktopDiscussion(
+    Chapter chapter,
+    ChapterIdeas ideas,
+    int? paragraph,
+  ) {
+    final index = _chapters.indexWhere(
+      (item) =>
+          item.itemId == chapter.itemId && item.version == chapter.version,
+    );
+    if (index < 0) return null;
     final layout = index == _index
         ? _chapterLayout
         : _joinedKey.currentState?.chapterAt(index)?.layout;
-    _setState(() {
-      _desktopComments = _DesktopComments(chapter, ideas, paragraph, layout);
-    });
+    return _DesktopComments(chapter, ideas, paragraph, layout);
   }
 
   Future<void> _locateDesktopComment(_DesktopComments dock) async {
@@ -246,6 +251,7 @@ extension _ReaderPageIdeas on _ReaderPageState {
       (item) => item.itemId == dock.chapter.itemId,
     );
     if (index < 0 || _changingChapter || _loading) return;
+    final origin = _desktopAnchor();
     final generation = ++_readerNavigationGeneration;
     if (index != _index) {
       await _jumpToChapter(
@@ -274,7 +280,14 @@ extension _ReaderPageIdeas on _ReaderPageState {
       _showMessage('未找到原段落');
       return;
     }
+    // Highlighting a paragraph already on this page is not a page jump.
+    final samePage =
+        origin?.chapter == dock.chapter.itemId &&
+        _paged &&
+        !_nativeEpub &&
+        _chapterLayout?.pageForOffset(block.start) == _pageIndex;
     await _landAtOffset(block.start, end: block.end, isCurrent: current);
+    if (!samePage && current()) _recordDesktopJump(origin);
   }
 
   // Only an open, pinned rail follows the reader. A closed rail stays closed
@@ -411,6 +424,7 @@ extension _ReaderPageIdeas on _ReaderPageState {
     ChapterIdeas ideaSnapshot,
     int? focusParaIndex, {
     _DesktopComments? dock,
+    String? bottomQuote,
   }) {
     final ideaVersion = chapter.version.isEmpty
         ? ideaSnapshot.itemVersion
@@ -436,7 +450,7 @@ extension _ReaderPageIdeas on _ReaderPageState {
       memory: isMediaDesktop ? _discussionMemory(discussion) : null,
       onDockClose: dock == null ? null : _closeDesktopComments,
       dockPin: dock == null ? null : _desktopPin(directory: false),
-      quote: dock?.quote,
+      quote: dock?.quote ?? bottomQuote,
       onLocate: dock == null
           ? null
           : () => unawaited(_locateDesktopComment(dock)),
@@ -503,11 +517,28 @@ extension _ReaderPageIdeas on _ReaderPageState {
     final ideaSnapshot = sourceIdeas ?? _ideas;
     if (!_paragraphCommentsEnabled || ideaSnapshot.isEmpty) return;
     final chapter = sourceChapter ?? _chapters[_index];
-    if (isMediaDesktop &&
-        _canDockDesktopComments &&
-        _menuSettings.flag('desktopDockComments')) {
-      _dockComments(chapter, ideaSnapshot, focusParaIndex);
-      return;
+    // Snapshot the tapped chapter before opening the modal. In joined
+    // scrolling the bubble may belong to a neighbouring chapter.
+    String? bottomQuote;
+    if (isMediaDesktop) {
+      // Match the sheet's fallback before deriving the quote, reply loader
+      // and discussion cache key. A chapter-end bucket may have zero ideas.
+      if (focusParaIndex == null ||
+          ideaSnapshot.forParagraph(focusParaIndex)?.hasIdeas != true) {
+        focusParaIndex = ideaSnapshot.withIdeas.firstOrNull?.paraIndex;
+      }
+      final discussion = _desktopDiscussion(
+        chapter,
+        ideaSnapshot,
+        focusParaIndex,
+      );
+      if (discussion == null) return;
+      if (_canDockDesktopComments &&
+          _menuSettings.flag('desktopDockComments')) {
+        _setState(() => _desktopComments = discussion);
+        return;
+      }
+      bottomQuote = discussion.quote;
     }
     // 官方 `above_comment_px`: keep the paragraph under discussion visible above
     // the list. Only the long-press entry knows where it pressed; the bubble
@@ -554,7 +585,12 @@ extension _ReaderPageIdeas on _ReaderPageState {
               handleColor: _effectivePreset.isDark
                   ? _effectivePreset.mutedTextColor.withValues(alpha: 0.5)
                   : Colors.black.withValues(alpha: 0.18),
-              child: _commentsSheet(chapter, ideaSnapshot, focusParaIndex),
+              child: _commentsSheet(
+                chapter,
+                ideaSnapshot,
+                focusParaIndex,
+                bottomQuote: bottomQuote,
+              ),
             ),
           );
         },

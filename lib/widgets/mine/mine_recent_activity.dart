@@ -277,7 +277,7 @@ class _Filters extends StatelessWidget {
                           const SizedBox(height: 9),
                           Text(
                             preview && filter == _Filter.all
-                                ? '最近使用'
+                                ? '最近'
                                 : filter.label,
                             style: TextStyle(
                               color: filter == selected

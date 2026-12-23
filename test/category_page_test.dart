@@ -385,6 +385,63 @@ void main() {
     expect(find.byType(HomeStateView), findsOneWidget);
   });
 
+  testWidgets('墨水屏同步过滤热门标签和分组里的视频分类，退出后恢复', (tester) async {
+    addTearDown(() => einkModeNotifier.value = false);
+    await pump(
+      tester,
+      const CategoryFront(
+        tabs: [CategoryTab(name: '男生', value: '1')],
+        dims: [
+          CategoryDim(name: '题材', value: '1'),
+          CategoryDim(name: '短剧', value: '2'),
+        ],
+        tiles: [
+          CategoryTile(name: '漫剧', dim: '1'),
+          CategoryTile(name: '都市', dim: '1'),
+          CategoryTile(name: '热播', dim: '2'),
+        ],
+      ),
+    );
+    expect(find.text('漫剧'), findsNWidgets(2));
+    einkModeNotifier.value = true;
+    await tester.pumpAndSettle();
+    expect(find.text('漫剧'), findsNothing);
+    expect(find.text('短剧'), findsNothing);
+    expect(find.text('热播'), findsNothing);
+    expect(find.text('都市'), findsNWidgets(2));
+    einkModeNotifier.value = false;
+    await tester.pumpAndSettle();
+    expect(find.text('漫剧'), findsNWidgets(2));
+    expect(find.text('热播'), findsNWidgets(2));
+  });
+
+  testWidgets('墨水屏移除短剧分类，当前频道回退且漫画仍可选', (tester) async {
+    addTearDown(() => einkModeNotifier.value = false);
+    final requests = <int>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CategoryPage(
+          loader: ({int tab = 1}) async {
+            requests.add(tab);
+            return front();
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('短剧'));
+    await tester.pumpAndSettle();
+    einkModeNotifier.value = true;
+    await tester.pumpAndSettle();
+    expect(find.text('短剧'), findsNothing);
+    await tester.tap(find.text('漫画'));
+    await tester.pumpAndSettle();
+    expect(requests, [1, 6, 1, 5]);
+    einkModeNotifier.value = false;
+    await tester.pumpAndSettle();
+    expect(find.text('短剧'), findsOneWidget);
+  });
+
   testWidgets('墨水屏：官方灰橙退化为纯黑白', (tester) async {
     einkModeNotifier.value = true;
     addTearDown(() => einkModeNotifier.value = false);

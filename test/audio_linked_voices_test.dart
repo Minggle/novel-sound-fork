@@ -114,7 +114,7 @@ void main() {
     await _flush(tester);
     await tester.tap(find.byKey(const ValueKey('audio-speed')));
     await tester.pumpAndSettle();
-    // 语速面板改成 0.1 一档的滑条，没有固定档位按钮可点。
+    // 通过滑条设置倍速，检查切换音色后仍沿用该值。
     tester
         .widget<Slider>(find.byKey(const ValueKey('audio-speed-slider')))
         .onChanged!(1.5);

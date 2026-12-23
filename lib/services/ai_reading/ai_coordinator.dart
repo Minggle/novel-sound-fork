@@ -260,7 +260,14 @@ class AiCoordinator {
 
     late final AiRequestLease foreground;
     try {
-      foreground = await AiRequestForeground.acquire();
+      foreground = await AiRequestForeground.acquire(
+        title: automatic
+            ? 'AI 预校对'
+            : kind == AiRunKind.trial
+            ? 'AI 试校对'
+            : 'AI 校对',
+        bookId: bookId,
+      );
     } on AiNetworkException catch (error) {
       await _store.putRun(
         run.copyWith(
@@ -282,6 +289,26 @@ class AiCoordinator {
         rawResponse: lastRawResponse,
         usage: lastUsage,
       );
+    }
+
+    void reportState(AiRunState state) {
+      switch (state) {
+        case AiRunState.running:
+          foreground.update('正在连接模型…');
+        case AiRunState.validating:
+          foreground.update('正在校验修改…');
+        case AiRunState.repairing:
+          foreground.update('正在重试校对…');
+        case AiRunState.success:
+          foreground.finish('校对已完成');
+        case AiRunState.cancelled:
+          foreground.finish('校对已取消');
+        case AiRunState.failed ||
+            AiRunState.storageFailed ||
+            AiRunState.interrupted:
+          foreground.finish('校对失败');
+      }
+      onState?.call(state);
     }
 
     final foregroundAbort = foreground.abortTrigger;
@@ -324,7 +351,7 @@ class AiCoordinator {
               detail: gate.message,
             ),
           );
-          onState?.call(blockedState);
+          reportState(blockedState);
           return AiTaskResult(
             ok: false,
             runId: runId,
@@ -371,7 +398,7 @@ class AiCoordinator {
               detail: reserved.reason ?? '预算已达上限',
             ),
           );
-          onState?.call(blockedState);
+          reportState(blockedState);
           return AiTaskResult(
             ok: false,
             runId: runId,
@@ -435,7 +462,7 @@ class AiCoordinator {
                   detail: '用户停止了本次校对',
                 ),
               );
-              onState?.call(AiRunState.cancelled);
+              reportState(AiRunState.cancelled);
               return AiTaskResult(
                 ok: false,
                 runId: runId,
@@ -506,7 +533,7 @@ class AiCoordinator {
               detail: message,
             ),
           );
-          onState?.call(AiRunState.cancelled);
+          reportState(AiRunState.cancelled);
           return AiTaskResult(
             ok: false,
             runId: runId,
@@ -536,7 +563,16 @@ class AiCoordinator {
             timeout: timeout,
             stream: true,
             attempt: attemptNo,
-            onProgress: onProgress,
+            onProgress: (progress) {
+              foreground.update(
+                progress.contentChars > 0
+                    ? '正在生成修改…'
+                    : progress.reasoningChars > 0
+                    ? '正在思考…'
+                    : '正在连接模型…',
+              );
+              onProgress?.call(progress);
+            },
             abortTrigger: abortTrigger,
           );
         } on AiNetworkException catch (error) {
@@ -585,7 +621,7 @@ class AiCoordinator {
                 detail: '用户停止了本次校对',
               ),
             );
-            onState?.call(AiRunState.cancelled);
+            reportState(AiRunState.cancelled);
             return AiTaskResult(
               ok: false,
               runId: runId,
@@ -612,6 +648,7 @@ class AiCoordinator {
             requestProfile = provider.copyWith(
               reasoningEffort: AiReasoningEffort.off,
             );
+            foreground.update('正在重试校对…');
             onNotice?.call('本次思考用尽输出，已切换为关闭思考重试');
             debugPrint(
               '[AI] thinking exhausted output; retrying with thinking disabled',
@@ -634,7 +671,7 @@ class AiCoordinator {
                   detail: '用户停止或前台服务已结束',
                 ),
               );
-              onState?.call(AiRunState.cancelled);
+              reportState(AiRunState.cancelled);
               return AiTaskResult(
                 ok: false,
                 runId: runId,
@@ -660,7 +697,7 @@ class AiCoordinator {
               detail: networkError.message,
             ),
           );
-          onState?.call(AiRunState.failed);
+          reportState(AiRunState.failed);
           return AiTaskResult(
             ok: false,
             runId: runId,
@@ -684,7 +721,7 @@ class AiCoordinator {
               detail: '模型响应过大',
             ),
           );
-          onState?.call(AiRunState.failed);
+          reportState(AiRunState.failed);
           return AiTaskResult(
             ok: false,
             runId: runId,
@@ -696,7 +733,7 @@ class AiCoordinator {
             usage: lastUsage,
           );
         }
-        onState?.call(AiRunState.validating);
+        reportState(AiRunState.validating);
         lastValidation = _validator.validateContent(text, snapshot);
         if (lastValidation.valid) {
           if (kind == AiRunKind.trial || kind == AiRunKind.promptOptimize) {
@@ -707,7 +744,7 @@ class AiCoordinator {
                 finishedAt: DateTime.now(),
               ),
             );
-            onState?.call(AiRunState.success);
+            reportState(AiRunState.success);
             return AiTaskResult(
               ok: true,
               runId: runId,
@@ -727,7 +764,7 @@ class AiCoordinator {
                 errorCodes: const ['STALE_GENERATION'],
               ),
             );
-            onState?.call(AiRunState.cancelled);
+            reportState(AiRunState.cancelled);
             return AiTaskResult(
               ok: false,
               runId: runId,
@@ -766,7 +803,7 @@ class AiCoordinator {
                   errorCodes: const ['STALE_GENERATION'],
                 ),
               );
-              onState?.call(AiRunState.cancelled);
+              reportState(AiRunState.cancelled);
               return AiTaskResult(
                 ok: current != null,
                 runId: runId,
@@ -789,7 +826,7 @@ class AiCoordinator {
                 detail: '$error',
               ),
             );
-            onState?.call(AiRunState.storageFailed);
+            reportState(AiRunState.storageFailed);
             return AiTaskResult(
               ok: false,
               runId: runId,
@@ -808,7 +845,7 @@ class AiCoordinator {
               finishedAt: DateTime.now(),
             ),
           );
-          onState?.call(AiRunState.success);
+          reportState(AiRunState.success);
           return AiTaskResult(
             ok: true,
             runId: runId,
@@ -839,7 +876,7 @@ class AiCoordinator {
               detail: '内容纠错次数已用完',
             ),
           );
-          onState?.call(AiRunState.failed);
+          reportState(AiRunState.failed);
           return AiTaskResult(
             ok: false,
             runId: runId,
@@ -863,7 +900,7 @@ class AiCoordinator {
               errorCodes: const ['RETRY_CONTEXT_EXCEEDED'],
             ),
           );
-          onState?.call(AiRunState.failed);
+          reportState(AiRunState.failed);
           return AiTaskResult(
             ok: false,
             runId: runId,
@@ -882,7 +919,7 @@ class AiCoordinator {
             'role': 'user',
             'content': aiBuildRepairMessage(lastValidation.errors),
           });
-        onState?.call(AiRunState.repairing);
+        reportState(AiRunState.repairing);
       }
     } finally {
       await foreground.release();

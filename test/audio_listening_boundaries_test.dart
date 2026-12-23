@@ -87,6 +87,30 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
 
+  testWidgets('fine adjustments preserve the offset of a saved rate', (
+    tester,
+  ) async {
+    final player = ControlledNativePlayer();
+    await _mount(tester, player: player, savedRate: 1.23);
+    await tester.tap(find.byKey(const ValueKey('audio-speed')));
+    await tester.pumpAndSettle();
+    expect(player.rate, 1.23);
+    expect(find.text('1.23×'), findsOneWidget);
+    for (final step in [
+      ('加快', 1.28),
+      ('减慢', 1.23),
+      ('减慢', 1.18),
+      ('加快', 1.23),
+    ]) {
+      await tester.tap(find.byTooltip('${step.$1} 0.05 倍'));
+      await tester.pumpAndSettle();
+      expect(player.rate, step.$2);
+    }
+    await tester.tap(find.text('原速'));
+    await tester.pumpAndSettle();
+    expect(player.rate, 1);
+  });
+
   for (final savedRate in <double?>[null, 1.25]) {
     for (final initialRate in <double?>[null, 2.5]) {
       testWidgets(

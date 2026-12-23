@@ -1,3 +1,4 @@
+import '../widgets/app_popup_menu.dart';
 import '../widgets/desktop_volume_control.dart';
 import '../widgets/tablet_layout.dart';
 import '../widgets/video_player_chrome.dart';
@@ -25,6 +26,7 @@ import '../models/media_item.dart';
 import '../models/playlet_comment.dart';
 import '../models/series_detail.dart';
 import '../services/api_client.dart';
+import 'drama_calendar_page.dart';
 import '../services/backend_transport.dart';
 import '../services/drama_channel_preferences.dart';
 import '../services/drama_mute_preferences.dart';
@@ -716,6 +718,7 @@ class _DramaPageState extends ConsumerState<DramaPage>
   @override
   void initState() {
     super.initState();
+    DramaCalendarPage.registerPlayback(context, _pushOverFeed);
     // 频道必须在首帧前定下来：顶栏高亮、dock 肤色和首屏加载都读 `_current`。
     _channel = _restoredChannelIndex();
     // 重进页面时先把壳层的 dock 肤色对齐到当前频道（默认是推荐，黑）。
@@ -809,6 +812,7 @@ class _DramaPageState extends ConsumerState<DramaPage>
 
   @override
   void dispose() {
+    DramaCalendarPage.unregisterPlayback(context);
     if (isWindowsDesktop) {
       DesktopPlatform.fullscreen.removeListener(_desktopFullscreenChanged);
       DesktopPlatform.miniWindowMode.removeListener(_desktopFullscreenChanged);
@@ -3325,7 +3329,20 @@ class _TopBarState extends State<_TopBar> {
               height: _dramaSearchRowHeight,
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(16, 6, 16, 9),
-                child: _searchField(context, light: widget.light),
+                child: Row(
+                  children: [
+                    Expanded(child: _searchField(context, light: widget.light)),
+                    if (widget.pluginSource == null)
+                      IconButton(
+                        tooltip: '新剧日历',
+                        onPressed: () => DramaCalendarPage.open(context),
+                        padding: EdgeInsets.zero,
+                        iconSize: 20,
+                        color: widget.light ? palette.ink : Colors.white,
+                        icon: const Icon(Icons.calendar_month_outlined),
+                      ),
+                  ],
+                ),
               ),
             ),
 
@@ -3342,6 +3359,14 @@ class _TopBarState extends State<_TopBar> {
                   _pluginSourceMenuButton(context, plugin, palette),
                   const SizedBox(width: 8),
                 ],
+                if (isWindowsDesktop && widget.pluginSource == null)
+                  IconButton(
+                    tooltip: '新剧日历',
+                    onPressed: () => DramaCalendarPage.open(context),
+                    iconSize: 19,
+                    color: widget.light ? palette.ink : Colors.white,
+                    icon: const Icon(Icons.calendar_month_outlined),
+                  ),
                 // 官方 `ap3.xml` 的 `@id/h4f` 是 20dp 搜索钮，但手机端顶部
                 // 已有整条搜索框，两处入口重复（2026-10-25 用户要求移除）。
                 // 桌面端不渲染搜索行，搜索只留这一处入口。
@@ -3409,9 +3434,9 @@ class _TopBarState extends State<_TopBar> {
     final fg = widget.light
         ? (palette.dark ? Colors.white : const Color(0xFF1B1B1B))
         : Colors.white;
-    return PopupMenuButton<String>(
+    return AppPopupMenuButton<String>(
       key: const Key('drama_plugin_source_menu'),
-      tooltip: '书源与扩展（${plugin.name}）',
+      tooltip: '内容源与扩展（${plugin.name}）',
       padding: EdgeInsets.zero,
       icon: Icon(LucideIcons.ellipsis_vertical, size: 18, color: fg),
       onSelected: (action) {
@@ -3437,15 +3462,21 @@ class _TopBarState extends State<_TopBar> {
       itemBuilder: (_) => [
         PopupMenuItem<String>(
           value: 'source',
-          child: Text('切换书源（${plugin.name}）'),
+          child: AppMenuLabel(LucideIcons.library, '切换书源（${plugin.name}）'),
         ),
         PopupMenuItem<String>(
           value: 'category',
-          child: Text(plugin.supportsCategories ? '分类' : '分类（未支持）'),
+          child: AppMenuLabel(
+            LucideIcons.layout_grid,
+            plugin.supportsCategories ? '分类' : '分类（未支持）',
+          ),
         ),
         PopupMenuItem<String>(
           value: 'rank',
-          child: Text(plugin.supportsRankings ? '榜单' : '榜单（未支持）'),
+          child: AppMenuLabel(
+            LucideIcons.chart_column,
+            plugin.supportsRankings ? '榜单' : '榜单（未支持）',
+          ),
         ),
       ],
     );

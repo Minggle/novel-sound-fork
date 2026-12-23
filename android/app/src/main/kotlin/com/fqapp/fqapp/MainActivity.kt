@@ -490,6 +490,8 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         isResumed = true
+        // Promotion permission can change while a chapter is still in flight.
+        if (Build.VERSION.SDK_INT >= 36) AiRequestServiceRegistry.refreshNotification()
         // 回前台时重新评估：用户可能刚在系统设置里改了刷新率或省电策略。
         requestHighRefreshRate()
         notifyRefreshRateChanged()

@@ -71,11 +71,11 @@ import 'reader_preferences_page.dart';
 import 'ai_reading/settings/ai_settings_page.dart';
 
 /// Application settings share one category inventory across both layouts.
-/// One-switch gate for the "书源与扩展" entries (书源插件 / Legado 书源 / 核心库).
+/// One-switch gate for the "内容源与扩展" entries (内容源插件 / Legado 书源 / 核心库).
 ///
 /// Flip to `true` to restore all three entries and remove the experimental
 /// banner without touching any underlying feature code or stored user data.
-const bool kExtensionsEntriesEnabled = false;
+const bool kExtensionsEntriesEnabled = true;
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
@@ -98,7 +98,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
-    DramaFeaturePreferences.instance.enabled.addListener(_onDramaChanged);
+    DramaFeaturePreferences.visibility.addListener(_onDramaChanged);
     unawaited(AudioToneCatalog.instance.load());
     unawaited(ClassicShelfHeaderPreferences.instance.load());
     if (isWindowsDesktop) DesktopShellState.enterSettings();
@@ -110,7 +110,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
-    DramaFeaturePreferences.instance.enabled.removeListener(_onDramaChanged);
+    DramaFeaturePreferences.visibility.removeListener(_onDramaChanged);
     if (isWindowsDesktop) DesktopShellState.exitSettings();
     _search.dispose();
     super.dispose();
@@ -562,21 +562,29 @@ class _SettingsPageState extends State<SettingsPage> {
         id: 'extensions',
         icon: CupertinoIcons.cube_box,
         title: l10n.settingsExtensionsTitle,
-        subtitle: '书源插件、Legado 书源与核心库',
+        subtitle: '内容源插件、Legado 书源与核心库',
         group: SettingsCategoryGroup.dataAndExtensions,
-        keywords: const ['书源插件', 'Legado 书源', '核心库', 'ZIP', 'JSON', '扩展'],
+        keywords: const [
+          '书源与扩展',
+          '内容源插件',
+          'Legado 书源',
+          '核心库',
+          'ZIP',
+          'JSON',
+          '扩展',
+        ],
         bannerBuilder: kExtensionsEntriesEnabled
             ? null
             : _buildExtensionsExperimentalBanner,
         sections: [
           SettingsCategorySection(
-            title: '书源管理',
+            title: '内容源管理',
             items: [
               SettingsItem(
                 icon: CupertinoIcons.cube_box,
-                title: '书源插件',
-                subtitle: '导入、启用或卸载本地 ZIP 书源插件',
-                keywords: const ['ZIP', '插件', 'WASM', '扩展'],
+                title: '内容源插件',
+                subtitle: '导入 ZIP 插件，扩展小说、听书、漫画与视频来源',
+                keywords: const ['书源插件', '插件书源', 'ZIP', '插件', 'WASM', '扩展'],
                 enabled: kExtensionsEntriesEnabled,
                 onTap: (context, _) => Navigator.push(
                   context,
@@ -586,7 +594,7 @@ class _SettingsPageState extends State<SettingsPage> {
               SettingsItem(
                 icon: CupertinoIcons.doc_text_search,
                 title: 'Legado 书源',
-                subtitle: '导入社区 Legado JSON 书源、管理分组与批量校验',
+                subtitle: '导入社区 JSON 书源，分组与批量校验',
                 keywords: const ['JSON', '社区书源', '导入书源', '校验'],
                 enabled: kExtensionsEntriesEnabled,
                 onTap: (context, _) => Navigator.push(
@@ -805,7 +813,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  '书源插件、Legado 书源与核心库仍在稳定中，暂未开放。已导入数据已保留，后续开放后可继续使用。',
+                  '内容源插件、Legado 书源与核心库仍在稳定中，暂未开放。已导入数据已保留，后续开放后可继续使用。',
                   style: TextStyle(
                     fontSize: 12.5,
                     height: 1.4,
@@ -1024,29 +1032,38 @@ class _SettingsPageState extends State<SettingsPage> {
     ),
   );
 
+  String get _dramaDescription => einkModeNotifier.value
+      ? DramaFeaturePreferences.hiddenReason
+      : '关闭后隐藏短剧和漫剧入口';
+
   SettingsItem _dramaFeatureItem() => SettingsItem(
     icon: LucideIcons.clapperboard,
     title: '短剧功能',
-    subtitle: '关闭后隐藏短剧和漫剧入口',
-    rowBuilder: (context) => ValueListenableBuilder<bool>(
-      valueListenable: DramaFeaturePreferences.instance.enabled,
-      builder: (context, enabled, _) => SettingsToggleRow(
+    subtitle: _dramaDescription,
+    rowBuilder: (context) => ListenableBuilder(
+      listenable: Listenable.merge([
+        DramaFeaturePreferences.visibility,
+        einkModeNotifier,
+      ]),
+      builder: (context, _) => SettingsToggleRow(
         icon: LucideIcons.clapperboard,
         title: '短剧功能',
-        description: '关闭后隐藏短剧和漫剧入口',
+        description: _dramaDescription,
         optimistic: false,
-        value: enabled,
-        onChanged: (value) async {
-          try {
-            await DramaFeaturePreferences.instance.setEnabled(value);
-          } catch (_) {
-            if (context.mounted) {
-              ScaffoldMessenger.of(
-                context,
-              ).showSnackBar(const SnackBar(content: Text('短剧设置保存失败，请重试')));
-            }
-          }
-        },
+        value: DramaFeaturePreferences.visible,
+        onChanged: einkModeNotifier.value
+            ? null
+            : (value) async {
+                try {
+                  await DramaFeaturePreferences.instance.setEnabled(value);
+                } catch (_) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('短剧设置保存失败，请重试')),
+                    );
+                  }
+                }
+              },
       ),
     ),
   );
@@ -1222,10 +1239,10 @@ class _SettingsPageState extends State<SettingsPage> {
     rowBuilder: (context) => ListenableBuilder(
       listenable: Listenable.merge([
         StartupPreferences.instance.defaultPage,
-        DramaFeaturePreferences.instance.enabled,
+        DramaFeaturePreferences.visibility,
       ]),
       builder: (context, _) {
-        final showDrama = DramaFeaturePreferences.instance.enabled.value;
+        final showDrama = DramaFeaturePreferences.visible;
         final effective = StartupPreferences.instance.resolveDefaultPage(
           dramaEnabled: showDrama,
         );

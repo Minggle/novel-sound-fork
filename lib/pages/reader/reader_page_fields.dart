@@ -109,6 +109,7 @@ mixin _ReaderPageFields on State<ReaderPage> {
   bool _keepChapterEndAnchor = false;
   bool _loading = true;
   bool _progressReady = false;
+  bool _initialListenHandled = false;
   double _lastPosition = 0;
   double _lastMaxScroll = 0;
   String? _error;
@@ -157,8 +158,12 @@ mixin _ReaderPageFields on State<ReaderPage> {
   int _searchNavigationGeneration = 0;
   final Object _desktopShellOwner = Object();
   final _desktopHover = ValueNotifier<bool>(false);
+  bool _desktopListeningMenuOpen = false;
   ({bool fullscreen, bool controls})? _desktopImmersion;
   Timer? _desktopExitHint;
+  Timer? _desktopFontHint;
+  ({int generation, int source})? _desktopFontAnchor;
+  Offset? _desktopPointer;
   bool get _desktopImmersive => _desktopImmersion != null;
   _DesktopComments? _desktopComments;
   final _desktopCommentMemory =

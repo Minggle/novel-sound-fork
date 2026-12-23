@@ -1,5 +1,6 @@
 import '../widgets/tablet_layout.dart';
 import '../services/desktop_platform.dart';
+import '../services/plugin_media.dart';
 import '../services/desktop_listening_volume.dart';
 import '../widgets/audio/desktop_listening_volume_button.dart';
 import '../services/linux_platform.dart';
@@ -60,6 +61,7 @@ import '../widgets/audio/audio_floating_player.dart';
 import '../widgets/audio/audio_control_rows.dart';
 import '../widgets/audio/audio_quick_rows.dart';
 import '../widgets/audio/audio_sleep_timer.dart';
+import '../widgets/audio/audio_speed_controls.dart';
 import '../widgets/audio/tts_live_control_sheet.dart';
 import '../widgets/audio/audio_real_expanded.dart';
 import '../widgets/audio/audio_real_sections.dart';
@@ -140,6 +142,7 @@ Future<void> showAudioDownloadSheet(
         toneId: toneId,
         chapters: chapters,
         readingOrder: readingOrder,
+        currentIndex: currentIndex,
       ),
     ),
   );
@@ -147,6 +150,7 @@ Future<void> showAudioDownloadSheet(
 
 /// Foreground listening using the existing Android Media3 URL player.
 class AudioPage extends StatefulWidget {
+  final PluginMedia? pluginMedia;
   final String bookId;
   final String title;
   final String cover;
@@ -219,6 +223,7 @@ class AudioPage extends StatefulWidget {
 
   const AudioPage({
     super.key,
+    this.pluginMedia,
     required this.bookId,
     required this.title,
     required this.chapters,
@@ -580,78 +585,21 @@ class _AudioPageState extends State<AudioPage> {
       );
 
   Future<void> _showRates() async {
-    final minRate = _AudioPlaybackController.minRate;
-    final maxRate = _AudioPlaybackController.maxRate;
-    // Slider 在 divisions 模式下会算出 0.6000000000000001 这种尾数，直接显示
-    // 会变成一串小数，统一按 0.1 取整后再显示与应用。
-    double snap(double value) => (value * 10).roundToDouble() / 10;
-    var draft = snap(c._rate);
-
+    final session = c;
     await showHomeSheet<void>(
       context: context,
       title: '播放速度',
       children: [
-        StatefulBuilder(
-          builder: (context, setSheetState) {
-            final palette = HomePalette.of(context);
-            final muted = TextStyle(fontSize: 12, color: palette.muted);
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Text('当前倍速', style: muted),
-                    const Spacer(),
-                    Text(
-                      '${_rateLabel(draft)}×',
-                      style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w700,
-                        color: palette.accentText,
-                      ),
-                    ),
-                  ],
-                ),
-                Slider(
-                  key: const ValueKey('audio-speed-slider'),
-                  value: draft,
-                  min: minRate,
-                  max: maxRate,
-                  divisions: ((maxRate - minRate) * 10).round(),
-                  label: '${_rateLabel(draft)}×',
-                  onChanged: (value) {
-                    final next = snap(value);
-                    if (next == draft) return;
-                    setSheetState(() => draft = next);
-                    unawaited(c._setRate(next));
-                  },
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text('${_rateLabel(minRate)}×', style: muted),
-                      Text('${_rateLabel(maxRate)}×', style: muted),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Center(
-                  child: TextButton(
-                    onPressed: draft == 1
-                        ? null
-                        : () {
-                            setSheetState(() => draft = 1);
-                            unawaited(c._setRate(1));
-                          },
-                    child: const Text('恢复 1.0×'),
-                  ),
-                ),
-              ],
-            );
-          },
+        ListenableBuilder(
+          listenable: session,
+          builder: (context, _) => AudioSpeedControls(
+            rate: session._rate,
+            minRate: _AudioPlaybackController.minRate,
+            maxRate: _AudioPlaybackController.maxRate,
+            onChanged: session._ready
+                ? (rate) => unawaited(session._setRate(rate))
+                : null,
+          ),
         ),
       ],
     );

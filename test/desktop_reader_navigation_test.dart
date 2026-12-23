@@ -14,6 +14,7 @@ import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/reader_bookmark_store.dart';
 import 'package:fqapp/services/reader_menu_settings.dart';
 import 'package:fqapp/widgets/desktop_shell_scope.dart';
+import 'package:fqapp/services/reader_preferences.dart';
 import 'package:fqapp/widgets/reader/reader_directory_sheet.dart';
 import 'package:fqapp/widgets/reader/reader_ideas_panel.dart';
 import 'package:fqapp/widgets/reader/reader_ideas_sheet.dart';
@@ -47,6 +48,7 @@ void main() {
     bool short = false,
     int paragraphCount = 100,
     bool docked = true,
+    bool chapterSeek = false,
     TargetPlatform platform = TargetPlatform.windows,
     Future<ChapterIdeas> Function(String)? loadIdeas,
   }) async {
@@ -61,7 +63,10 @@ void main() {
     setSingleChapterPrefs({
       'reader_page_mode': scroll ? 'scroll' : 'paged',
       'reader_column_mode': 'single',
-      if (docked)
+      if (chapterSeek)
+        ReaderMenuSettings.preferenceKey:
+            '{"progressBarBehavior":"chapter","desktopAutoHide":false}'
+      else if (docked)
         ReaderMenuSettings.preferenceKey: '{"desktopDockComments":true}',
       if (joined) 'reader_scroll_chapter_mode': 'joined',
       'reader_desktop_sidebar_open': true,
@@ -83,6 +88,9 @@ void main() {
           chapterCache: MemoryChapterCache(),
           chapterLoader: (chapter) async {
             final body = List.generate(short ? 4 : paragraphCount, (i) {
+              if (joined && i == 1) {
+                return '<p idx="1">第 1 段，章节${chapter.itemId}。</p>';
+              }
               final target = i == 75 ? '云海${chapter.itemId}' : '';
               return '<p idx="$i">第 $i 段，清晨的风从窗边吹来。远处的街道传来一阵清脆的铃声。$target</p>';
             }).join();
@@ -180,6 +188,8 @@ void main() {
         expect(rect.width, closeTo(640, 1));
         expect(t.getRect(surface), before);
         expect(pin, findsNothing);
+        expect(t.widget<ReaderIdeasSheet>(comments).quote, contains('第 1 段'));
+        expect(key('reader-ideas-bottom-quote'), findsOneWidget);
         expect(find.text('评论a-1-0'), findsOneWidget);
         double position() => t
             .state<ScrollableState>(
@@ -207,6 +217,7 @@ void main() {
         await tap(t, key('reader-ideas-close'));
         await tap(t, find.text('32'));
         expect(position(), 0);
+        expect(t.widget<ReaderIdeasSheet>(comments).quote, contains('第 2 段'));
         expect(find.text('评论a-2-0'), findsOneWidget);
         await t.sendKeyEvent(LogicalKeyboardKey.escape);
         await pumpReaderAndSettle(t);
@@ -291,6 +302,46 @@ void main() {
     },
   );
 
+  testWidgets('全书进度条只记录松手后的跨章跳转，能回到原页再前进', (t) async {
+    await open(t, chapterSeek: true);
+    await pageDown(t);
+    final start = page(t).pageIndex;
+    expect(start, greaterThan(0));
+    final slider = t.getRect(key('reader-chapter-seek'));
+    final drag = await t.startGesture(
+      slider.centerLeft + const Offset(10, 0),
+      kind: PointerDeviceKind.mouse,
+    );
+    await drag.moveTo(slider.center);
+    await t.pump();
+    expect(chapter(t), 0);
+    expect(back, findsNothing);
+    await drag.moveTo(slider.centerRight - const Offset(10, 0));
+    await drag.up();
+    await pumpReaderAndSettle(t);
+    expect(chapter(t), 2);
+    expect(back, findsOneWidget);
+    await tap(t, back);
+    expect(chapter(t), 0);
+    expect(page(t).pageIndex, start);
+
+    // A preview ending on the original chapter must not discard Forward.
+    final preview = await t.startGesture(
+      slider.centerLeft + const Offset(10, 0),
+      kind: PointerDeviceKind.mouse,
+    );
+    await preview.moveTo(slider.center);
+    await t.pump();
+    await preview.moveTo(slider.centerLeft + const Offset(10, 0));
+    await preview.up();
+    await pumpReaderAndSettle(t);
+    expect(chapter(t), 0);
+    expect(page(t).pageIndex, start);
+    expect(back, findsNothing);
+    await alt(t, forward: true);
+    expect(chapter(t), 2);
+  });
+
   testWidgets(
     'bookmark return restores an interior paragraph after resize and chip expiry',
     (t) async {
@@ -364,6 +415,23 @@ void main() {
       }
     },
   );
+
+  testWidgets('同章跨页定位段评可回退，原页重复定位不增加记录', (t) async {
+    await open(t);
+    await tap(t, find.text('17'));
+    final quote = key('reader-ideas-quote');
+    await pageDown(t);
+    final start = page(t).pageIndex;
+    expect(start, greaterThan(0));
+    await tap(t, quote);
+    expect(page(t).pageIndex, 0);
+    expect(back, findsOneWidget);
+    await tap(t, quote);
+    await alt(t);
+    expect(page(t).pageIndex, start);
+    await alt(t, forward: true);
+    expect(page(t).pageIndex, 0);
+  });
 
   testWidgets(
     'pinned rail follows chapter end; close stays closed even if pinned',
@@ -545,6 +613,36 @@ void main() {
       expect(comments, findsNothing);
     },
   );
+  testWidgets('合章滚动同时显示两章时，底部段评引用气泡所属章节', (t) async {
+    await open(t, scroll: true, joined: true, docked: false);
+    final joined = t.state<ReaderJoinedScrollState>(
+      find.byType(ReaderJoinedScroll),
+    );
+    joined.jumpToChapterOffset(
+      0,
+      joined.position!.chapter.layout.maxScroll - 25,
+    );
+    await pumpReaderAndSettle(t);
+    expect(joined.chapterAt(1), isNotNull);
+    joined.jumpToChapterOffset(1, -360);
+    await pumpReaderAndSettle(t);
+    expect(chapter(t), 0);
+    await tap(t, find.text('17').hitTestable());
+    expect(calls, ['b-1']);
+    expect(t.widget<ReaderIdeasSheet>(comments).quote, '第 1 段，章节b。');
+    await tap(t, key('reader-ideas-close'));
+    expect(chapter(t), 0);
+    expect(back, findsNothing);
+  });
+
+  testWidgets('章末汇总没有对应段落时，保留底部评论且不显示引用', (t) async {
+    await open(t, docked: false, scroll: true, short: true);
+    await tap(t, key('reader-scroll-chapter-comments'));
+    expect(find.text('评论a-10000-0'), findsOneWidget);
+    expect(key('reader-ideas-bottom-quote'), findsNothing);
+    await tap(t, key('reader-ideas-close'));
+  });
+
   testWidgets('合章滚动至下一章并调整窗口后点击未固定的段评引用，应回到原章第 53 段', (t) async {
     await open(
       t,
@@ -579,6 +677,7 @@ void main() {
     await pumpReaderAndSettle(t);
     expect(chapter(t), 1);
     expect(quote, findsOneWidget);
+    final origin = joined().position!.scroll;
     await tap(t, quote);
     expect(chapter(t), 0);
     final now = joined().position!;
@@ -588,6 +687,13 @@ void main() {
     );
     expect(now.scroll, closeTo(expected, 50));
     expect(find.text('未找到原段落'), findsNothing);
+    expect(back, findsOneWidget);
+    await side(t, kBackMouseButton);
+    expect(chapter(t), 1);
+    expect(joined().position!.scroll, closeTo(origin, 50));
+    await alt(t, forward: true);
+    expect(chapter(t), 0);
+    expect(joined().position!.scroll, closeTo(expected, 50));
   });
   for (final early in [true, false]) {
     testWidgets('固定侧栏在正文排版${early ? "前" : "后"}收到段评均可定位原文', (t) async {
@@ -611,6 +717,93 @@ void main() {
       final view = page(t);
       final block = view.layout.blocks.firstWhere((b) => b.paraIndex == 53);
       expect(view.pageIndex, view.layout.pageForOffset(block.start));
+    });
+  }
+  for (final seek in [false, true]) {
+    testWidgets('两章同屏返回保留分界线位置，选章=$seek', (t) async {
+      await open(t, scroll: true, joined: true, chapterSeek: seek);
+      if (!seek) await tap(t, find.text('17'));
+      ReaderJoinedScrollState joined() =>
+          t.state<ReaderJoinedScrollState>(find.byType(ReaderJoinedScroll));
+      joined().jumpToChapterOffset(
+        0,
+        joined().position!.chapter.layout.maxScroll - 25,
+      );
+      await pumpReaderAndSettle(t);
+      joined().jumpToChapterOffset(1, -360);
+      await pumpReaderAndSettle(t);
+      expect(chapter(t), 0);
+      final before = joined().position!.scroll;
+      final max = joined().position!.chapter.layout.maxScroll;
+      if (seek) {
+        final slider = t.getRect(key('reader-chapter-seek'));
+        final drag = await t.startGesture(
+          slider.centerLeft + const Offset(10, 0),
+          kind: PointerDeviceKind.mouse,
+        );
+        await drag.moveTo(slider.centerRight - const Offset(10, 0));
+        await drag.up();
+        await pumpReaderAndSettle(t);
+        expect(chapter(t), 2);
+      } else {
+        await tap(t, key('reader-ideas-quote'));
+      }
+      expect(back, findsOneWidget);
+      await alt(t);
+      final after = joined().position!.scroll;
+      expect(before, greaterThan(max));
+      expect(after, closeTo(before, 1));
+    });
+  }
+  testWidgets('章末空桶回退时引用与实际评论段落一致', (t) async {
+    await open(
+      t,
+      docked: false,
+      scroll: true,
+      short: true,
+      loadIdeas: (_) async => const ChapterIdeas(
+        paragraphs: [
+          ParagraphIdeas(paraIndex: 1, count: 17),
+          ParagraphIdeas(paraIndex: 2, count: 0),
+        ],
+      ),
+    );
+    await tap(t, key('reader-scroll-chapter-comments'));
+    final quote = t.widget<ReaderIdeasSheet>(comments).quote;
+    expect(calls, ['a-1']);
+    expect(quote, contains('第 1 段'));
+  });
+
+  for (final show in [false, true]) {
+    testWidgets('empty sheet quote $show', (t) async {
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              height: 460,
+              width: 640,
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                child: ReaderIdeasPanel(
+                  initialFactor: 0.45,
+                  handleColor: Colors.black,
+                  child: ReaderIdeasSheet(
+                    quote: show ? '长段落' * 60 : null,
+                    ideas: const ChapterIdeas(
+                      paragraphs: [ParagraphIdeas(paraIndex: 1, count: 1)],
+                    ),
+                    preset: ReaderThemePreset.light,
+                    loadComments: (_, _) async =>
+                        const BookCommentPage(comments: []),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
     });
   }
 }

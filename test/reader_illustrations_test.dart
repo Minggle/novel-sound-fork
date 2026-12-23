@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -55,10 +57,27 @@ void main() {
     await _showImage(tester);
     final sidebar = find.byKey(const Key('reader-desktop-chapter-sidebar'));
     expect(sidebar, findsOneWidget);
+    final dynamic reader = tester.state(find.byType(ReaderPage));
+    final double fontSize = reader.debugPreferences.fontSize;
     await tester.tap(find.byType(ReaderIllustration).hitTestable().first);
     await pumpReaderAndSettle(tester);
     final viewer = find.byKey(const Key('reader-illustration-viewer'));
     expect(viewer, findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendEventToBinding(
+      PointerScrollEvent(
+        position: tester.getCenter(viewer),
+        scrollDelta: const Offset(0, -120),
+      ),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    final transforms = tester.widgetList<Transform>(
+      find.descendant(of: viewer, matching: find.byType(Transform)),
+    );
+    expect(transforms.any((t) => t.transform.getMaxScaleOnAxis() > 1), isTrue);
+    expect(reader.debugPreferences.fontSize, fontSize);
     await tester.tap(find.byTooltip('关闭插图'));
     await pumpReaderAndSettle(tester);
     expect(viewer, findsNothing);

@@ -13,6 +13,7 @@ import 'ai_controller.dart';
 import 'ai_coordinator.dart';
 import 'ai_models.dart';
 import 'ai_request_foreground.dart';
+import 'ai_client.dart';
 
 /// 全本校对里单章的结论。
 enum AiProofreadOutcome {
@@ -351,6 +352,8 @@ class AiBookProofread extends ChangeNotifier {
   /// 按书保留的共享校对器上限；超出时释放最久未用的空闲实例。
   static const int maxRetainedBooks = 8;
 
+  static AiBookProofread? retained(String bookId) => _byBook[bookId];
+
   static final _byBook = <String, AiBookProofread>{};
   static final _lastAccess = <String, int>{};
   static int _accessTick = 0;
@@ -358,6 +361,7 @@ class AiBookProofread extends ChangeNotifier {
   /// 取这本书的唯一校对器；没有就建一个。
   static AiBookProofread shared({
     required String bookId,
+    String? bookTitle,
     required List<Chapter> chapters,
     required Future<String> Function(Chapter chapter) loader,
     ChapterCache? cache,
@@ -365,6 +369,7 @@ class AiBookProofread extends ChangeNotifier {
     final existing = _byBook[bookId];
     final now = ++_accessTick;
     if (existing != null) {
+      if (bookTitle != null) existing._bookTitle = bookTitle;
       existing._sourceChapters = List.unmodifiable(chapters);
       existing.loader = loader;
       existing.cache = cache;
@@ -379,6 +384,7 @@ class AiBookProofread extends ChangeNotifier {
       loader: loader,
       cache: cache,
     );
+    created._bookTitle = bookTitle;
     _byBook[bookId] = created;
     _lastAccess[bookId] = now;
     return created;
@@ -415,6 +421,11 @@ class AiBookProofread extends ChangeNotifier {
   }
 
   final String bookId;
+  // Notification intents carry only the opaque lease ID. Reopen with the
+  // original book metadata and let the page apply the current reader order.
+  String? _bookTitle;
+  String? get bookTitle => _bookTitle;
+  List<Chapter> get sourceChapters => _sourceChapters;
   List<Chapter> _sourceChapters;
   List<Chapter> _chapters;
   List<Chapter> get chapters => _chapters;
@@ -435,6 +446,16 @@ class AiBookProofread extends ChangeNotifier {
   final _chapterIndex = <String, int>{};
   List<Chapter> _runTargets = const [];
   int _runCursor = 0;
+  AiRequestLease? _notification;
+  bool _trackLive = false;
+  bool get trackLive => _trackLive;
+  void setTrackLive(bool enabled) {
+    _trackLive = enabled;
+    _publishProgress();
+    _notify();
+  }
+
+  int _batchFailures = 0;
   int _batchTotal = 0;
   int _doneInRun = 0;
   AiProofreadPhase _phase = AiProofreadPhase.idle;
@@ -626,6 +647,13 @@ class AiBookProofread extends ChangeNotifier {
   }
 
   void _finishRun({required bool halted}) {
+    _endNotification(
+      halted
+          ? '已停止'
+          : _batchFailures == 0
+          ? '处理完成'
+          : '处理完成，$_batchFailures 章失败',
+    );
     _phase = AiProofreadPhase.finished;
     _halted = halted;
     _stopRequested = false;
@@ -638,6 +666,7 @@ class AiBookProofread extends ChangeNotifier {
   }
 
   void _enterPausedBlocked(String message) {
+    _endNotification('校对已暂停');
     _phase = AiProofreadPhase.pausedBlocked;
     _halted = false;
     _currentChapterId = null;
@@ -746,6 +775,7 @@ class AiBookProofread extends ChangeNotifier {
     _budgetConfirmed = confirmedOverBudget;
     _runTargets = List.unmodifiable(targets);
     _runCursor = 0;
+    _batchFailures = 0;
     _batchTotal = targets.length;
     _doneInRun = 0;
     _currentChapterId = null;
@@ -755,7 +785,65 @@ class AiBookProofread extends ChangeNotifier {
     await _runLoop();
   }
 
+  Future<void> _openNotification() async {
+    if (_disposed ||
+        !running ||
+        _gateBlocked() != null ||
+        defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    try {
+      final lease = await AiRequestForeground.acquire(
+        title: 'AI 全本校对',
+        bookId: bookId,
+        batch: true,
+      );
+      if (_disposed || !running) {
+        lease.finish('已停止');
+        await lease.release();
+        return;
+      }
+      unawaited(AiRequestForeground.ensureNotificationPermission());
+      _notification = lease;
+      _publishProgress();
+    } on AiNetworkException {
+      // Individual network calls still require their own foreground handshake.
+      // Cached chapters can be processed without the batch notification.
+    }
+  }
+
+  void _publishProgress() {
+    _notification?.update(
+      stopping
+          ? '正在停止…'
+          : _doneInRun == _batchTotal
+          ? '正在汇总…'
+          : '正在校对…',
+      completed: _doneInRun,
+      total: _batchTotal,
+      live: _trackLive && running && _doneInRun < _batchTotal,
+    );
+  }
+
+  void _endNotification(String message) {
+    final lease = _notification;
+    _notification = null;
+    if (lease == null) return;
+    lease.finish(message);
+    unawaited(lease.release());
+  }
+
   Future<void> _runLoop() async {
+    try {
+      await _openNotification();
+      await _processTargets();
+    } catch (_) {
+      _endNotification('校对中断');
+      rethrow;
+    }
+  }
+
+  Future<void> _processTargets() async {
     while (true) {
       if (_stopRequested) {
         _finishRun(halted: true);
@@ -786,6 +874,8 @@ class AiBookProofread extends ChangeNotifier {
           _upsertEntry(entry);
           _runCursor += 1;
           _doneInRun += 1;
+          if (entry.outcome == AiProofreadOutcome.failed) _batchFailures++;
+          _publishProgress();
           _currentChapterId = null;
           _currentChapterTitle = null;
           _notify();
@@ -802,6 +892,7 @@ class AiBookProofread extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _endNotification('已停止');
     AiRequestForeground.stopEpoch.removeListener(_onForegroundStop);
     _unsubscribeOrder();
     super.dispose();
@@ -820,6 +911,7 @@ class AiBookProofread extends ChangeNotifier {
     }
     _stopRequested = true;
     _phase = AiProofreadPhase.stopping;
+    _publishProgress();
     final current = _currentChapterId;
     if (current != null) _canceller(current);
     final stop = _stopSignal;
@@ -1035,6 +1127,7 @@ class AiBookProofread extends ChangeNotifier {
     Chapter chapter,
     String message,
   ) async {
+    _endNotification('等待确认预算');
     _phase = AiProofreadPhase.pausedBudget;
     _pauseMessage = message;
     _pausedChapterId = chapter.itemId;
@@ -1049,6 +1142,7 @@ class AiBookProofread extends ChangeNotifier {
     _pausedChapterTitle = null;
     if (decision != _PauseDecision.stop && !_stopRequested) {
       _phase = AiProofreadPhase.running;
+      await _openNotification();
     }
     _notify();
     return decision;

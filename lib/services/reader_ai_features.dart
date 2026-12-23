@@ -799,7 +799,10 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         '该提供商尚未保存 API Key，请打开 AI 设置',
       );
     }
-    final foreground = await AiRequestForeground.acquire();
+    final foreground = await AiRequestForeground.acquire(
+      title: feature.label,
+      bookId: bookId,
+    );
     final aborts = <Future<void>>[
       ?foreground.abortTrigger,
       ?cancellation?.abortTrigger,
@@ -874,6 +877,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
       Object? failure;
       sent = true;
       try {
+        foreground.update('正在生成…');
         result = await operation(
           profile,
           key,
@@ -945,6 +949,7 @@ class ReaderAiFeaturesStore extends ChangeNotifier {
         ),
       );
       if (failure != null) throw failure;
+      foreground.finish();
       return result as T;
     } finally {
       try {

@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -9,6 +10,7 @@ import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/reader_page.dart';
 import 'package:fqapp/services/chapter_text_formatter.dart';
 import 'package:fqapp/services/reader_menu_settings.dart';
+import 'package:fqapp/services/reader_preferences.dart';
 import 'package:fqapp/widgets/reader/reader_ideas_sheet.dart';
 import 'package:fqapp/widgets/reader/reader_paged_view.dart';
 import 'support/fakes.dart';
@@ -26,7 +28,10 @@ void main() {
   Future<void> open(
     WidgetTester tester, {
     bool paged = true,
+    bool longParagraphs = false,
     bool left = true,
+    bool docked = true,
+    double fontSize = ReaderPreferences.defaultFontSize,
     TargetPlatform platform = TargetPlatform.windows,
   }) async {
     debugDefaultTargetPlatformOverride = platform;
@@ -38,12 +43,14 @@ void main() {
     setSingleChapterPrefs({
       'reader_page_mode': paged ? 'paged' : 'scroll',
       'reader_column_mode': 'single',
-      ReaderMenuSettings.preferenceKey: '{"desktopDockComments":true}',
+      'reader_font_size': fontSize,
+      ReaderMenuSettings.preferenceKey: '{"desktopDockComments":$docked}',
       'reader_desktop_sidebar_open': left,
     });
     final body = List.generate(
-      80,
-      (i) => '<p idx="$i">第 $i 段，清晨的风从窗边吹来。远处的街道传来一阵清脆的铃声。</p>',
+      longParagraphs ? 12 : 80,
+      (i) =>
+          '<p idx="$i">第 $i 段，${'清晨的风从窗边吹来。远处的街道传来一阵清脆的铃声。' * (longParagraphs ? 24 : 1)}</p>',
     ).join();
     await pumpReaderWidget(
       tester,
@@ -97,6 +104,200 @@ void main() {
 
   ReaderPagedView page(WidgetTester tester) =>
       tester.widget<ReaderPagedView>(find.byType(ReaderPagedView));
+
+  double font(WidgetTester tester) {
+    final dynamic state = tester.state(find.byType(ReaderPage));
+    final ReaderPreferences prefs = state.debugPreferences;
+    return prefs.fontSize;
+  }
+
+  Future<void> wheel(WidgetTester tester, Finder target, double dy) =>
+      tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: tester.getCenter(target),
+          scrollDelta: Offset(0, dy),
+        ),
+      );
+
+  testWidgets(
+    'Repeated zoom preserves the source line until the user scrolls',
+    (t) async {
+      await open(
+        t,
+        paged: false,
+        left: false,
+        longParagraphs: true,
+        fontSize: 18,
+      );
+      final list = find.byKey(const Key('reader-paragraph-list'));
+      ScrollController sc() => t.widget<ListView>(list).controller!;
+      for (final start in [2700.0, 4000.0]) {
+        sc().jumpTo(start);
+        await pumpReaderAndSettle(t);
+        await t.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        for (int n = 0; n < 6; n++) {
+          await wheel(t, surface, -120);
+          await pumpReaderAndSettle(t);
+          expect(font(t), 19);
+          await wheel(t, surface, 120);
+          await pumpReaderAndSettle(t);
+          expect(font(t), 18);
+          expect(sc().offset, closeTo(start, 50));
+        }
+        await t.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      }
+    },
+  );
+
+  testWidgets('mouse drag from body into panel', (t) async {
+    await open(t);
+    final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+    final body = t.getCenter(surface);
+    await mouse.addPointer(location: body);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(body + const Offset(5, 5));
+    await t.pump();
+    await mouse.down(body + const Offset(5, 5));
+    await mouse.moveTo(t.getCenter(directory));
+    await mouse.up();
+    await pumpReaderAndSettle(t);
+    expect(directory, findsOneWidget);
+    final before = font(t);
+    await t.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await t.sendKeyEvent(LogicalKeyboardKey.equal);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await pumpReaderAndSettle(t);
+    expect(font(t), before);
+  });
+
+  testWidgets('Ctrl+wheel only resizes the body, even with both panels open', (
+    tester,
+  ) async {
+    await open(tester);
+    await tester.tap(find.text('17'));
+    await pumpReaderAndSettle(tester);
+    final initial = font(tester);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: tester.getCenter(directory));
+    addTearDown(mouse.removePointer);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    for (final panel in [directory, comments]) {
+      await mouse.moveTo(tester.getCenter(panel));
+      await wheel(tester, panel, -120);
+      await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+      await tester.pump();
+      expect(font(tester), initial);
+    }
+    await mouse.moveTo(tester.getCenter(surface));
+    await wheel(tester, surface, 120);
+    await tester.pump();
+    expect(font(tester), initial - 1);
+    expect(find.text('字号 ${initial.round() - 1}'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await pumpReaderAndSettle(tester);
+    expect(font(tester), initial);
+    expect(page(tester).pageIndex, 0);
+    expect(directory, findsOneWidget);
+    expect(comments, findsOneWidget);
+    await wheel(tester, surface, 120);
+    await pumpReaderAndSettle(tester);
+    expect(page(tester).pageIndex, 1);
+    final original = page(tester);
+    final anchor = original.layout.pages[original.pageIndex].start;
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await wheel(tester, surface, -120);
+    await wheel(tester, surface, -120);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await pumpReaderAndSettle(tester);
+    final larger = page(tester);
+    expect(font(tester), initial + 2);
+    expect(larger.pageIndex, larger.layout.pageForOffset(anchor));
+  });
+
+  testWidgets('font keys share Aa limits, reset, hint and saved size', (
+    tester,
+  ) async {
+    await open(tester, fontSize: 49);
+    await tester.sendKeyEvent(LogicalKeyboardKey.minus);
+    expect(font(tester), 49);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlRight);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    expect(font(tester), 50);
+    await tester.sendKeyEvent(LogicalKeyboardKey.numpadAdd);
+    expect(font(tester), 50);
+    await tester.sendKeyEvent(
+      LogicalKeyboardKey.numpadSubtract,
+      platform: 'windows',
+    );
+    expect(font(tester), 49);
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit0);
+    expect(font(tester), ReaderPreferences.defaultFontSize);
+    await tester.sendKeyEvent(LogicalKeyboardKey.minus);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlRight);
+    await tester.pump();
+    expect(find.text('字号 17'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    await pumpReaderAndSettle(tester);
+    expect(find.text('字号 17'), findsNothing);
+    expect((await ReaderPreferences.load()).fontSize, 17);
+  });
+
+  testWidgets(
+    'Ctrl+wheel consumes scroll before the body list, even at minimum',
+    (tester) async {
+      await open(
+        tester,
+        paged: false,
+        platform: TargetPlatform.macOS,
+        fontSize: 5,
+      );
+      final list = find.byKey(const Key('reader-paragraph-list'));
+      final controller = tester.widget<ListView>(list).controller!;
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await wheel(tester, surface, 120);
+      expect(controller.offset, 0);
+      expect(font(tester), 5);
+      await wheel(tester, surface, -120);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await pumpReaderAndSettle(tester);
+      expect(font(tester), 6);
+      expect(controller.offset, 0);
+      await wheel(tester, surface, 120);
+      expect(controller.offset, greaterThan(0));
+    },
+  );
+
+  testWidgets('a directory input and a modal comment sheet keep their keys', (
+    tester,
+  ) async {
+    await open(tester, docked: false, platform: TargetPlatform.linux);
+    final initial = font(tester);
+    await tester.tap(
+      find.descendant(of: directory, matching: find.byTooltip('搜索')),
+    );
+    await tester.pump();
+    final field = find.descendant(
+      of: directory,
+      matching: find.byType(EditableText),
+    );
+    await tester.tap(field.first);
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.minus);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    expect(font(tester), initial);
+    await click(tester, find.text('17'));
+    expect(rightPin, findsNothing);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await wheel(tester, comments, -120);
+    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(font(tester), initial);
+  });
 
   testWidgets('a body click dismisses both panels before the next-page zone', (
     tester,
@@ -198,6 +399,12 @@ void main() {
 
   testWidgets('wide touch readers do not get desktop pins', (tester) async {
     await open(tester, platform: TargetPlatform.android);
+    final initial = font(tester);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await wheel(tester, surface, -120);
+    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    expect(font(tester), initial);
     await click(tester, find.text('17'));
     expect(comments, findsOneWidget);
     expect(leftPin, findsNothing);

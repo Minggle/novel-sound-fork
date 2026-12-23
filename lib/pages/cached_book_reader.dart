@@ -252,7 +252,7 @@ class _RecentBookReaderState extends State<_RecentBookReader>
                     );
                     return res.paragraphs.join('\n');
                   }
-                : (_) => Future<String>.error(StateError('此章节未缓存，请检查原书源插件')))
+                : (_) => Future<String>.error(StateError('此章节未缓存，请检查原内容源插件')))
           : null,
     );
   }

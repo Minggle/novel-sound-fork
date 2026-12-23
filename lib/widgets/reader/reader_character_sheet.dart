@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import '../app_popup_menu.dart';
 import '../../services/reader_characters.dart';
 import '../../services/reader_device.dart';
 import '../../services/reader_highlight_rules.dart';
@@ -208,7 +210,7 @@ class _CharacterSheetState extends State<_CharacterSheet> {
                                     character: character,
                                     onPickImage: widget.onPickImage,
                                   ),
-                                  trailing: PopupMenuButton<String>(
+                                  trailing: AppPopupMenuButton<String>(
                                     onSelected: (value) async {
                                       switch (value) {
                                         case 'edit':
@@ -238,11 +240,17 @@ class _CharacterSheetState extends State<_CharacterSheet> {
                                     itemBuilder: (_) => [
                                       const PopupMenuItem(
                                         value: 'edit',
-                                        child: Text('编辑人物'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.pencil,
+                                          '编辑人物',
+                                        ),
                                       ),
                                       PopupMenuItem(
                                         value: 'enabled',
-                                        child: Text(
+                                        child: AppMenuLabel(
+                                          character.enabled
+                                              ? LucideIcons.eye_off
+                                              : LucideIcons.eye,
                                           character.enabled
                                               ? '停用姓名标记'
                                               : '启用姓名标记',
@@ -250,7 +258,11 @@ class _CharacterSheetState extends State<_CharacterSheet> {
                                       ),
                                       const PopupMenuItem(
                                         value: 'delete',
-                                        child: Text('删除人物'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.trash,
+                                          '删除人物',
+                                          destructive: true,
+                                        ),
                                       ),
                                     ],
                                   ),
@@ -775,7 +787,7 @@ class _CharacterEditorState extends State<_CharacterEditor> {
         images[index] = {...image, 'title': title, 'description': description};
         _change('portraitAlbumJson', jsonEncode({'images': images}));
       },
-      trailing: PopupMenuButton<String>(
+      trailing: AppPopupMenuButton<String>(
         onSelected: (value) {
           if (value == 'main') {
             _change('portraitUri', _imagePath(image));
@@ -787,9 +799,22 @@ class _CharacterEditorState extends State<_CharacterEditor> {
           }
         },
         itemBuilder: (_) => const [
-          PopupMenuItem(value: 'main', child: Text('设为主画像')),
-          PopupMenuItem(value: 'avatar', child: Text('设为头像')),
-          PopupMenuItem(value: 'remove', child: Text('移除画像')),
+          PopupMenuItem(
+            value: 'main',
+            child: AppMenuLabel(LucideIcons.image, '设为主画像'),
+          ),
+          PopupMenuItem(
+            value: 'avatar',
+            child: AppMenuLabel(LucideIcons.circle_user_round, '设为头像'),
+          ),
+          PopupMenuItem(
+            value: 'remove',
+            child: AppMenuLabel(
+              LucideIcons.image_minus,
+              '移除画像',
+              destructive: true,
+            ),
+          ),
         ],
       ),
     );

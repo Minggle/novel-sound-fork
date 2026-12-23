@@ -899,8 +899,7 @@ class DetailArchiveDock extends StatelessWidget {
   final IconData primaryIcon;
   final VoidCallback? onPrimary;
 
-  /// Read-only sources (书旗) have no shelf entry; the dock then shows the
-  /// primary action alone.
+  /// Omit the secondary label for a single-action dock.
   final String? secondaryLabel;
   final IconData? secondaryIcon;
   final VoidCallback? onSecondary;

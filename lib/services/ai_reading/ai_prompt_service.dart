@@ -161,7 +161,10 @@ class AiPromptService {
     if (key == null) {
       throw const AiNetworkException('MISSING_KEY', '还没有填写 API Key');
     }
-    final foreground = await AiRequestForeground.acquire();
+    final foreground = await AiRequestForeground.acquire(
+      title: 'AI 提示词优化',
+      bookId: bookId,
+    );
     try {
       final started = DateTime.now();
       final requestId =
@@ -224,6 +227,7 @@ class AiPromptService {
       }
       AiProviderResponse response;
       try {
+        foreground.update('正在生成提示词…');
         response = await _client.complete(
           profile: provider,
           apiKey: key,
@@ -349,6 +353,7 @@ class AiPromptService {
           for (final f in usableFeedback) f.feedbackId: f.caseRevision,
         },
       );
+      foreground.finish();
       return candidate;
     } finally {
       await foreground.release();

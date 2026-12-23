@@ -98,6 +98,7 @@ void main() {
     await addRecent(tester);
     await tester.pumpWidget(const MaterialApp(home: MinePage()));
     await tester.pumpAndSettle();
+    expect(find.text('最近'), findsOneWidget);
     expect(find.text('第36集 · 01:23'), findsOneWidget);
     expect(
       tester.getTopLeft(find.text('星河入梦')).dy,

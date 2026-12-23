@@ -19,6 +19,7 @@ import 'package:fqapp/pages/reader_page.dart';
 import 'package:fqapp/pages/settings_page.dart';
 import 'package:fqapp/pages/text_replacement_page.dart';
 import 'package:fqapp/pages/theme_page.dart';
+import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/services/desktop_platform.dart';
 import 'package:fqapp/services/drama_feature_preferences.dart';
@@ -114,6 +115,55 @@ void main() {
     expect(dockDrama, findsOneWidget);
     expect(homeTab('短剧'), findsOneWidget);
     expect(homeTab('漫剧'), findsOneWidget);
+  });
+
+  testWidgets('墨水屏隐藏底栏和首页的短剧入口，退出后遵循原有设置', (tester) async {
+    final drama = DramaFeaturePreferences.instance;
+    addTearDown(() {
+      einkModeNotifier.value = false;
+      drama.enabled.value = true;
+    });
+    await drama.setEnabled(true);
+    final prefs = await SharedPreferences.getInstance();
+    await pumpReaderWidget(
+      tester,
+      _withFakeHome(
+        FqApp(initializer: _isolatedStartup, backendStarter: () async {}),
+      ),
+    );
+    await pumpReaderAndSettle(tester);
+    final dock = find.byType(ShellDock);
+    final dramaTab = find.descendant(of: dock, matching: find.text('短剧'));
+    final manju = find.descendant(
+      of: find.byType(HomePage),
+      matching: find.text('漫剧'),
+    );
+    await tester.tap(manju);
+    await pumpReaderAndSettle(tester);
+
+    Future<void> switchEink(bool value) async {
+      await setAppAppearance(mode: ThemeMode.system, eink: value);
+      await pumpReaderAndSettle(tester);
+    }
+
+    await switchEink(true);
+    expect(dramaTab, findsNothing);
+    expect(find.text('短剧'), findsNothing);
+    expect(manju, findsNothing);
+    expect(find.text('漫画'), findsOneWidget);
+    expect(find.text('听书'), findsOneWidget);
+    expect(prefs.getBool('drama_feature_enabled'), isTrue);
+    expect(rootTab(tester), 0);
+    await switchEink(false);
+    expect(dramaTab, findsOneWidget);
+    expect(manju, findsOneWidget);
+
+    await drama.setEnabled(false);
+    await switchEink(true);
+    await switchEink(false);
+    expect(dramaTab, findsNothing);
+    expect(manju, findsNothing);
+    expect(prefs.getBool('drama_feature_enabled'), isFalse);
   });
 
   testWidgets('tablet navigation follows the preference and window width', (

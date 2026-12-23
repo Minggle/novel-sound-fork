@@ -58,6 +58,13 @@ List<String> homeRankNames(HomeCell cell) => [
   for (final entry in _rankAlgos(cell)) entry['rank_name'].toString(),
 ];
 
+bool _allowsBoard(String name) =>
+    DramaFeaturePreferences.visible || !RankTab.isDramaName(name);
+
+/// 没有预览卡时，仅可切换多个可见榜单的区块保留入口。
+bool hasVisibleRankChoices(HomeCell cell) =>
+    homeRankNames(cell).where(_allowsBoard).length > 1;
+
 /// `rank_algo` of every board, passed back as `algo_type` when the strip
 /// switches boards (`m0.W0` → `RankListAlgoInfo.rankAlgo`).
 List<int> homeRankAlgos(HomeCell cell) => [
@@ -163,8 +170,7 @@ class _HomeRankCellState extends State<HomeRankCell> {
     final allNames = homeRankNames(cell);
     final visibleBoards = [
       for (final (index, name) in allNames.indexed)
-        if (DramaFeaturePreferences.visible || !RankTab.isDramaName(name))
-          index,
+        if (_allowsBoard(name)) index,
     ];
     final names = [for (final index in visibleBoards) allNames[index]];
     final selected = visibleBoards.indexOf(_index);

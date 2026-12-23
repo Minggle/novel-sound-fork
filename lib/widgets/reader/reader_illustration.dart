@@ -43,6 +43,9 @@ class ReaderIllustrationBookScope extends InheritedWidget {
 
 class ReaderIllustration extends StatefulWidget {
   final ChapterImage image;
+
+  /// Siblings of the tapped thumbnail, scoped to one visible attachment group.
+  final ({List<ChapterImage> images, int index})? gallery;
   final ReaderImageProviderFactory? providerFactory;
   final String? bookId;
 
@@ -85,6 +88,7 @@ class ReaderIllustration extends StatefulWidget {
   const ReaderIllustration({
     super.key,
     required this.image,
+    this.gallery,
     this.providerFactory,
     this.bookId,
     this.cacheManager,
@@ -512,6 +516,7 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
       MaterialPageRoute(
         builder: (_) => _IllustrationFullscreenPage(
           image: widget.image,
+          gallery: widget.gallery,
           providerFactory: widget.providerFactory,
           bookId: _resourceBookId,
           cacheManager: widget.cacheManager,
@@ -629,6 +634,7 @@ class _ReaderIllustrationState extends State<ReaderIllustration> {
 class _IllustrationFullscreenPage extends StatefulWidget {
   const _IllustrationFullscreenPage({
     required this.image,
+    required this.gallery,
     required this.providerFactory,
     required this.bookId,
     required this.cacheManager,
@@ -640,6 +646,7 @@ class _IllustrationFullscreenPage extends StatefulWidget {
   });
 
   final ChapterImage image;
+  final ({List<ChapterImage> images, int index})? gallery;
   final ReaderImageProviderFactory? providerFactory;
   final String? bookId;
   final PosterCache? cacheManager;
@@ -658,6 +665,34 @@ class _IllustrationFullscreenPageState
     extends State<_IllustrationFullscreenPage> {
   bool _saving = false;
   late ReaderImageProviderFactory? _providerFactory = widget.providerFactory;
+  late int _index = widget.gallery?.index ?? 0;
+  late TransformationController? _zoom = widget.gallery == null
+      ? null
+      : TransformationController();
+
+  ChapterImage get _image => widget.gallery?.images[_index] ?? widget.image;
+
+  @override
+  void dispose() {
+    _zoom?.dispose();
+    super.dispose();
+  }
+
+  void _resetZoom() {
+    // A pinch can keep writing to its controller after the fingers lift.
+    // Detach both the animating viewer and its controller on every reset.
+    final previous = _zoom;
+    if (previous == null) return;
+    setState(() => _zoom = TransformationController());
+    WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
+  }
+
+  void _move(int step) {
+    final next = _index + step;
+    if (next < 0 || next >= widget.gallery!.images.length) return;
+    _resetZoom();
+    setState(() => _index = next);
+  }
 
   Future<void> _retryProviderFailure() async {
     final callback = widget.onRetryProviderFailure;
@@ -677,7 +712,7 @@ class _IllustrationFullscreenPageState
     setState(() => _saving = true);
     String? message;
     try {
-      final saved = await _effectiveSaver.saveUrl(widget.image.url);
+      final saved = await _effectiveSaver.saveUrl(_image.url);
       message = CommentImageSaver.feedbackMessage(saved);
     } on ImageSaveException catch (error) {
       if (!error.cancelled) {
@@ -709,7 +744,8 @@ class _IllustrationFullscreenPageState
     final eink = einkModeNotifier.value;
     final chrome = eink ? Colors.white : Colors.black;
     final onChrome = eink ? Colors.black : Colors.white;
-    return Scaffold(
+    final count = widget.gallery?.images.length ?? 1;
+    final page = Scaffold(
       backgroundColor: chrome,
       appBar: AppBar(
         backgroundColor: chrome,
@@ -721,6 +757,31 @@ class _IllustrationFullscreenPageState
           icon: Icon(LucideIcons.x, color: onChrome),
         ),
         actions: [
+          if (count > 1) ...[
+            IconButton(
+              key: const ValueKey('comment-gallery-previous'),
+              tooltip: '上一张（←）',
+              onPressed: _index > 0 ? () => _move(-1) : null,
+              disabledColor: onChrome.withValues(alpha: .35),
+              icon: const Icon(LucideIcons.chevron_left),
+            ),
+            Center(
+              child: Text(
+                '${_index + 1} / $count',
+                style: TextStyle(
+                  color: onChrome,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+            IconButton(
+              key: const ValueKey('comment-gallery-next'),
+              tooltip: '下一张（→）',
+              onPressed: _index + 1 < count ? () => _move(1) : null,
+              disabledColor: onChrome.withValues(alpha: .35),
+              icon: const Icon(LucideIcons.chevron_right),
+            ),
+          ],
           if (widget.allowSave)
             IconButton(
               key: const ValueKey('illustration-fullscreen-save'),
@@ -740,32 +801,53 @@ class _IllustrationFullscreenPageState
         ],
       ),
       body: SafeArea(
-        child: InteractiveViewer(
-          key: const ValueKey('reader-illustration-viewer'),
-          minScale: 1,
-          maxScale: 5,
-          child: SizedBox.expand(
-            child: ReaderIllustration(
-              image: widget.image,
-              providerFactory: _providerFactory,
-              bookId: widget.bookId,
-              cacheManager: widget.cacheManager,
-              allowFullscreen: false,
-              allowHeifBridge: widget.allowHeifBridge,
-              onRetryProviderFailure:
-                  _providerFactory == null ||
-                      widget.onRetryProviderFailure == null
-                  ? null
-                  : _retryProviderFailure,
-              allowSave: widget.allowSave,
-              viewerTitle: widget.viewerTitle,
-              imageSaver: widget.imageSaver,
-            ),
-          ),
-        ),
+        child: widget.gallery == null
+            ? _viewer()
+            : GestureDetector(
+                onDoubleTap: _resetZoom,
+                child: KeyedSubtree(key: ObjectKey(_zoom), child: _viewer()),
+              ),
       ),
     );
+    if (widget.gallery == null) return page;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _move(-1),
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () => _move(1),
+        const SingleActivator(
+          LogicalKeyboardKey.escape,
+          includeRepeats: false,
+        ): () =>
+            Navigator.of(context).maybePop(),
+      },
+      child: Focus(autofocus: true, child: page),
+    );
   }
+
+  Widget _viewer() => InteractiveViewer(
+    key: const ValueKey('reader-illustration-viewer'),
+    transformationController: _zoom,
+    minScale: 1,
+    maxScale: 5,
+    child: SizedBox.expand(
+      child: ReaderIllustration(
+        key: ValueKey(_index),
+        image: _image,
+        providerFactory: _providerFactory,
+        bookId: widget.bookId,
+        cacheManager: widget.cacheManager,
+        allowFullscreen: false,
+        allowHeifBridge: widget.allowHeifBridge,
+        onRetryProviderFailure:
+            _providerFactory == null || widget.onRetryProviderFailure == null
+            ? null
+            : _retryProviderFailure,
+        allowSave: widget.allowSave,
+        viewerTitle: widget.viewerTitle,
+        imageSaver: widget.imageSaver,
+      ),
+    ),
+  );
 }
 
 class _EpubResourceImageProvider

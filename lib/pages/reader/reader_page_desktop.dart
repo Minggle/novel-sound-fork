@@ -278,6 +278,102 @@ extension _ReaderDesktop on _ReaderPageState {
     );
   }
 
+  // Keyboard shortcuts have no hit test of their own. Check the current
+  // viewport as panels can open or resize without a pointer movement.
+  bool _desktopFontKey(LogicalKeyboardKey key, HardwareKeyboard keyboard) {
+    if (!keyboard.isControlPressed ||
+        keyboard.isAltPressed ||
+        keyboard.isMetaPressed) {
+      return false;
+    }
+    final delta = switch (key) {
+      LogicalKeyboardKey.equal ||
+      LogicalKeyboardKey.add ||
+      LogicalKeyboardKey.numpadAdd => 1,
+      LogicalKeyboardKey.minus || LogicalKeyboardKey.numpadSubtract => -1,
+      LogicalKeyboardKey.digit0 || LogicalKeyboardKey.numpad0 => 0,
+      _ => null,
+    };
+    if (delta == null || (keyboard.isShiftPressed && delta != 1)) return false;
+    if (_desktopPointer case final position?) {
+      final box = _viewportKey.currentContext?.findRenderObject();
+      if (box is! RenderBox ||
+          !box.hasSize ||
+          !box.size.contains(box.globalToLocal(position))) {
+        return false;
+      }
+    }
+    return _adjustDesktopFont(delta);
+  }
+
+  bool _adjustDesktopFont(int delta) {
+    if (!_routeCurrent ||
+        !_preferencesReady ||
+        _loading ||
+        _error != null ||
+        _readerPanelOpen ||
+        _ideasSheetOpen ||
+        _findSheetOpen ||
+        _progressPreviewActive ||
+        _settingsPreviewActive) {
+      return false;
+    }
+    final size = delta == 0
+        ? ReaderPreferences.defaultFontSize
+        : ReaderPreferences.snapFontSize(_preferences.fontSize + delta);
+    _desktopFontHint?.cancel();
+    _desktopFontHint = Timer(const Duration(milliseconds: 850), () {
+      if (!mounted) return;
+      _setState(() => _desktopFontHint = null);
+      unawaited(_savePreferences(applyKeepScreenOn: false));
+    });
+    if (size != _preferences.fontSize) {
+      _previewPreferences(
+        _preferences.copyWith(fontSize: size),
+        desktopFontChange: true,
+      );
+    } else {
+      _setState(() {});
+    }
+    return true;
+  }
+
+  // Register before the scrollable below us, including at the font limits.
+  // A translucent listener still lets ordinary wheel events and taps through.
+  void _desktopFontWheel(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || event.scrollDelta.dy == 0) return;
+    final keys = HardwareKeyboard.instance;
+    if (!keys.isControlPressed ||
+        keys.isAltPressed ||
+        keys.isMetaPressed ||
+        keys.isShiftPressed) {
+      return;
+    }
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      _adjustDesktopFont(event.scrollDelta.dy < 0 ? 1 : -1);
+    });
+  }
+
+  Widget _desktopFontIndicator() {
+    final colors = _desktopChromePalette();
+    return IgnorePointer(
+      child: Center(
+        child: Material(
+          color: colors.barBackground,
+          shape: StadiumBorder(side: BorderSide(color: colors.border)),
+          elevation: 2,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+            child: Text(
+              '字号 ${_preferences.fontSize.round()}',
+              style: TextStyle(color: colors.ink, fontSize: 16),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   void _desktopMouseMove(PointerHoverEvent event, double height) {
     if (_desktopImmersive) return;
     _desktopHover.value =
@@ -296,6 +392,7 @@ extension _ReaderDesktop on _ReaderPageState {
         if (_settingsPreviewActive ||
             !(_desktopDockFixed ||
                 hover ||
+                _desktopListeningMenuOpen ||
                 _controlsVisible ||
                 _desktopSeek != null ||
                 _progressPreviewActive)) {
@@ -540,24 +637,17 @@ extension _ReaderDesktop on _ReaderPageState {
     }) => PopupMenuItem(
       value: value,
       enabled: enabled,
-      height: 42,
-      child: Row(
-        children: [
-          Icon(icon, color: palette.textColor, size: 18),
-          const SizedBox(width: 12),
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 14,
-              color: enabled ? palette.textColor : palette.mutedTextColor,
-            ),
-          ),
-        ],
-      ),
+      child: AppMenuLabel(icon, label),
     );
-    return PopupMenuButton<String>(
+    return AppPopupMenuButton<String>(
       key: const ValueKey('desktop-reader-listen-more'),
       tooltip: '听书选项',
+      // Entering the popup ends the dock hover. Keep its trigger mounted
+      // until selection or dismissal, even when controls are auto-hidden.
+      onOpenChanged: (open) {
+        if (mounted) _setState(() => _desktopListeningMenuOpen = open);
+      },
+      eink: preset.isEink,
       color: palette.panelColor,
       shape: RoundedRectangleBorder(
         side: BorderSide(color: palette.borderColor),

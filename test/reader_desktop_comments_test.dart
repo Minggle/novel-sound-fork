@@ -33,6 +33,7 @@ void main() {
     TargetPlatform.macOS,
     TargetPlatform.linux,
     TargetPlatform.android,
+    TargetPlatform.iOS,
   ]) {
     testWidgets(
       '$platform paragraph comments use the right rail only on wide desktops',
@@ -93,7 +94,11 @@ void main() {
         final sheet = find.byType(ReaderIdeasSheet);
         final quote = find.byKey(const Key('reader-ideas-quote'));
         expect(sheet, findsOneWidget);
-        if (platform == TargetPlatform.android) {
+        final bottom = find.byKey(const Key('reader-ideas-bottom-quote'));
+        if (platform == TargetPlatform.android ||
+            platform == TargetPlatform.iOS) {
+          expect(tester.widget<ReaderIdeasSheet>(sheet).quote, isNull);
+          expect(bottom, findsNothing);
           expect(find.byType(ReaderIdeasPanel), findsOneWidget);
           expect(quote, findsNothing);
           return;
@@ -114,6 +119,7 @@ void main() {
         expect(second!.start, greaterThan(first!.start));
         await tester.tap(quote);
         await pumpReaderAndSettle(tester);
+        expect(find.byKey(const Key('desktop-reader-return')), findsNothing);
         expect(sheet, findsOneWidget);
         await tester.tap(find.byKey(const Key('reader-ideas-close')));
         await pumpReaderAndSettle(tester);
@@ -135,9 +141,69 @@ void main() {
         await open('32');
         expect(find.byType(ReaderIdeasPanel), findsOneWidget);
         expect(quote, findsNothing);
+        expect(bottom, findsOneWidget);
+        expect(tester.widget<ReaderIdeasSheet>(sheet).quote, '第二段正文。');
+        expect(find.byTooltip('展开原文'), findsNothing);
       },
     );
   }
+
+  testWidgets('长段原文默认两行，展开后独立滚动，收起保留评论位置', (t) async {
+    await t.binding.setSurfaceSize(const Size(400, 360));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final quote = List.filled(32, '海雾散去时，灯塔又亮了一次。').join();
+    var requests = 0;
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ReaderIdeasSheet(
+            ideas: _ideas,
+            preset: ReaderThemePreset.light,
+            quote: quote,
+            loadComments: (_, _) async {
+              requests++;
+              return BookCommentPage(
+                comments: [
+                  for (var i = 0; i < 20; i++)
+                    BookComment(
+                      id: 'id-$i',
+                      text: '留言$i',
+                      userId: 'u',
+                      userName: '读者',
+                      userAvatar: '',
+                    ),
+                ],
+                totalCount: 20,
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    final card = find.byKey(const Key('reader-ideas-bottom-quote'));
+    expect(t.widget<Text>(find.text(quote)).maxLines, 2);
+    expect(find.byTooltip('展开原文'), findsOneWidget);
+    final list = t.state<ScrollableState>(find.byType(Scrollable));
+    list.position.jumpTo(180);
+    await t.pumpAndSettle();
+    await t.tap(card);
+    await t.pumpAndSettle();
+    expect(t.widget<Text>(find.text(quote)).maxLines, isNull);
+    expect(t.getSize(card).height, lessThan(130));
+    final scroll = t.state<ScrollableState>(
+      find.descendant(of: card, matching: find.byType(Scrollable)),
+    );
+    await t.drag(card, const Offset(0, -80));
+    await t.pumpAndSettle();
+    expect(scroll.position.pixels, greaterThan(0));
+    expect(list.position.pixels, 180);
+    await t.tap(find.byTooltip('收起原文'));
+    await t.pumpAndSettle();
+    expect(t.widget<Text>(find.text(quote)).maxLines, 2);
+    expect(list.position.pixels, 180);
+    expect(requests, 1);
+  });
 
   testWidgets(
     'docked comments keep folded media hidden and lay out reply images in a bounded grid',

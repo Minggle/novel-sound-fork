@@ -17,6 +17,7 @@ import '../comment_byline.dart';
 import '../comment_emoji.dart';
 import '../comment_images.dart';
 import '../system_insets_scope.dart';
+import 'reader_panel_scroll_anchor.dart';
 import 'reader_theme.dart';
 import 'heif_illustration_provider.dart';
 
@@ -24,7 +25,7 @@ import 'heif_illustration_provider.dart';
 /// uses the same chapter, version and paragraph key as the docked sheet.
 class ReaderIdeasMemory {
   BookCommentPage? _page;
-  double _offset = 0;
+  final _position = ReaderPanelScrollMemory();
   final _threads = <String, ({CommentReplyPage page, bool collapsed})>{};
   final _expandedText = <String>{};
 }
@@ -101,6 +102,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
   _MoreStatus _moreStatus = _MoreStatus.idle;
   BookCommentPage? _heldPage;
 
+  bool _quoteExpanded = false;
   bool _loading = false;
   bool _failed = false;
   String _loadError = '';
@@ -108,6 +110,10 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
   late String _authorId = widget.authorId;
   late bool _hideImages = widget.hideImages;
   late final ScrollController _scroll;
+  ReaderPanelScrollAnchor? _anchor;
+  List<String> _rowIds = const [];
+  (double, bool, TextScaler)? _listLayout;
+  bool _capturePending = false;
 
   Color get _textColor => widget.preset.isDark
       ? widget.preset.paletteOf(context).textColor
@@ -124,7 +130,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
     super.initState();
     final memory = widget.memory;
     _scroll = ScrollController(
-      initialScrollOffset: memory?._offset ?? 0,
+      initialScrollOffset: memory?._position.initialOffset ?? 0,
       keepScrollOffset: memory == null,
     );
     final paragraphs = widget.ideas.withIdeas;
@@ -134,6 +140,9 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
       orElse: () => paragraphs.first,
     );
     _page = memory?._page;
+    if (memory != null) {
+      _anchor = ReaderPanelScrollAnchor(_scroll, memory: memory._position);
+    }
     if (_page == null) unawaited(_load());
     final loader = widget.loadAuthorId;
     if (_authorId.isEmpty && loader != null) unawaited(_loadAuthor(loader));
@@ -151,6 +160,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
   @override
   void didUpdateWidget(ReaderIdeasSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.quote != widget.quote) _quoteExpanded = false;
     if (oldWidget.hideImages != widget.hideImages) {
       _hideImages = widget.hideImages;
     }
@@ -164,8 +174,19 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
 
   @override
   void dispose() {
+    _anchor?.cancel();
     _scroll.dispose();
     super.dispose();
+  }
+
+  void _capturePosition() {
+    final anchor = _anchor;
+    if (anchor == null || _capturePending || anchor.isRestoring) return;
+    _capturePending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _capturePending = false;
+      if (mounted) anchor.capture();
+    });
   }
 
   /// Pagination runs on scroll notifications only. The request goes out as soon
@@ -174,10 +195,16 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
   /// out twenty fresh rows mid-fling shows up as a dropped frame (measured
   /// 28-41ms in the frame-cost test).
   bool _onScrollNotification(ScrollNotification notification) {
-    if (notification.depth == 0) {
-      widget.memory?._offset = notification.metrics.pixels
-          .clamp(0.0, notification.metrics.maxScrollExtent)
-          .toDouble();
+    if (notification.depth == 0 && _anchor != null) {
+      // Searching for an unmounted row must not load more pages. A real
+      // scroll takes precedence over any remaining correction frames.
+      if (notification is UserScrollNotification ||
+          notification is ScrollStartNotification &&
+              notification.dragDetails != null) {
+        _anchor!.cancel();
+      }
+      if (_anchor!.isRestoring) return false;
+      _capturePosition();
     }
     if (notification is ScrollEndNotification) {
       unawaited(_settleAfterScroll());
@@ -350,50 +377,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
                 ],
               ),
             ),
-            if (quote != null && quote.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                child: Tooltip(
-                  message: '回到原段落',
-                  child: Ink(
-                    decoration: BoxDecoration(
-                      color: palette.accentColor.withValues(alpha: .08),
-                      border: Border(
-                        left: BorderSide(width: 2, color: palette.accentColor),
-                      ),
-                    ),
-                    child: InkWell(
-                      key: const Key('reader-ideas-quote'),
-                      onTap: widget.onLocate,
-                      child: Padding(
-                        padding: const EdgeInsets.all(10),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                quote,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: _textColor,
-                                  fontSize: 14,
-                                  height: 1.5,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Icon(
-                              LucideIcons.undo_2,
-                              size: 16,
-                              color: palette.accentColor,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
+            if (quote != null && quote.isNotEmpty) _quoteCard(quote),
             Expanded(child: _commentArea()),
           ],
         ),
@@ -436,10 +420,120 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
               ],
             ),
           ),
-          Expanded(child: _commentArea()),
+          Expanded(child: _bottomComments()),
         ],
       ),
     );
+  }
+
+  Widget _bottomComments() {
+    final quote = widget.quote;
+    final comments = _commentArea();
+    if (quote == null || quote.isEmpty) return comments;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Even a chapter-length paragraph must leave the discussion usable.
+        final height = constraints.maxHeight * .4;
+        return Column(
+          children: [
+            if (height >= 48)
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: height),
+                child: _quoteCard(quote),
+              ),
+            Expanded(child: comments),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _quoteCard(String quote) {
+    final accent = widget.preset.paletteOf(context).accentColor;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Ink(
+        decoration: BoxDecoration(
+          color: accent.withValues(alpha: .08),
+          border: Border(left: BorderSide(width: 2, color: accent)),
+        ),
+        child: LayoutBuilder(
+          builder: (context, limits) => _quoteContent(context, quote, limits),
+        ),
+      ),
+    );
+  }
+
+  Widget _quoteContent(
+    BuildContext context,
+    String quote,
+    BoxConstraints limits,
+  ) {
+    const padding = EdgeInsets.all(10);
+    final style = TextStyle(color: _textColor, fontSize: 14, height: 1.5);
+    final docked = widget.onDockClose != null;
+    String? hint;
+    IconData? icon;
+    VoidCallback? action;
+    var expanded = false;
+    if (docked) {
+      hint = '回到原段落';
+      icon = LucideIcons.undo_2;
+      action = widget.onLocate;
+    } else {
+      // Measure without the chevron so a short quote needs no extra control.
+      final space = limits.deflate(padding);
+      final painter = TextPainter(
+        text: TextSpan(
+          text: quote,
+          style: DefaultTextStyle.of(context).style.merge(style),
+        ),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        maxLines: 2,
+        ellipsis: '…',
+      )..layout(maxWidth: space.maxWidth);
+      if (painter.didExceedMaxLines || painter.height > space.maxHeight) {
+        expanded = _quoteExpanded;
+        hint = expanded ? '收起原文' : '展开原文';
+        icon = expanded ? LucideIcons.chevron_up : LucideIcons.chevron_down;
+        action = () => setState(() => _quoteExpanded = !_quoteExpanded);
+      }
+      painter.dispose();
+    }
+    final card = InkWell(
+      key: Key(docked ? 'reader-ideas-quote' : 'reader-ideas-bottom-quote'),
+      onTap: action,
+      child: Padding(
+        padding: padding,
+        child: Row(
+          children: [
+            Expanded(
+              child: expanded
+                  ? SingleChildScrollView(
+                      primary: false,
+                      child: Text(quote, style: style),
+                    )
+                  : Text(
+                      quote,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: style,
+                    ),
+            ),
+            if (icon != null) ...[
+              const SizedBox(width: 8),
+              Icon(
+                icon,
+                size: 16,
+                color: widget.preset.paletteOf(context).accentColor,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+    return hint == null ? card : Tooltip(message: hint, child: card);
   }
 
   Widget _commentArea() {
@@ -448,7 +542,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
       return _CommentSkeleton(mutedColor: _mutedColor, hideImages: _hideImages);
     }
     if (_failed) {
-      return Center(
+      return _centeredStatus(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24),
           child: Column(
@@ -487,7 +581,19 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
         accentColor: widget.preset.paletteOf(context).accentColor,
       );
     }
-    return NotificationListener<ScrollNotification>(
+    // Pagination only appends. Derive stable keys once per loaded page, with
+    // a distinct positional fallback for blank or repeated backend ids.
+    if (_anchor != null && _rowIds.length != comments.length) {
+      final seen = <String>{};
+      _rowIds = [
+        for (final (i, comment) in comments.indexed)
+          if (comment.id.isNotEmpty && seen.add(comment.id))
+            'id:${comment.id}'
+          else
+            'row:$i',
+      ];
+    }
+    final list = NotificationListener<ScrollNotification>(
       onNotification: _onScrollNotification,
       child: ListView.builder(
         key: const Key('reader-ideas-comments'),
@@ -502,7 +608,7 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
           if (index >= comments.length) {
             return _moreFooter();
           }
-          return _CommentRow(
+          final row = _CommentRow(
             key: ValueKey((index, comments[index].id)),
             comment: comments[index],
             memory: widget.memory,
@@ -518,8 +624,37 @@ class _ReaderIdeasSheetState extends State<ReaderIdeasSheet> {
             replyLoader: widget.replyLoader,
             pagedReplyLoader: widget.pagedReplyLoader,
           );
+          final anchor = _anchor;
+          if (anchor == null) return row;
+          return KeyedSubtree(
+            key: anchor.keyFor(_rowIds[index], index: index),
+            child: SizeChangedLayoutNotifier(child: row),
+          );
         },
       ),
+    );
+    if (_anchor == null) return list;
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final layout = (
+          bounds.maxWidth,
+          _hideImages,
+          MediaQuery.textScalerOf(context),
+        );
+        if (_listLayout != layout) {
+          _listLayout = layout;
+          _anchor!.restore(rowIds: _rowIds);
+        }
+        // Expanding or collapsing replies can change the first visible row
+        // without a scroll event. Capture after layout, never during restore.
+        return NotificationListener<SizeChangedLayoutNotification>(
+          onNotification: (_) {
+            _capturePosition();
+            return false;
+          },
+          child: list,
+        );
+      },
     );
   }
 
@@ -1163,6 +1298,7 @@ class _CommentRowState extends State<_CommentRow>
                   CommentImages(
                     imageUrls: comment.imageUrls,
                     docked: widget.docked,
+                    desktopGallery: true,
                   ),
                 ],
                 if (bodyVisible && _failed) ...[
@@ -1471,7 +1607,11 @@ class _ReplyTile extends StatelessWidget {
                 if (reply.imageUrls.isNotEmpty &&
                     (!hideImages || imagesRevealed)) ...[
                   const SizedBox(height: 6),
-                  CommentImages(imageUrls: reply.imageUrls, docked: docked),
+                  CommentImages(
+                    imageUrls: reply.imageUrls,
+                    docked: docked,
+                    desktopGallery: true,
+                  ),
                 ],
                 ?imageToggle,
               ],
@@ -1666,6 +1806,12 @@ class _CommentSkeleton extends StatelessWidget {
 /// 「期待你的第一条评论」. The artwork here is the in-text bubble mask the reader
 /// already ships (`assets/images/bubble/`), tinted with the theme accent — no
 /// new external image.
+// A quote can leave less room than the empty or retry state in short windows.
+Widget _centeredStatus({Key? key, required Widget child}) => Center(
+  key: key,
+  child: SingleChildScrollView(primary: false, child: child),
+);
+
 class _EmptyIdeas extends StatelessWidget {
   const _EmptyIdeas({required this.mutedColor, required this.accentColor});
 
@@ -1674,7 +1820,7 @@ class _EmptyIdeas extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Center(
+    return _centeredStatus(
       key: const Key('reader-ideas-empty'),
       child: Column(
         mainAxisSize: MainAxisSize.min,

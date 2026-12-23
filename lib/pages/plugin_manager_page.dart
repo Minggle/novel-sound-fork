@@ -1,7 +1,9 @@
+import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../widgets/app_popup_menu.dart';
 import '../services/plugin_manager.dart';
 import 'plugin_discover_page.dart';
 import 'plugin_novel_pages.dart';
@@ -105,10 +107,10 @@ class _PluginManagerPageState extends State<PluginManagerPage> {
         existing != null && existing.publisher != inspection.publisher;
 
     final dialogTitle = isDowngrade
-        ? (inspection.isOfficial ? '覆盖降级官方书源插件' : '覆盖降级第三方插件警告')
+        ? (inspection.isOfficial ? '覆盖降级官方内容源插件' : '覆盖降级第三方插件警告')
         : isUpgrade
-        ? (inspection.isOfficial ? '覆盖升级官方书源插件' : '覆盖升级第三方插件警告')
-        : (inspection.isOfficial ? '安装官方书源插件' : '安装第三方书源插件警告');
+        ? (inspection.isOfficial ? '覆盖升级官方内容源插件' : '覆盖升级第三方插件警告')
+        : (inspection.isOfficial ? '安装官方内容源插件' : '安装第三方内容源插件警告');
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -309,7 +311,7 @@ class _PluginManagerPageState extends State<PluginManagerPage> {
     final plugins = _manager.plugins;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('书源插件'),
+        title: const Text('内容源插件'),
         actions: [
           TextButton.icon(
             onPressed: _pickAndImportZip,
@@ -340,7 +342,7 @@ class _PluginManagerPageState extends State<PluginManagerPage> {
                     child: Padding(
                       padding: EdgeInsets.all(24),
                       child: Text(
-                        '尚未安装书源插件\n默认书源无需插件即可使用。如需其他书源，点击右上角「导入 ZIP」。',
+                        '尚未安装内容源插件\n默认书源无需插件。如需添加其他来源，点击右上角「导入 ZIP」。',
                         textAlign: TextAlign.center,
                       ),
                     ),
@@ -457,7 +459,7 @@ class _PluginManagerPageState extends State<PluginManagerPage> {
                                       ),
                                     ),
                                   const SizedBox(width: 4),
-                                  PopupMenuButton<String>(
+                                  AppPopupMenuButton<String>(
                                     tooltip: '更多操作',
                                     onSelected: (action) {
                                       if (action == 'logs') {
@@ -488,23 +490,40 @@ class _PluginManagerPageState extends State<PluginManagerPage> {
                                     itemBuilder: (_) => const [
                                       PopupMenuItem(
                                         value: 'logs',
-                                        child: Text('查看运行日志'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.scroll_text,
+                                          '查看运行日志',
+                                        ),
                                       ),
                                       PopupMenuItem(
                                         value: 'isolation_check',
-                                        child: Text('调试：隔离存储与会话自检'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.shield_check,
+                                          '调试：隔离存储与会话自检',
+                                        ),
                                       ),
                                       PopupMenuItem(
                                         value: 'clear_private',
-                                        child: Text('清除私有数据与会话'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.eraser,
+                                          '清除私有数据与会话',
+                                          destructive: true,
+                                        ),
                                       ),
                                       PopupMenuItem(
                                         value: 'sandbox_check',
-                                        child: Text('调试：运行沙箱拦截自检'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.shield,
+                                          '调试：运行沙箱拦截自检',
+                                        ),
                                       ),
                                       PopupMenuItem(
                                         value: 'uninstall',
-                                        child: Text('卸载插件'),
+                                        child: AppMenuLabel(
+                                          LucideIcons.package_minus,
+                                          '卸载插件',
+                                          destructive: true,
+                                        ),
                                       ),
                                     ],
                                   ),

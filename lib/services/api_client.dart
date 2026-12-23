@@ -31,8 +31,10 @@ import '../models/reader_video_match.dart';
 import '../models/category_front.dart';
 import '../models/search_discovery.dart';
 import '../models/series_detail.dart';
+import '../models/drama_cast_index.dart';
 import '../models/ugc_story.dart';
 import 'app_log.dart';
+import 'drama_contract.dart';
 import 'audio_tone_catalog.dart';
 import 'api_response_decoder.dart';
 import 'backend_service.dart';
@@ -711,7 +713,13 @@ class ApiClient {
       ),
       playbackPurpose: (tab == '短剧' || tab == '漫剧') ? purpose : null,
     );
-    final payload = await _decodeAsync(result.response);
+    final payload = tab == '短剧' || tab == '漫剧'
+        ? await _dramaResponse(
+            result.response,
+            DramaEndpoint.video,
+            (map) => map,
+          )
+        : await _decodeAsync(result.response);
     final resourceBase = result.resourceBase;
     if (resourceBase != null) {
       _resolveContentResourceUrls(payload, resourceBase);
@@ -1506,10 +1514,10 @@ class ApiClient {
         if (insertCommentIds.isNotEmpty) 'insert_comment_ids': insertCommentIds,
       }),
     );
-    final status = response.statusCode;
-    final bytes = response.bodyBytes;
-    return Isolate.run(
-      () => PlayletCommentPage.fromPayload(_decodeEnvelope(status, bytes)),
+    return _dramaResponse(
+      response,
+      DramaEndpoint.comments,
+      PlayletCommentPage.fromPayload,
     );
   }
 
@@ -1562,11 +1570,10 @@ class ApiClient {
         if (cursor.isNotEmpty) 'cursor': cursor,
       }),
     );
-    final status = response.statusCode;
-    final bytes = response.bodyBytes;
-    return Isolate.run(
-      () =>
-          PlayletCommentPage.fromDanmakuPayload(_decodeEnvelope(status, bytes)),
+    return _dramaResponse(
+      response,
+      DramaEndpoint.danmaku,
+      PlayletCommentPage.fromDanmakuPayload,
     );
   }
 
@@ -1588,10 +1595,10 @@ class ApiClient {
         'server_channel': '$serverChannel',
       }),
     );
-    final status = response.statusCode;
-    final bytes = response.bodyBytes;
-    return Isolate.run(
-      () => PlayletCommentPage.fromPayload(_decodeEnvelope(status, bytes)),
+    return _dramaResponse(
+      response,
+      DramaEndpoint.hotComments,
+      PlayletCommentPage.fromPayload,
     );
   }
 
@@ -1609,17 +1616,16 @@ class ApiClient {
       final response = await _get(
         _url('/api/v1/series/${Uri.encodeComponent(seriesId)}', {}),
       );
-      final status = response.statusCode;
-      final bytes = response.bodyBytes;
-      final detail = await Isolate.run(
-        () => SeriesDetail.fromPayload(
-          _decodeEnvelope(status, bytes),
-          requestedSeriesId: seriesId,
-        ),
+      final detail = await _dramaResponse(
+        response,
+        DramaEndpoint.detail,
+        (map) => SeriesDetail.fromPayload(map, requestedSeriesId: seriesId),
+        requestedSeriesId: seriesId,
       );
       if (strict && detail.isEmpty) {
         throw const ApiException('剧集详情暂时无法加载');
       }
+      DramaCastIndex.session.record(seriesId, detail);
       return detail;
     } on Exception {
       if (strict) rethrow;
@@ -1651,6 +1657,7 @@ class ApiClient {
       final end = (start + step) > ids.length ? ids.length : start + step;
       out.addAll(await _seriesDetailBatchChunk(ids.sublist(start, end)));
     }
+    out.forEach(DramaCastIndex.session.record);
     return out;
   }
 
@@ -2217,7 +2224,9 @@ Map<String, dynamic> _decodeEnvelope(int statusCode, List<int> bodyBytes) {
     );
   }
   final decoded = jsonDecode(utf8.decode(bodyBytes));
-  if (decoded is! Map) throw ApiException('响应格式错误');
+  if (decoded is! Map) {
+    throw const ApiException('响应格式错误', category: ApiFailure.malformed);
+  }
   final payload = Map<String, dynamic>.from(decoded);
   // The web bridge uses code=200; REST upstream-compatible endpoints use
   // code=0. Both are successful envelopes.
@@ -2358,12 +2367,47 @@ String _extractChapterText(Map<String, dynamic> payload) {
   return visit(payload);
 }
 
+Future<T> _dramaResponse<T>(
+  http.Response response,
+  DramaEndpoint endpoint,
+  T Function(Map<String, dynamic>) parse, {
+  String requestedSeriesId = '',
+}) async {
+  final status = response.statusCode;
+  final bytes = response.bodyBytes;
+  try {
+    final (result, drift) = await Isolate.run(() {
+      final map = _decodeEnvelope(status, bytes);
+      return (
+        parse(map),
+        dramaDrift(endpoint, map, requestedSeriesId: requestedSeriesId),
+      );
+    });
+    if (drift != null) AppLog.w('drama-contract', drift);
+    return result;
+  } on FormatException {
+    AppLog.w('drama-contract', '${endpoint.name} malformed');
+    throw const ApiException('响应格式错误', category: ApiFailure.malformed);
+  } on ApiException catch (e) {
+    AppLog.w('drama-contract', '${endpoint.name} ${e.failure.name}');
+    rethrow;
+  }
+}
+
 class ApiException implements Exception {
+  final ApiFailure? category;
+  ApiFailure get failure =>
+      category ?? ApiFailure.classify(statusCode, upstreamCode);
   final String message;
   final int? statusCode;
   final int? upstreamCode;
 
-  const ApiException(this.message, {this.statusCode, this.upstreamCode});
+  const ApiException(
+    this.message, {
+    this.statusCode,
+    this.upstreamCode,
+    this.category,
+  });
 
   @override
   String toString() => message;

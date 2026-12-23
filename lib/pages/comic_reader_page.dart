@@ -2,6 +2,7 @@ import '../widgets/tablet_layout.dart';
 // [FORK: cloud-sync]
 import '../widgets/cloud_sync/sync_progress_prompt.dart';
 import '../services/desktop_platform.dart';
+import '../services/plugin_media.dart';
 import '../services/audio_floating_routes.dart';
 import '../widgets/desktop_chapter_sidebar.dart';
 import 'dart:async';
@@ -53,6 +54,7 @@ typedef ComicImageProviderFactory =
 typedef _ComicChapterSpan = ({int chapter, int start, int length});
 
 class ComicReaderPage extends StatefulWidget {
+  final PluginMedia? pluginMedia;
   final String bookId;
   final String title;
   final String cover;
@@ -76,6 +78,7 @@ class ComicReaderPage extends StatefulWidget {
 
   const ComicReaderPage({
     super.key,
+    this.pluginMedia,
     required this.bookId,
     required this.title,
     this.cover = '',

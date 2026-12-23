@@ -234,6 +234,9 @@ class NativePlayer {
   static String? _remoteChapterId;
   static int _foregroundGeneration = 0;
   static bool ownsRemoteOwner(String owner) => _remoteOwner == owner;
+
+  static bool ownsRemoteChapter(String owner, String chapterId) =>
+      ownsRemoteOwner(owner) && _remoteChapterId == chapterId;
   static final _remoteHandlers =
       <
         String,
@@ -880,6 +883,7 @@ class NativePlayer {
     int? textProgressPercent,
     String? owner,
     bool seeked = false,
+    bool seekEnabled = true,
     int? linuxPlayerId,
     // Keep MPRIS at the session level between players (e.g. HTTP sentences).
     double linuxVolumeFallback = 1,
@@ -915,7 +919,7 @@ class NativePlayer {
           'owner': owner,
         if (isLinuxDesktop || isAndroidPlatform) ...{
           'chapterId': chapterId,
-          'seekSupported': _onRemoteSeek != null,
+          'seekSupported': seekEnabled && _onRemoteSeek != null,
         },
         if (isAndroidPlatform && textProgressPercent != null)
           'textProgressPercent': textProgressPercent,

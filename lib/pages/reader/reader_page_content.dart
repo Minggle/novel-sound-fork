@@ -258,6 +258,16 @@ extension _ReaderPageContent on _ReaderPageState {
                     ),
                   ),
                 ),
+                if (isMediaDesktop)
+                  Positioned.fill(
+                    child: Listener(
+                      behavior: HitTestBehavior.translucent,
+                      onPointerSignal: _desktopFontWheel,
+                      child: _desktopFontHint == null
+                          ? null
+                          : _desktopFontIndicator(),
+                    ),
+                  ),
                 ..._selectionHandles(scope),
                 ?_selectionBar(preset, windowPadding, constraints.biggest),
               ],

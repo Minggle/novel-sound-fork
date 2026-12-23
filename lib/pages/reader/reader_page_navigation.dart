@@ -806,6 +806,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
 
   Future<void> _landAtOffset(
     int offset, {
+    double? joinedScroll,
     int? end,
     bool persistentHighlight = false,
     bool Function()? isCurrent,
@@ -821,7 +822,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
     } else if (_paged) {
       _pagedKey.currentState?.followPage(layout.pageForOffset(start));
     } else {
-      _jumpScroll(layout.scrollForTextOffset(start));
+      _jumpScroll(joinedScroll ?? layout.scrollForTextOffset(start));
     }
     // Reuse the non-layout-affecting selection paint, not its handles/menu.
     _locationHighlightTimer?.cancel();
