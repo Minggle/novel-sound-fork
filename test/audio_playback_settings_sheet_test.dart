@@ -174,8 +174,25 @@ void main() {
       expect(timerRect.right, lessThan(toneRect.left));
 
       // 下方单卡走统一 SettingsRow + SettingsSwitch，移除书籍目录和冗余「不跳过」副标题。
-      expect(find.byType(SettingsRow), findsNWidgets(4));
-      expect(find.byType(SettingsSwitch), findsNWidgets(2));
+      expect(find.byType(SettingsRow), findsNWidgets(11));
+      expect(find.text('AI 听书回顾'), findsOneWidget);
+      expect(find.text('预加载与备用音色'), findsOneWidget);
+      expect(find.text('续听与回溯'), findsOneWidget);
+      expect(find.widgetWithText(SettingsRow, '离线识别字幕'), findsOneWidget);
+      expect(find.text('听书统计'), findsOneWidget);
+      expect(find.text('智能跳过重复片段'), findsOneWidget);
+      expect(find.text('听书书签'), findsOneWidget);
+      expect(find.byType(SettingsSwitch), findsNWidgets(3));
+      final smart = find.widgetWithText(SettingsRow, '智能跳过重复片段');
+      final toggle = find.descendant(
+        of: smart,
+        matching: find.byType(SettingsSwitch),
+      );
+      expect(tester.widget<SettingsSwitch>(toggle).value, isFalse);
+      await tester.ensureVisible(smart);
+      await tester.tap(smart);
+      await tester.pumpAndSettle();
+      expect(tester.widget<SettingsSwitch>(toggle).value, isTrue);
       expect(find.text('书籍目录'), findsNothing);
       expect(find.text('不跳过'), findsNothing);
       expect(find.text('跳过片头'), findsOneWidget);
@@ -183,8 +200,28 @@ void main() {
       expect(find.text('自动下一章'), findsOneWidget);
       expect(find.text('后台听书与保活'), findsOneWidget);
       expect(find.text('切到后台或锁屏时继续播放'), findsOneWidget);
+      final stats = find.text('听书统计');
+      await tester.ensureVisible(stats);
+      await tester.tap(stats);
+      await tester.pumpAndSettle();
+      expect(find.text('今日听书'), findsOneWidget);
+      expect(find.text('最近收听'), findsOneWidget);
+      expect(find.text('睡眠定时记录'), findsOneWidget);
     },
   );
+
+  testWidgets('记住当前位置使用点开跳点时的最新进度', (tester) async {
+    final session = _Session();
+    await _mount(tester, session);
+    session.player.emitPosition(const Duration(seconds: 10));
+    await tester.tap(find.byTooltip('更多'));
+    await tester.pumpAndSettle();
+    session.player.emitPosition(const Duration(seconds: 32));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('audio_skip_intro')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('本书32秒'), findsOneWidget);
+  });
 
   testWidgets(
     'skip intro picker uses HomeSheetFrame and updates the open settings sheet live',
@@ -227,7 +264,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(AudioQuickRows), findsOneWidget);
-      expect(find.byType(SettingsSwitch), findsNWidgets(2));
+      expect(find.byType(SettingsSwitch), findsNWidgets(3));
       expect(tester.takeException(), isNull);
     },
   );
@@ -259,6 +296,7 @@ Future<void> _mount(
 }
 
 class _Session {
+  late ControlledNativePlayer player;
   Widget app({ThemeData? theme}) => MaterialApp(
     theme: theme ?? AppTheme.createTheme(Brightness.light),
     home: AudioPage(
@@ -284,7 +322,7 @@ class _Session {
           ttsTones: [AudioTone(id: '0', title: '升级版')],
         ),
       ),
-      playerFactory: ControlledNativePlayer.new,
+      playerFactory: () => player = ControlledNativePlayer(),
     ),
   );
 }

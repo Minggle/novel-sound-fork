@@ -20,7 +20,13 @@ extension _AudioListeningLayout on _AudioPageState {
             AudioTopBar(
               onCollapse: () => Navigator.maybePop(context),
               onMore: _showMore,
-              trailing: isMediaDesktop ? _listeningVolume(theme.ink) : null,
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (isMediaDesktop) _listeningVolume(theme.ink),
+                  _bookmarkButton(theme.ink),
+                ],
+              ),
               theme: theme,
             ),
             Expanded(
@@ -176,6 +182,7 @@ extension _AudioListeningLayout on _AudioPageState {
               else ...[
                 AudioRealSubtitle(
                   track: snapshot.track,
+                  onSeek: _subtitleSeekHandler(snapshot.track),
                   position: snapshot.position,
                   duration: snapshot.duration,
                   showExpand:

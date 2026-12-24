@@ -20,6 +20,7 @@ import io.flutter.embedding.engine.FlutterShellArgs
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private val sleepShake by lazy { SleepShake(applicationContext) }
     // 音量键翻页桥。Dart 侧在阅读页且开启“音量键翻页”时通过 setEnabled(true)
     // 通知原生拦截音量键，原生 dispatchKeyEvent 吃掉按键（系统音量不再变化）并通过
     // volumeKey 回调让 Dart 翻页。该方案在原生层拦截，不受 Flutter 生命周期
@@ -158,6 +159,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        sleepShake.onCancel(null)
         displayListener?.let { listener ->
             try {
                 (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
@@ -190,6 +192,9 @@ class MainActivity : FlutterActivity() {
         // target SDK 36 的 edge-to-edge 下已不生效（issue #176）。
         flutterEngine.plugins.add(PlayerSystemUiPlugin())
         flutterEngine.plugins.add(SystemTtsPlugin())
+        flutterEngine.plugins.add(OfflineTranscriptPlugin())
+        io.flutter.plugin.common.EventChannel(flutterEngine.dartExecutor.binaryMessenger, "fqapp/sleep_shake")
+            .setStreamHandler(sleepShake)
         flutterEngine.plugins.add(SecureKeyPlugin())
         flutterEngine.plugins.add(LocalBookPickerPlugin())
         flutterEngine.plugins.add(LocalPdfRendererPlugin())

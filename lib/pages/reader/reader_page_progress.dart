@@ -209,14 +209,21 @@ extension _ReaderPageProgress on _ReaderPageState {
       if (_nativeEpub) return;
       if (!_paged && !joinedAnchor) {
         if (!_scrollController.hasClients) return;
+        final source = layout!.sourceOffsetForDisplay(_textOffset);
         _jumpScroll(restored.scroll);
+        if (_epubOutline != null) {
+          _captureScrollProgress();
+          _pinEpubTarget(source);
+        }
       }
       _setState(() => _progressReady = true);
       if (_appActive && !_sessionActive) {
         _sessionActive = true;
         _readStart = DateTime.now();
       }
-      unawaited(_persistProgress(createHistory: initialRestore));
+      unawaited(
+        _persistProgress(createHistory: initialRestore, fromLayout: true),
+      );
       if (widget.listenOnOpen && !_initialListenHandled) {
         _initialListenHandled = true;
         if (_appActive &&
@@ -382,7 +389,10 @@ extension _ReaderPageProgress on _ReaderPageState {
         ? layout?.maxScroll ?? 0
         : layout?.maxScroll ?? _scrollController.position.maxScrollExtent;
     if (updateTextOffset && layout != null) {
-      _textOffset = layout.textOffsetAtScroll(_lastPosition);
+      final pinned = _pinnedSource(_chapter.itemId, _lastPosition, _pageIndex);
+      _textOffset = pinned == null
+          ? layout.textOffsetAtScroll(_lastPosition)
+          : layout.displayOffsetForSource(pinned);
     }
   }
 
@@ -406,6 +416,7 @@ extension _ReaderPageProgress on _ReaderPageState {
     _clearLocationHighlight();
     if (_settingsPreviewSourceOffset == null) {
       _setState(() {
+        _epubTarget = null;
         _pageIndex = page;
         _textOffset = _chapterLayout!.pages[page].start;
       });
@@ -548,7 +559,7 @@ extension _ReaderPageProgress on _ReaderPageState {
         await _prev(startAtEnd: true, fromGesture: _autoReadResumeAfterGesture);
       }
     } else {
-      await _next(fromGesture: _autoReadResumeAfterGesture);
+      await _next(fromGesture: _autoReadResumeAfterGesture, pageBoundary: true);
     }
   }
 
@@ -668,24 +679,31 @@ extension _ReaderPageProgress on _ReaderPageState {
     required Chapter chapter,
     required double progress,
   }) async {
+    final controller = AiReadingController.instance;
+    final statusGeneration = controller.chapterStatusGeneration(
+      widget.bookId,
+      chapter.itemId,
+    );
     try {
       final loaded = await _chapterText(chapter);
       if (!mounted ||
           _index != sourceIndex ||
           !_routeCurrent ||
+          _changingChapter ||
           orderRevision != _chapterOrderRevision) {
         return;
       }
       final content = ChapterContent.fromCacheText(loaded.text);
       // 预取的结果要和用户自己点校对时一致，所以同样带上读者留言；评论改
       // 成惰性加载，只有真正要发模型请求（未命中正式缓存等）时才拉取。
-      await AiReadingController.instance.maybePrefetch(
+      await controller.maybePrefetch(
         bookId: widget.bookId,
         nextChapterId: chapter.itemId,
         nextChapterTitle: chapter.title,
         nextContent: content,
         nextChapterVersion: chapter.version,
         chapterProgress: progress,
+        statusGeneration: statusGeneration,
         commentsLoader: () => _chapterReaderComments(
           itemId: chapter.itemId,
           version: chapter.version,
@@ -703,6 +721,7 @@ extension _ReaderPageProgress on _ReaderPageState {
   Future<void> _persistProgress({
     bool createHistory = false,
     bool lifecycleFlush = false,
+    bool fromLayout = false,
   }) async {
     if (!_progressReady || _progressPreviewActive || _settingsPreviewActive) {
       return;
@@ -730,6 +749,43 @@ extension _ReaderPageProgress on _ReaderPageState {
         _chapterLayout!.pages.isNotEmpty &&
         _pageIndex >= _chapterLayout!.pages.length - 1;
     final completed = isLastChapter && (onPagedLastPage || progress >= 1.0);
+    final layout = joined?.chapter.layout ?? _chapterLayout;
+    final offset = joined != null
+        ? joined.chapter.layout.textOffsetAtScroll(joined.scroll)
+        : _textOffset;
+    final startMs = layout?.blockAtOffset(offset)?.startMs;
+    // Opening the reader at an audio checkpoint is not a new user move.
+    // Keep the tie so an immediate return to audio still has the exact second.
+    final saved = _savedPosition;
+    final sourceOffset =
+        _pinnedSource(chapterId, position, _pageIndex) ??
+        layout?.sourceOffsetForDisplay(offset) ??
+        offset;
+    final logical = _epubEntryAt(chapterId, sourceOffset);
+    final previous = _listeningCheckpoint;
+    if (createHistory) {
+      final time = saved?['time'];
+      _listeningCheckpoint =
+          saved?['chapterId'] == chapterId &&
+              saved?['listeningFraction'] != null &&
+              time is int
+          ? (chapter: chapterId, offset: sourceOffset, time: time)
+          : null;
+    } else if (previous != null) {
+      // Reflow can round the viewport to a different line start. Once the
+      // reader moves, never restore the old listening timestamp on reflow.
+      if (previous.chapter != chapterId ||
+          (!fromLayout && previous.offset != sourceOffset)) {
+        _listeningCheckpoint = null;
+      } else if (fromLayout) {
+        _listeningCheckpoint = (
+          chapter: chapterId,
+          offset: sourceOffset,
+          time: previous.time,
+        );
+      }
+    }
+    final listeningTime = _listeningCheckpoint?.time;
     final entry = {
       'id': widget.bookId,
       'kind': 'book',
@@ -738,21 +794,21 @@ extension _ReaderPageProgress on _ReaderPageState {
       if (source != 'fanqie') ...{'contentId': contentId, 'source': source},
       'chapterId': chapterId,
       'episode': index,
+      if (logical != null) ..._epubOutline!.history(logical),
       // 总章数：书架靠「第 N/M 章」区分「读到末尾」与「全书读完」
       // （issue #110 第 3 条）。官方存的是 itemCounts，见 ChaseUpdateModel。
       'chapterCount': _chapters.length,
       'position': position,
       'maxScroll': max,
       'positionVersion': 2,
-      'textOffset': joined != null
-          ? joined.chapter.layout.sourceOffsetForDisplay(
-              joined.chapter.layout.textOffsetAtScroll(joined.scroll),
-            )
-          : _chapterLayout?.sourceOffsetForDisplay(_textOffset) ?? _textOffset,
+      'textOffset': sourceOffset,
+      if (layout != null && !_nativeEpub)
+        'sourceTextLength': layout.sourceTextLength,
+      'readingStartMs': ?startMs,
       'progress': progress,
       if (completed) 'completed': true,
       'cover': widget.cover,
-      'time': DateTime.now().millisecondsSinceEpoch,
+      'time': listeningTime ?? DateTime.now().millisecondsSinceEpoch,
     };
     await _history.save(
       entry,
@@ -782,6 +838,15 @@ extension _ReaderPageProgress on _ReaderPageState {
   }
 
   double _chapterProgress({double? position, double? maxScroll, int? index}) {
+    final current = _currentEpubEntry;
+    if (current != null && (index == null || index == _index)) {
+      return _epubOutline!.progress(
+        current,
+        _chapter.itemId,
+        _chapterLayout?.sourceOffsetForDisplay(_textOffset) ?? 0,
+        _chapterLayout?.sourceTextLength ?? 0,
+      );
+    }
     if (_chapters.isEmpty) return 0;
     if (_nativeEpub) {
       final layout = _chapterLayout;
@@ -837,6 +902,12 @@ extension _ReaderPageProgress on _ReaderPageState {
     bool startAtEnd = false,
     bool fromGesture = false,
   }) async {
+    if (!startAtEnd &&
+        !fromGesture &&
+        !_autoReadCommitting &&
+        _currentEpubEntry != null) {
+      return _selectLogicalChapter(_logicalIndex - 1);
+    }
     final automatic = _autoReadCommitting;
     final autoReadRevision = _autoReadRevision;
     if (!_autoReadCommitting) {
@@ -877,7 +948,16 @@ extension _ReaderPageProgress on _ReaderPageState {
     }
   }
 
-  Future<void> _next({bool fromGesture = false}) async {
+  Future<void> _next({
+    bool fromGesture = false,
+    bool pageBoundary = false,
+  }) async {
+    if (!pageBoundary &&
+        !fromGesture &&
+        !_autoReadCommitting &&
+        _currentEpubEntry != null) {
+      return _selectLogicalChapter(_logicalIndex + 1);
+    }
     final automatic = _autoReadCommitting;
     final autoReadRevision = _autoReadRevision;
     if (!_autoReadCommitting) {

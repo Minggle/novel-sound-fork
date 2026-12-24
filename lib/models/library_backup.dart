@@ -564,6 +564,7 @@ class LibraryBackup {
         (valid['assignments'] as Map).isEmpty) {
       return const {};
     }
+    if (value['skipOverflow'] == true) valid['skipOverflow'] = true;
     return valid;
   }
 

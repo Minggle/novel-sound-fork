@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/plugin_media_identity.dart';
 import '../models/shelf_identity.dart';
+import '../models/listening_stats.dart';
 import '../models/shuqi_book.dart';
 import 'pending_local_marks_store.dart';
 import 'reader_bookmark_store.dart';
@@ -732,6 +733,7 @@ class LibraryStore implements ReaderStore {
     }
 
     final existing = _histBox.get(id);
+    if (record['kind'] == 'audio') mergeListeningHistory(record, existing);
     if (existing is Map && existing['fanqieImported'] == true) {
       record['fanqieImported'] = true;
     }

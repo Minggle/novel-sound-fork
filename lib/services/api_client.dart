@@ -1128,16 +1128,15 @@ class ApiClient {
     final status = response.statusCode;
     final bytes = response.bodyBytes;
     final payload = _decodeEnvelope(status, bytes);
-    // [_decodeEnvelope] exempts "unavailable" codes because chapter ideas treat
-    // them as decoration. For a paragraph's comment list a business error is
-    // not "no comments": surfacing it lets the sheet show the real reason and
-    // retry, instead of an empty state pretending the paragraph has none.
-    if (isUnavailableIdeaCode(payload['code']) ||
-        isUnavailableCode(payload['code'])) {
-      final rawCode = payload['code'];
+    // If the fallback also fails, core returns the original HTTP 200 error
+    // with Code/Message (#829). Surface it here along with the "unavailable"
+    // codes that _decodeEnvelope allows for chapter idea counts.
+    final rawCode = payload['code'] ?? payload['Code'];
+    final code = rawCode is int ? rawCode : int.tryParse('$rawCode');
+    if (code != null && code != 0 && code != 200) {
       throw ApiException(
-        '${payload['message'] ?? payload['msg'] ?? '请求失败'}',
-        upstreamCode: rawCode is int ? rawCode : int.tryParse('$rawCode'),
+        '${payload['message'] ?? payload['Message'] ?? payload['msg'] ?? '请求失败'}',
+        upstreamCode: code,
       );
     }
     return Isolate.run(() => parseParagraphComments(payload));

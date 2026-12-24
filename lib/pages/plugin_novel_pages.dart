@@ -579,6 +579,9 @@ class _PluginNovelDetailPageState extends State<PluginNovelDetailPage> {
   MediaItem _buildShelfItem() {
     final d = _detail;
     final init = widget.initialItem;
+    final total = d != null && d.chapterCount > 0
+        ? d.chapterCount
+        : _chapters.length;
     return MediaItem(
       id: widget.bookId,
       title: (d != null && d.title.isNotEmpty) ? d.title : widget.initialTitle,
@@ -589,9 +592,12 @@ class _PluginNovelDetailPageState extends State<PluginNovelDetailPage> {
       badge: (d != null && d.category.isNotEmpty)
           ? d.category
           : (init?.category ?? widget.plugin.name),
-      ep: (d != null && d.latestChapter.isNotEmpty)
+      ep: _kind == 'book' && total > 0
+          ? '共$total章'
+          : (d != null && d.latestChapter.isNotEmpty)
           ? d.latestChapter
           : (init?.latestChapter ?? ''),
+      creationStatus: _creationStatusOf(d?.status ?? ''),
       kind: _kind,
       source: widget.plugin.id,
     );
