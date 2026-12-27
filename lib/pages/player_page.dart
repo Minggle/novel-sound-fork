@@ -1476,7 +1476,8 @@ class _PlayerPageState extends State<_PlayerSession>
         PlayerLayoutPreferences.mode,
         PlayerLayoutPreferences.hasSavedMode,
         PlayerPanelPreferences.defaultMuteListenable,
-        if (_page.shortSeries) PlayerPanelPreferences.videoFit,
+        if (_page.shortSeries || TvModeService.instance.isTvMode.value)
+          PlayerPanelPreferences.videoFit,
       ]),
       builder: (context, _) => _chrome(PlayerLayoutPreferences.mode.value),
     );
@@ -1647,7 +1648,7 @@ class _PlayerPageState extends State<_PlayerSession>
       currentIndex: _index,
       duration: _duration,
       playing: _playing,
-      fillScreen: _fillScreen,
+      fillScreen: PlayerPanelPreferences.videoFit.value == VideoFit.fillFrame,
       qualityVariants: _currentSource?.variants ?? const [],
       currentQualityUrl: _currentSource?.url,
       initialRate: _restoredPlaybackRate ?? 1.0,
@@ -1659,7 +1660,8 @@ class _PlayerPageState extends State<_PlayerSession>
       onQualitySelected: (variant) {
         unawaited(_switchVariant(variant));
       },
-      onFillScreenChanged: _setFillScreen,
+      onFillScreenChanged: (fill) =>
+          _setVideoFit(fill ? VideoFit.fillFrame : VideoFit.contain),
       child: chrome,
     );
   }

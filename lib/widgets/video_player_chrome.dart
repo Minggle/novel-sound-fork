@@ -1251,7 +1251,7 @@ class _VideoPlayerChromeState extends State<VideoPlayerChrome>
                 effectiveSize.height > 0 &&
                 window.width > 0 &&
                 window.height > 0) {
-              final scale = widget.fillScreen
+              final scale = widget.videoFit == VideoFit.fillFrame
                   ? math.max(
                       window.width / effectiveSize.width,
                       window.height / effectiveSize.height,

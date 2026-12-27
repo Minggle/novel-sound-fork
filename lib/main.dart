@@ -1757,7 +1757,7 @@ class _RootShellState extends State<RootShell> with TickerProviderStateMixin {
       builder: (context, isTv, _) {
         if (isTv) {
           AudioFloatingRouteScope.configure(context, hidden: true);
-          return TvShellPage(onExitApp: widget.onExitApp);
+          return const TvShellPage();
         }
         return _buildStandardShell(context);
       },

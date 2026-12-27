@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/media_item.dart';
+import 'package:fqapp/models/video_fit.dart';
 import 'package:fqapp/services/native_player.dart';
 import 'package:fqapp/services/tv_mode.dart';
 import 'package:fqapp/tv/tv_focus_widgets.dart';
@@ -317,7 +318,7 @@ void main() {
             duration: const Duration(minutes: 2),
             playing: true,
             shortSeries: true,
-            fillScreen: false,
+            videoFit: VideoFit.contain,
             onSelectEpisode: (_) async {},
             onError: (_) {},
             child: const ColoredBox(color: Colors.blue),
