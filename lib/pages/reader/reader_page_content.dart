@@ -107,6 +107,17 @@ extension _ReaderPageContent on _ReaderPageState {
           if (turn != null) {
             return _buildChapterTurnHold(turn, preset);
           }
+          final job = _foregroundLayoutJob;
+          if (job != null &&
+              _paged &&
+              _needsRestore &&
+              _savedPosition == null &&
+              !_requestedStartAtEnd &&
+              _settingsPreviewSourceOffset == null &&
+              previous == null &&
+              job.spec.sameVisual(_readerLayoutSpec(constraints))) {
+            return _buildFirstPagePreview(job, preset);
+          }
           return Center(
             child: CircularProgressIndicator(
               color: preset.paletteOf(context).accentColor,
@@ -153,7 +164,9 @@ extension _ReaderPageContent on _ReaderPageState {
                 return;
               }
               if (_openReaderCharacterAt(details.globalPosition)) return;
-              final edge = _menuSettings.integer('pageTouchClick').toDouble();
+              final edge = _menuSettings.tapEdgeInset(
+                constraints.biggest.shortestSide,
+              );
               if (details.localPosition.dx < edge ||
                   details.localPosition.dy < edge ||
                   details.localPosition.dx > constraints.maxWidth - edge ||
@@ -273,6 +286,56 @@ extension _ReaderPageContent on _ReaderPageState {
                   ),
                 ..._selectionHandles(scope),
                 ?_selectionBar(preset, windowPadding, constraints.biggest),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  // The partial layout has no authoritative page count or restore anchor.
+  // Keep it outside the live pager, selection and progress persistence. A
+  // back gesture still belongs to the route, as with the loading indicator.
+  Widget _buildFirstPagePreview(
+    _PreparedLayoutJob job,
+    ReaderThemePreset preset,
+  ) {
+    final preview = job.preview ??= ValueNotifier<ReaderTextPage?>(
+      job.builder.completedFirstPage,
+    );
+    final accent = preset.paletteOf(context).accentColor;
+    return ValueListenableBuilder<ReaderTextPage?>(
+      valueListenable: preview,
+      builder: (context, page, _) {
+        if (page == null) {
+          return Center(child: CircularProgressIndicator(color: accent));
+        }
+        return IgnorePointer(
+          key: const ValueKey('reader-first-page-preview'),
+          child: ImageFiltered(
+            imageFilter: _readerWhitePointFilter(
+              _preferences.negativeBrightness,
+            ),
+            enabled: _preferences.negativeBrightness > 0,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                ColoredBox(color: _contentBackgroundColor),
+                ReaderPageContent(
+                  page: page,
+                  spec: job.spec,
+                  imageProviderFactory: widget.imageProviderFactory,
+                ),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: LinearProgressIndicator(
+                    color: accent,
+                    semanticsLabel: '正在排版本章，当前为首页预览',
+                  ),
+                ),
               ],
             ),
           ),
@@ -484,6 +547,7 @@ extension _ReaderPageContent on _ReaderPageState {
                     child: content,
                   );
           }
+          final endCount = _ideas.chapterCommentsCount;
           final footer = Padding(
             padding: const EdgeInsets.only(top: 12),
             child: Row(
@@ -505,7 +569,7 @@ extension _ReaderPageContent on _ReaderPageState {
                   ),
                 ),
                 const SizedBox(width: 16),
-                if (_ideas.isNotEmpty)
+                if (_ideas.canOpenChapterComments)
                   OutlinedButton.icon(
                     key: const ValueKey('reader-scroll-chapter-comments'),
                     style: OutlinedButton.styleFrom(
@@ -516,13 +580,13 @@ extension _ReaderPageContent on _ReaderPageState {
                     ),
                     icon: const Icon(LucideIcons.message_square, size: 18),
                     label: Text(
-                      '本章评论 ${_ideas.total}',
+                      endCount > 0 ? '本章评论 $endCount' : '本章评论',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 14, height: 1.4),
                     ),
                   ),
-                if (_ideas.isNotEmpty) const SizedBox(width: 16),
+                if (_ideas.canOpenChapterComments) const SizedBox(width: 16),
                 Expanded(
                   child: OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(

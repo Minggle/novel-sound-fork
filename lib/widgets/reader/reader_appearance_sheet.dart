@@ -5,6 +5,8 @@ import 'dart:io';
 
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:material_ui/material_ui.dart';
+import '../expressive/expressive_motion.dart';
+
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../services/linux_platform.dart';
@@ -52,6 +54,7 @@ Future<void> showReaderSettingsSheet({
   bool oledOverride = false,
   VoidCallback? onTextReplacement,
   VoidCallback? onListeningSource,
+  VoidCallback? onContentChanged,
   ReaderSettingsSection initialSection = ReaderSettingsSection.all,
   ValueChanged<bool>? onPreviewChanged,
   VoidCallback? onMarks,
@@ -98,6 +101,7 @@ Future<void> showReaderSettingsSheet({
           oledOverride: oledOverride,
           onTextReplacement: onTextReplacement,
           onListeningSource: onListeningSource,
+          onContentChanged: onContentChanged,
           initialSection: initialSection,
           onPreviewChanged: onPreviewChanged,
           onMarks: onMarks,
@@ -130,6 +134,7 @@ class ReaderAppearanceSheet extends StatefulWidget {
     this.oledOverride = false,
     this.onTextReplacement,
     this.onListeningSource,
+    this.onContentChanged,
     this.initialSection = ReaderSettingsSection.all,
     this.onPreviewChanged,
     this.onMarks,
@@ -155,6 +160,7 @@ class ReaderAppearanceSheet extends StatefulWidget {
   final bool oledOverride;
   final VoidCallback? onTextReplacement;
   final VoidCallback? onListeningSource;
+  final VoidCallback? onContentChanged;
   final ReaderSettingsSection initialSection;
   final ValueChanged<bool>? onPreviewChanged;
   final VoidCallback? onMarks;
@@ -502,6 +508,64 @@ class _ReaderAppearanceSheetState
 
   /// Brightness: the old Material [Slider] plus 跟随系统. Dragging goes to the
   /// page immediately; release settles the device write and the last value.
+  bool get _expressive => !_reduceMotion && expressiveControls(context);
+
+  Widget _levelSlider({
+    required Key key,
+    required String label,
+    required double value,
+    required double min,
+    required double max,
+    required ValueChanged<double> onChanged,
+    required ValueChanged<double> onChangeEnd,
+    required String Function(double) semanticFormatterCallback,
+    int? divisions,
+  }) {
+    if (_expressive) {
+      final level = value.clamp(min, max);
+      final step = (max - min) / (divisions ?? 20);
+      final up = (level + step).clamp(min, max);
+      final down = (level - step).clamp(min, max);
+      void adjust(double next) {
+        onChanged(next);
+        onChangeEnd(next);
+      }
+
+      return Semantics(
+        key: key,
+        container: true,
+        excludeSemantics: true,
+        slider: true,
+        label: label,
+        value: semanticFormatterCallback(level),
+        increasedValue: semanticFormatterCallback(up),
+        decreasedValue: semanticFormatterCallback(down),
+        onIncrease: up > level ? () => adjust(up) : null,
+        onDecrease: down < level ? () => adjust(down) : null,
+        child: ReaderExpressiveSlider(
+          value: level,
+          min: min,
+          max: max,
+          divisions: divisions,
+          onChanged: onChanged,
+          onChangeEnd: onChangeEnd,
+          format: semanticFormatterCallback,
+        ),
+      );
+    }
+    return Slider(
+      key: key,
+      value: value,
+      min: min,
+      max: max,
+      divisions: divisions,
+      onChanged: onChanged,
+      onChangeEnd: onChangeEnd,
+      semanticFormatterCallback: (n) =>
+          '$label ${semanticFormatterCallback(n)}',
+    );
+  }
+
   Widget _classicBrightnessRow() {
     const key = ValueKey('reader-brightness');
     void change(double level) {
@@ -520,8 +584,9 @@ class _ReaderAppearanceSheetState
       label: '亮度',
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final slider = Slider(
+          final slider = _levelSlider(
             key: key,
+            label: '亮度',
             value: value.followSystemBrightness
                 ? widget.systemBrightness ?? value.brightness
                 : value.brightness,
@@ -535,8 +600,7 @@ class _ReaderAppearanceSheetState
               widget.onBrightnessEnd();
               flushPreferences();
             },
-            semanticFormatterCallback: (level) =>
-                '亮度 ${(level * 100).round()}%',
+            semanticFormatterCallback: (level) => '${(level * 100).round()}%',
           );
           final follow = TextButton(
             key: const ValueKey('reader-follow-system'),
@@ -586,25 +650,53 @@ class _ReaderAppearanceSheetState
 
     return ReaderSettingsRow(
       label: '正文压暗',
-      child: Slider(
+      child: _levelSlider(
         key: key,
+        label: '正文压暗',
         value: value.negativeBrightness,
         min: ReaderPreferences.minNegativeBrightness,
         max: ReaderPreferences.maxNegativeBrightness,
         divisions: 30,
         onChanged: change,
         onChangeEnd: (level) => change(level, finish: true),
-        semanticFormatterCallback: (level) => '正文压暗 ${(level * 100).round()}%',
+        semanticFormatterCallback: (level) => '${(level * 100).round()}%',
       ),
     );
   }
 
   Widget _classicFontSizeRow() => ReaderSettingsRow(
     label: '字号',
-    child: _ClassicFontSizeStepper(
-      value: value.fontSize,
-      onChanged: (size) => _apply(value.copyWith(fontSize: size)),
-    ),
+    child: _expressive
+        ? Row(
+            children: [
+              Expanded(
+                child: _levelSlider(
+                  key: const ValueKey('reader-font-size'),
+                  label: '字号',
+                  min: 0,
+                  value: ReaderPreferences.fontSizeIndex(
+                    value.fontSize,
+                  ).toDouble(),
+                  max: (ReaderPreferences.fontSizes.length - 1).toDouble(),
+                  divisions: ReaderPreferences.fontSizes.length - 1,
+                  semanticFormatterCallback: (n) =>
+                      ReaderPreferences.fontSizes[n.round()].toString(),
+                  onChanged: (n) => _apply(
+                    value.copyWith(
+                      fontSize: ReaderPreferences.fontSizes[n.round()],
+                    ),
+                  ),
+                  onChangeEnd: (_) => flushPreferences(),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(value.fontSize.toStringAsFixed(0)),
+            ],
+          )
+        : _ClassicFontSizeStepper(
+            value: value.fontSize,
+            onChanged: (size) => _apply(value.copyWith(fontSize: size)),
+          ),
   );
 
   Widget _classicBackgroundRow(ReaderThemePreset preset) => ReaderSettingsRow(
@@ -921,6 +1013,7 @@ class _ReaderAppearanceSheetState
       oledOverride: widget.oledOverride,
       backgroundLocked: _backgroundLocked,
       showListeningSource: widget.onListeningSource != null,
+      onContentChanged: widget.onContentChanged,
       onChanged: (next) {
         if (!_alive) return;
         adoptPreferences(next);
@@ -1137,6 +1230,7 @@ class _ReaderAppearanceSheetState
       key: _behaviorKey,
       initialValue: value,
       onChanged: _apply,
+      onContentChanged: widget.onContentChanged,
       einkOverride: widget.einkOverride,
       oledOverride: widget.oledOverride,
       backgroundLocked: _backgroundLocked,

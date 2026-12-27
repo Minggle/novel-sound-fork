@@ -23,6 +23,7 @@ import '../models/media_item.dart';
 import '../models/playlet_comment.dart';
 import '../models/series_detail.dart';
 import '../models/related_series.dart';
+import '../models/video_fit.dart';
 import '../widgets/player/related_series_sheet.dart';
 import 'detail_page.dart' show openBookDetail;
 import 'about_page.dart' show AboutPage;
@@ -36,6 +37,7 @@ import '../services/episode_source_cache.dart';
 import '../services/bytevc2_transcode.dart';
 import '../services/fair_memory.dart';
 import '../services/drama_cache_preferences.dart';
+import '../services/drama_preloader.dart';
 import '../services/drama_download_store.dart';
 import '../services/drama_downloader.dart';
 import '../services/connectivity_status.dart';
@@ -58,6 +60,7 @@ import '../widgets/player/playlet_danmaku_loader.dart';
 import '../widgets/player/playlet_danmaku_settings.dart';
 import '../widgets/player/story_player_panel.dart';
 import '../widgets/player/player_feedback.dart';
+import '../widgets/player/player_cover.dart';
 import '../widgets/player/player_split_panel.dart';
 import '../widgets/player/player_toast.dart';
 import '../widgets/video_player_chrome.dart';
@@ -183,6 +186,7 @@ class _PlayerPageState extends State<_PlayerSession>
   double? _restoredPlaybackRate;
   NativePlayer? _player;
   NativePlayer? _retiringPlayer;
+  Future<void>? _muteUpdate;
   Timer? _progressTimer;
   // 小米公平运行内存 KILL 广播的刷盘注销函数，见 reader_page.dart。
   VoidCallback? _unregisterFairMemoryFlush;
@@ -205,6 +209,7 @@ class _PlayerPageState extends State<_PlayerSession>
   final List<StreamSubscription<dynamic>> _subs = [];
   Future<void> _releases = Future<void>.value();
   late final EpisodeSourceCache _sources;
+  DramaPreloader? _preloader;
 
   DramaDownloadStore get _downloadStore =>
       _page.store ?? HiveDramaDownloadStore.instance;
@@ -218,6 +223,7 @@ class _PlayerPageState extends State<_PlayerSession>
 
   /// 边看边往后缓存（见 [_scheduleAutoCache]）。
   Timer? _autoCacheTimer;
+  Completer<void>? _autoCachePlan;
 
   /// 已经为哪一集排过自动缓存，避免同一集反复入队。
   int? _autoCacheFor;
@@ -275,14 +281,6 @@ class _PlayerPageState extends State<_PlayerSession>
   String _seriesCover = '';
   String _episodeLabel = '';
 
-  /// 官方「画面撑满」（SP `is_fill_screen`）。
-  bool _fillScreen = false;
-  int _panelPrefsGeneration = 0;
-  bool? _panelPrefsOrientation;
-
-  /// 官方「默认静音」：**不落盘**，只在进程内（`tm3/b.java:17-20`）。
-  bool _defaultMute = PlayerPanelPreferences.defaultMute;
-
   void _setState(VoidCallback fn) => setState(fn);
 
   PlayerHistory get _history =>
@@ -327,6 +325,7 @@ class _PlayerPageState extends State<_PlayerSession>
       },
     )..start();
     DramaCalendarPage.registerPlayback(context, _pauseWhileRouteOnTop);
+    PlayerPanelPreferences.defaultMuteListenable.addListener(_syncDefaultMute);
     WidgetsBinding.instance.addObserver(this);
     PipService.instance.inPictureInPicture.addListener(
       _onPictureInPictureChanged,
@@ -364,6 +363,7 @@ class _PlayerPageState extends State<_PlayerSession>
     }
     _diagnostics = _page.loadDiagnostics ?? PlayerLoadDiagnostics();
     _sources = EpisodeSourceCache(
+      capacity: _page.shortSeries && isAndroidPlatform ? 4 : 2,
       codecFallbackLoader: (episode) async => EpisodeSource.fromResponse(
         await (_page.contentLoader?.call(episode) ??
             ApiClient.instance.content(
@@ -390,6 +390,9 @@ class _PlayerPageState extends State<_PlayerSession>
                 )),
           ),
     );
+    if (isAndroidPlatform && _page.shortSeries && _page.pluginMedia == null) {
+      _preloader = DramaPreloader(_sources);
+    }
     if (_page.eps.isEmpty) {
       _error = PlaybackIssue.empty;
     } else {
@@ -461,10 +464,6 @@ class _PlayerPageState extends State<_PlayerSession>
   void didChangeDependencies() {
     super.didChangeDependencies();
     AudioFloatingRouteScope.configure(context, hidden: true);
-    // 画面撑满的缺省值取决于竖/横屏（`FillScreenDataManager.a()` 的
-    // `e.q()` 分支），因此要等 MediaQuery 可用之后才能读。
-    final portrait = MediaQuery.orientationOf(context) == Orientation.portrait;
-    unawaited(_loadPanelPreferences(portrait: portrait));
   }
 
   @override
@@ -472,6 +471,9 @@ class _PlayerPageState extends State<_PlayerSession>
     // [FORK: cloud-sync]
     _syncPromptWatcher?.dispose();
     DramaCalendarPage.unregisterPlayback(context);
+    PlayerPanelPreferences.defaultMuteListenable.removeListener(
+      _syncDefaultMute,
+    );
     WidgetsBinding.instance.removeObserver(this);
     PipService.instance.inPictureInPicture.removeListener(
       _onPictureInPictureChanged,
@@ -496,13 +498,13 @@ class _PlayerPageState extends State<_PlayerSession>
     _serviceRetryTimer?.cancel();
     _progressTimer?.cancel();
     _prefetchTimer?.cancel();
-    _autoCacheTimer?.cancel();
     _dropWarm();
     _danmakuProgressTimer?.cancel();
     _danmakuFlight?.cancel();
     _danmakuLoader.dispose();
     _danmaku.dispose();
     _seekHintTimer?.cancel();
+    _preloader?.dispose();
     _sources.dispose();
     _loadTrace?.finish('disposed');
     ++_loadGeneration;
@@ -584,6 +586,26 @@ class _PlayerPageState extends State<_PlayerSession>
     return _playbackActive(state);
   }
 
+  // 详情页下方保留的播放器也要跟随开关，否则返回原集时只更新了界面。
+  void _syncDefaultMute() {
+    final level = PlayerPanelPreferences.defaultMute
+        ? 0.0
+        : PlayerPanelPreferences.takeUnmuteLevel();
+    final player = _player;
+    if (player == null || !player.isCreated) return;
+    _muteUpdate = player.setVolume(level).catchError((
+      Object error,
+      StackTrace stack,
+    ) {
+      AppLog.w(
+        'player-volume',
+        'PlayerPage sync default mute failed',
+        error: error,
+        stack: stack,
+      );
+    });
+  }
+
   void _resumePendingAutoplay() {
     final generation = _loadGeneration;
     unawaited(
@@ -633,6 +655,28 @@ class _PlayerPageState extends State<_PlayerSession>
   void _updatePrefetch() {
     final generation = _loadGeneration;
     final player = _player;
+    final preloader = _preloader;
+    if (preloader != null) {
+      if (!_appActive) {
+        preloader.stop();
+      } else if (player != null && _canPrefetch(generation, player)) {
+        preloader.start(_preloadTarget);
+      } else if (player != null &&
+          !_paging &&
+          !_initVideo &&
+          (player.buffering || (!player.playing && player.playWhenReady))) {
+        preloader.buffering();
+      } else {
+        preloader.suspend(
+          preserveMedia:
+              _paging ||
+              _initVideo ||
+              player?.completed == true ||
+              (player?.playWhenReady == true && player?.buffering == false),
+        );
+      }
+      return;
+    }
     if (player == null || !_canPrefetch(generation, player)) {
       _prefetchTimer?.cancel();
       _prefetchTimer = null;
@@ -719,11 +763,10 @@ class _PlayerPageState extends State<_PlayerSession>
       _decoderRecovery = null;
     }
     // 这一集的调度还没到点就作废：换集/换流后的 2 秒不该再去排它。
-    _autoCacheTimer?.cancel();
-    _autoCacheTimer = null;
-    _autoCacheTimerIndex = null;
+    _finishAutoCachePlan();
     final old = _player;
     _player = null;
+    _muteUpdate = null;
     _activeIndex = null;
     _hasDisplayed = false;
     _pendingAutoplay = null;
@@ -820,10 +863,10 @@ class _PlayerPageState extends State<_PlayerSession>
     );
     _prefetchTimer?.cancel();
     _prefetchTimer = null;
-    _sources.retainOnly({
-      episode.itemId,
-      if (index + 1 < _page.eps.length) _page.eps[index + 1].itemId,
-    });
+    final window = _page.eps.skip(index).take(_preloader == null ? 2 : 4);
+    final retained = window.map((e) => e.itemId).toSet();
+    _sources.retainOnly(retained);
+    _preloader?.stop(keep: refresh || recovery != null ? const [] : retained);
     _progressTimer?.cancel();
     _watchTime.stop();
     unawaited(_persistProgress());
@@ -1034,6 +1077,7 @@ class _PlayerPageState extends State<_PlayerSession>
       _activeIndex = index;
     }
     if (adopted == null) {
+      player.preloadOwner = _preloader?.owner;
       await player.create(source.url, source.keyHex, startMs: startMs);
     } else if (startMs != null) {
       // 预热时还不知道续播点，按 0 建的；有续播点就在起播前跳过去。
@@ -1063,8 +1107,7 @@ class _PlayerPageState extends State<_PlayerSession>
     // 播放器都要重新套一遍。音量失败不能拖垮播放：官方音量只是表现层。
     try {
       await player.setVolume(
-        recovery?.volume ??
-            (_defaultMute ? 0 : PlayerPanelPreferences.sessionVolumeLevel),
+        recovery?.volume ?? PlayerPanelPreferences.playbackVolume,
       );
     } catch (_) {
       if (recovery != null) rethrow;
@@ -1156,6 +1199,7 @@ class _PlayerPageState extends State<_PlayerSession>
     }
     _prefetchTimer?.cancel();
     _prefetchTimer = null;
+    _preloader?.stop();
     final sample = _diagnostics.latestSample;
     final failureReport = PlayerFailureReport(
       version: AboutPage.versionText,
@@ -1226,6 +1270,7 @@ class _PlayerPageState extends State<_PlayerSession>
     final episode = _page.eps[_index];
     _decoderRetry = null;
     QualityMemory.remember(_page.bookId, variant.name);
+    _preloader?.stop();
     // 预热的下一集还是旧档位：作废，快播完时按新档位重新预热。
     _dropWarm();
     final switchedSource = source.withVariant(variant);
@@ -1402,6 +1447,12 @@ class _PlayerPageState extends State<_PlayerSession>
         (expectedGeneration != null && !_current(expectedGeneration))) {
       return Future<void>.value();
     }
+    logWindowsEpisodeSwitch(
+      fromIndex: _index,
+      toIndex: index,
+      automatic: expectedGeneration != null,
+      inline: false,
+    );
     setState(() {
       _index = index;
       // 切集：官方清时间线整池重灌（container/l.java:1496-1528）。
@@ -1424,6 +1475,8 @@ class _PlayerPageState extends State<_PlayerSession>
       listenable: Listenable.merge([
         PlayerLayoutPreferences.mode,
         PlayerLayoutPreferences.hasSavedMode,
+        PlayerPanelPreferences.defaultMuteListenable,
+        if (_page.shortSeries) PlayerPanelPreferences.videoFit,
       ]),
       builder: (context, _) => _chrome(PlayerLayoutPreferences.mode.value),
     );
@@ -1463,6 +1516,9 @@ class _PlayerPageState extends State<_PlayerSession>
                   (_player?.completed != true ||
                       _index + 1 < _page.eps.length))),
       shortSeries: _page.shortSeries,
+      landscapeEpisodePaging:
+          _page.shortSeries ||
+          (_page.pluginMedia != null && isVideoKind(_page.kind)),
       currentEpisodeVertical: _page.eps.isEmpty
           ? null
           : _page.eps[_index].vertical ??
@@ -1522,10 +1578,14 @@ class _PlayerPageState extends State<_PlayerSession>
             : null,
       ),
       panel: PlayerPanelChromeBinding(
-        fillScreen: _fillScreen,
-        onFillScreenChanged: _page.shortSeries ? _setFillScreen : null,
-        defaultMute: _defaultMute,
-        onDefaultMuteChanged: _page.shortSeries ? _setDefaultMute : null,
+        videoFit: _page.shortSeries
+            ? PlayerPanelPreferences.videoFit.value
+            : VideoFit.contain,
+        onVideoFitChanged: _page.shortSeries ? _setVideoFit : null,
+        defaultMute: PlayerPanelPreferences.defaultMute,
+        onDefaultMuteChanged: _page.shortSeries
+            ? PlayerPanelPreferences.setDefaultMute
+            : null,
         onPlaybackVolumeChanged: _setPlaybackVolume,
         // 听视频（官方 `jm3.d0.y()`）：暂停视频页播放，打开听书页；关闭时
         // 回传进度写回视频页续看。
@@ -1645,8 +1705,7 @@ class _PlayerPageState extends State<_PlayerSession>
     final texture = player?.textureId;
     final inPictureInPicture = PipService.instance.inPictureInPicture.value;
     _schedulePictureInPictureUpdate();
-    // 加载期不铺封面：封面是竖图，铺进 16:9 盒里会被裁成一条，也容易让人
-    // 以为盒子尺寸来自封面（实际是屏幕/解码尺寸）。这里只留黑底 + 加载圈。
+    // 竖屏短剧沿用滑动时的封面直到首帧就绪，不改变横屏视频的解码尺寸。
     final waiting =
         _initVideo ||
         texture == null ||
@@ -1736,6 +1795,15 @@ class _PlayerPageState extends State<_PlayerSession>
                     key: const ValueKey('player-texture'),
                     textureId: texture,
                   ),
+          ),
+        if (waiting &&
+            _page.shortSeries &&
+            _error == null &&
+            !inPictureInPicture &&
+            MediaQuery.orientationOf(context) == Orientation.portrait)
+          PlayerCover(
+            key: const ValueKey('player-cover'),
+            url: ApiClient.instance.absoluteUrl(_page.cover),
           ),
         if (!inPictureInPicture && _error != null)
           PlayerErrorFeedback(

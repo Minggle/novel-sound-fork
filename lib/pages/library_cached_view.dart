@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../widgets/app_refresh_indicator.dart';
 import '../models/media_item.dart';
+import '../services/audio_history.dart';
 import '../services/book_export_service.dart';
 import '../services/cached_library.dart';
 import '../services/chapter_cache_store.dart';
@@ -15,6 +16,8 @@ import '../services/library_store.dart';
 import '../services/reader_chapter_order.dart';
 import '../widgets/book_export_dialog.dart';
 import '../widgets/cache/download_task_card.dart';
+import '../widgets/expressive/expressive_motion.dart';
+import '../widgets/expressive/expressive_status.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/root_back_coordinator.dart';
 import '../widgets/settings/settings_widgets.dart';
@@ -68,11 +71,13 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
       !_deleting.contains(entry.key) && entry.firstCachedIndex >= 0;
 
   void _endSelection() {
+    if (_selecting) _backCoordinator?.resetExit();
     _selecting = false;
     _selected.clear();
   }
 
   void _toggleSelection(CachedContent entry) {
+    if (!_selecting) _backCoordinator?.resetExit();
     setState(() {
       _selecting = true;
       if (!_selected.add(entry.key)) _selected.remove(entry.key);
@@ -233,11 +238,11 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
     );
   }
 
-  void _retryTask(DownloadTaskItem task) {
+  void _retryTask(DownloadTaskItem task, {Chapter? chapter}) {
     unawaited(
       _runTaskAction(
         task,
-        () => _downloads.retry(task),
+        () => _downloads.retry(task, chapter: chapter),
         errorMessage: '重试失败，请检查网络后再试',
       ),
     );
@@ -268,12 +273,16 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
     final failed = tasks
         .where((t) => t.status == DownloadTaskStatus.failed)
         .length;
+    final incomplete = tasks
+        .where((t) => t.status == DownloadTaskStatus.incomplete)
+        .length;
     final completed = tasks
         .where((t) => t.status == DownloadTaskStatus.completed)
         .length;
     final parts = <String>[
       if (active > 0) '进行中 $active',
       if (paused > 0) '已暂停 $paused',
+      if (incomplete > 0) '待补下载 $incomplete',
       if (failed > 0) '失败 $failed',
       if (completed > 0) '已完成 $completed',
     ];
@@ -347,20 +356,78 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
     }
   }
 
+  Future<({CachedBook book, int index})?> _verifiedBookStart(
+    CachedContent entry,
+  ) async {
+    final snapshot = _snapshot;
+    if (_failed ||
+        _refreshing ||
+        _pending ||
+        snapshot == null ||
+        snapshot.failedKinds.isNotEmpty ||
+        !snapshot.entries.contains(entry)) {
+      return null;
+    }
+    final store = widget.library.novels;
+    final revision = store.changes.value;
+    final order = ReaderChapterOrder.instance;
+    final id = entry.item.id;
+    try {
+      await order.load();
+      final reversed = order.isReversed(id);
+      final start = await store.verifiedBookStart(
+        id,
+        expectedIds: entry.cachedIds,
+        reversed: reversed,
+      );
+      if (revision != store.changes.value || reversed != order.isReversed(id)) {
+        return null;
+      }
+      return start;
+    } catch (_) {
+      // A failed lookup must still get the full inventory's repair path.
+      return null;
+    }
+  }
+
   Future<void> _open(CachedContent previous) async {
-    if (_opening || _deleting.contains(previous.key)) return;
+    if (_opening || _clearing || _deleting.contains(previous.key)) return;
     if (!DramaFeaturePreferences.allowsKind(previous.item.kind)) {
       _message(DramaFeaturePreferences.hiddenReason);
       return;
     }
     _opening = true;
+    var refreshAfterOpen = true;
     try {
-      // Recheck on tap: another page or the OS may have removed the files.
-      final latest = await widget.library.load();
-      if (!mounted) return;
+      final library = widget.library;
+      if (previous.item.kind == 'book') {
+        final start = await _verifiedBookStart(previous);
+        if (!mounted || !identical(library, widget.library) || !_visible) {
+          return;
+        }
+        if (_clearing || _deleting.contains(previous.key)) return;
+        if (start != null && !_pending) {
+          await openCachedBook(
+            context,
+            book: start.book,
+            verifiedStartIndex: start.index,
+            cache: library.novels,
+            readerStore: widget.readerStore,
+          );
+          return;
+        }
+      }
+
+      // Other media and stale books still need full file reconciliation.
+      _pending = false;
+      final latest = await library.load();
+      if (!mounted || !identical(library, widget.library) || !_visible) return;
+      if (_clearing || _deleting.contains(previous.key)) return;
       setState(() => _snapshot = latest);
       final matches = latest.entries.where((e) => e.key == previous.key);
       if (matches.isEmpty) {
+        // The list is already current and there is no reader to return from.
+        refreshAfterOpen = false;
         _message('缓存已失效，请重新下载');
         return;
       }
@@ -406,22 +473,40 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
             cover: item.cover,
             chapters: entry.chapters,
           ),
-          cache: widget.library.novels,
+          cache: library.novels,
           readerStore: widget.readerStore,
           startAtFirstCachedChapter: true,
         );
         if (!opened) _message('缓存章节无法打开，请从目录选择已缓存章节');
       } else {
         var audioStartIndex = entry.firstCachedIndex;
+        var resumeAudio = false;
         if (item.kind == 'audio') {
           await ReaderChapterOrder.instance.load();
           if (!mounted) return;
-          final orderedIndex = ReaderChapterOrder.instance
-              .firstMatchingSourceIndex(
-                item.id,
-                entry.chapters,
-                (chapter) => entry.cachedIds.contains(chapter.itemId),
-              );
+          final saved = await AudioHistory(
+            widget.readerStore ?? LibraryStore.instance,
+          ).load(item.id).catchError((Object _) => null);
+          if (!mounted) return;
+          // An offline directory can be partial. Never infer a missing
+          // chapter from an index or reuse seconds from another narrator.
+          final chapterId = saved?['chapterId'] ?? saved?['episodeId'];
+          final available =
+              chapterId is String &&
+              chapterId.isNotEmpty &&
+              entry.cachedIds.contains(chapterId) &&
+              saved?['toneId'] == entry.toneId;
+          final previous = available
+              ? entry.chapters.indexWhere((c) => c.itemId == chapterId)
+              : -1;
+          resumeAudio = previous >= 0;
+          final orderedIndex = resumeAudio
+              ? previous
+              : ReaderChapterOrder.instance.firstMatchingSourceIndex(
+                  item.id,
+                  entry.chapters,
+                  (chapter) => entry.cachedIds.contains(chapter.itemId),
+                );
           if (orderedIndex >= 0) audioStartIndex = orderedIndex;
         }
         await Navigator.push<void>(
@@ -435,9 +520,11 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
                     chapters: entry.chapters,
                     startIndex: audioStartIndex,
                     initialToneId: entry.toneId,
-                    resumeSession: false,
+                    resumeSession: resumeAudio,
+                    resumePausedSession: resumeAudio,
                     historyStore: widget.readerStore,
                     downloadStore: widget.library.audio,
+                    offlineTextCache: widget.library.novels,
                     voicesLoader: () async => const [],
                     sourceLoaderToneId: entry.toneId,
                     sourceLoader: (id, {toneId}) async {
@@ -445,7 +532,9 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
                         id,
                         toneId: entry.toneId!,
                       );
-                      if (chapter == null) throw StateError('该章节未缓存');
+                      if (chapter == null || chapter.bookId != item.id) {
+                        throw StateError('该章节未缓存');
+                      }
                       final stat = await File(chapter.filePath).stat();
                       if (stat.type != FileSystemEntityType.file ||
                           stat.size != chapter.bytes) {
@@ -472,7 +561,7 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
       _message('无法打开缓存，请重试');
     } finally {
       _opening = false;
-      if (mounted) await _reload();
+      if (mounted && (refreshAfterOpen || _pending)) await _reload();
     }
   }
 
@@ -481,6 +570,9 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
     final palette = HomePalette.of(context);
     final snapshot = _snapshot;
     final tasks = _downloads.tasks;
+    final activeCount = useExpressiveControls(context, palette)
+        ? tasks.where((task) => task.isActive).length
+        : 0;
     final hasFinishedTasks = tasks.any((task) => task.isTerminal);
     final entries =
         snapshot?.entries
@@ -536,6 +628,13 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
                         color: palette.ink,
                       ),
                     ),
+                    if (activeCount > 0) ...[
+                      const SizedBox(width: 4),
+                      ExpressiveStatus(
+                        count: activeCount,
+                        description: '$activeCount 个进行中的任务',
+                      ),
+                    ],
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
@@ -568,6 +667,9 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
                   onResume: task.canResume ? () => _resumeTask(task) : null,
                   onCancel: task.canCancel ? () => _cancelTask(task) : null,
                   onRetry: task.canRetry ? () => _retryTask(task) : null,
+                  onRetryChapter: task.status == DownloadTaskStatus.incomplete
+                      ? (chapter) => _retryTask(task, chapter: chapter)
+                      : null,
                   onOpen: cachedEntry == null
                       ? null
                       : () => unawaited(_open(cachedEntry)),

@@ -31,6 +31,7 @@ class MainActivity : FlutterActivity() {
     private var previousPageKeys = emptySet<Int>()
     private var nextPageKeys = emptySet<Int>()
     private var volumeChannel: MethodChannel? = null
+    private var appearanceChannel: MethodChannel? = null
     private var hapticsChannel: MethodChannel? = null
     private var screenCaptureProtectionChannel: MethodChannel? = null
     private var coreRestartChannel: MethodChannel? = null
@@ -73,6 +74,7 @@ class MainActivity : FlutterActivity() {
         if (isAndroidTvDevice()) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
+        updates?.restoreState(savedInstanceState)
         registerDisplayRefreshRateListener()
         requestHighRefreshRate()
         ScreenCaptureProtection.applyPersisted(
@@ -159,6 +161,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        logNavigation("destroy")
         sleepShake.onCancel(null)
         displayListener?.let { listener ->
             try {
@@ -179,8 +182,23 @@ class MainActivity : FlutterActivity() {
             RendererCompatibility.configure(this, it)
         }
 
+    private var updateProgress: UpdateDownloadService.Bridge? = null
+    private var updates: AndroidUpdate? = null
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        updates?.saveState(outState)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        updates?.onActivityResult(requestCode)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        updates = AndroidUpdate(this, flutterEngine.dartExecutor.binaryMessenger)
+        updateProgress = UpdateDownloadService.Bridge(this, flutterEngine.dartExecutor.binaryMessenger)
 
         // Native ExoPlayer host for DRM short dramas (CENC streaming decrypt).
         flutterEngine.plugins.add(NativePlayerPlugin())
@@ -217,6 +235,17 @@ class MainActivity : FlutterActivity() {
         // issue #466:bytevc2 分集转码(内置补丁 ffmpeg)的执行桥。
         flutterEngine.plugins.add(Bytevc2TranscodePlugin())
         flutterEngine.plugins.add(LauncherIconPlugin())
+
+        appearanceChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "fqapp/appearance").also { channel ->
+                channel.setMethodCallHandler { call, result ->
+                    when {
+                        call.method != "systemAccent" -> result.notImplemented()
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> result.success(null)
+                        else -> result.success(getColor(android.R.color.system_accent1_500))
+                    }
+                }
+            }
 
         hapticsChannel =
             MethodChannel(
@@ -374,6 +403,12 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        updateProgress?.close()
+        updateProgress = null
+        updates?.close()
+        updates = null
+        appearanceChannel?.setMethodCallHandler(null)
+        appearanceChannel = null
         hapticsChannel?.setMethodCallHandler(null)
         hapticsChannel = null
         screenCaptureProtectionChannel?.setMethodCallHandler(null)
@@ -492,8 +527,13 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun logNavigation(event: String) {
+        android.util.Log.i("navigation", "$event finishing=$isFinishing changingConfig=$isChangingConfigurations")
+    }
+
     override fun onResume() {
         super.onResume()
+        logNavigation("resume")
         isResumed = true
         // Promotion permission can change while a chapter is still in flight.
         if (Build.VERSION.SDK_INT >= 36) AiRequestServiceRegistry.refreshNotification()
@@ -503,8 +543,15 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onPause() {
+        logNavigation("pause")
         isResumed = false
         super.onPause()
+    }
+
+    override fun onStop() {
+        logNavigation("stop")
+        updates?.onStop()
+        super.onStop()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent?): Boolean {

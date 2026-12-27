@@ -59,12 +59,15 @@ void main() {
     await tester.scrollUntilVisible(
       entry,
       240,
-      scrollable: find.descendant(
-        of: find.byKey(const ValueKey('categories')),
-        matching: find.byType(Scrollable),
+      // The collapsing layout places the categories sliver inside the
+      // viewport. The search field owns a separate horizontal scrollable.
+      scrollable: find.byWidgetPredicate(
+        (widget) =>
+            widget is Scrollable && widget.axisDirection == AxisDirection.down,
       ),
     );
-    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    await tester.tapAt(tester.getCenter(entry));
     await tester.pumpAndSettle();
   }
 
@@ -150,12 +153,28 @@ void main() {
           .widgetList<SettingsToggleRow>(find.byType(SettingsToggleRow))
           .singleWhere((row) => row.title == '开启应用时默认静音');
       expect(muteRow.value, isTrue);
+      expect(find.text('短剧预加载'), findsOneWidget);
+      expect(find.text('仅在 Wi-Fi 下预加载短剧'), findsOneWidget);
       expect(find.text('视频解码器'), findsOneWidget);
       expect(find.text('离开应用时自动进入小窗'), findsNothing);
       expect(find.text('切后台悬浮窗播放'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('短剧关闭时搜索预加载不会命中空分类', (tester) async {
+    final enabled = DramaFeaturePreferences.instance.enabled;
+    final previous = enabled.value;
+    addTearDown(() => enabled.value = previous);
+    enabled.value = false;
+    await mountSettings(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('settings-search')),
+      '预加载',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('未找到匹配的设置项'), findsOneWidget);
+  });
 
   testWidgets('墨水屏下短剧开关说明隐藏原因且无法改写偏好', (tester) async {
     addTearDown(() => einkModeNotifier.value = false);

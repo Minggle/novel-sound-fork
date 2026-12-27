@@ -19,6 +19,10 @@ extension _ReaderPageProgress on _ReaderPageState {
           pageMode: _effectivePageMode,
           style: _displayPreferences.style.update({
             'titleFontFamily': _titleFontFamily,
+            '_paragraphBubbleSize': ReaderContentConfig.global.number(
+              'paragraphCommentIcon.size',
+              16,
+            ),
             '_removeSameTitle': ReaderStyleStore.instance
                 .book(widget.bookId)
                 .flag('removeSameTitle', true),
@@ -220,6 +224,7 @@ extension _ReaderPageProgress on _ReaderPageState {
         }
       }
       _setState(() => _progressReady = true);
+      _startEpubVerification();
       if (_appActive && !_sessionActive) {
         _sessionActive = true;
         _readStart = DateTime.now();
@@ -739,11 +744,11 @@ extension _ReaderPageProgress on _ReaderPageState {
     final source = item?.source ?? (shuqiId != null ? shuqiSourceId : 'fanqie');
     final contentId = shuqiId ?? item?.id ?? widget.bookId;
     final isLastChapter = _chapters.isNotEmpty && index >= _chapters.length - 1;
+    // Native EPUB pagination includes publisher CSS and media, so its page
+    // index is meaningful only against the same WebView's page count.
+    final pageCount = _readerPageCount ?? 0;
     final onPagedLastPage =
-        (_paged || _nativeEpub) &&
-        _chapterLayout != null &&
-        _chapterLayout!.pages.isNotEmpty &&
-        _pageIndex >= _chapterLayout!.pages.length - 1;
+        (_paged || _nativeEpub) && pageCount > 0 && _pageIndex >= pageCount - 1;
     final completed = isLastChapter && (onPagedLastPage || progress >= 1.0);
     final layout = joined?.chapter.layout ?? _chapterLayout;
     final offset = joined != null
@@ -1122,25 +1127,15 @@ extension _ReaderPageProgress on _ReaderPageState {
       if (_nativeEpub) {
         if (!automatic) _takeOverListening();
         final position = _epubPosition;
-        final atStart =
-            position != null &&
-            (_paged ? position.pageIndex == 0 : position.scroll <= 2);
-        final atEnd =
-            position != null &&
-            (_paged
-                ? position.pageIndex >= position.pageCount - 1
-                : position.scroll >= position.maxScroll - 2);
-        if (direction < 0 && atStart) {
-          await _prev(startAtEnd: true, fromGesture: !automatic);
-          return;
-        }
-        if (direction > 0 && atEnd) {
-          await _next(fromGesture: !automatic);
-          return;
-        }
-        await (direction < 0
-            ? _epubController.previousPage()
-            : _epubController.nextPage());
+        await _epubController.turnPage(
+          direction,
+          position: position,
+          paged: _paged,
+          automatic: automatic,
+          onBoundary: () => direction < 0
+              ? _prev(startAtEnd: true, fromGesture: !automatic)
+              : _next(fromGesture: !automatic),
+        );
         if (fullScrollTurn &&
             mounted &&
             _epubPosition?.scroll != position?.scroll) {

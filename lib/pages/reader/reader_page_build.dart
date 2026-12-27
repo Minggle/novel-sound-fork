@@ -437,18 +437,6 @@ extension _ReaderPageBuild on _ReaderPageState {
                           fit: StackFit.expand,
                           children: [
                             Listener(
-                              onPointerDown: (event) {
-                                if (event.kind != PointerDeviceKind.mouse) {
-                                  return;
-                                }
-                                if (event.buttons == kBackMouseButton ||
-                                    event.buttons == kForwardMouseButton) {
-                                  _travelDesktopHistory(
-                                    forward:
-                                        event.buttons == kForwardMouseButton,
-                                  );
-                                }
-                              },
                               onPointerSignal: _desktopScroll,
                               child: _buildReaderSurface(context),
                             ),
@@ -588,7 +576,18 @@ extension _ReaderPageBuild on _ReaderPageState {
       onExit: (_) => _desktopPointer = null,
       // A pressed mouse sends move/up events instead of hover events.
       child: Listener(
-        onPointerDown: trackPointer,
+        onPointerDown: (event) {
+          trackPointer(event);
+          if (event.kind != PointerDeviceKind.mouse) return;
+          final forward = event.buttons == kForwardMouseButton;
+          if (!forward && event.buttons != kBackMouseButton) return;
+          // 目录、评论与正文共享阅读位置历史。切章或恢复位置未完成时，
+          // 本次后退也由阅读器接住，防止外层误关整页。
+          final handled = _travelDesktopHistory(forward: forward);
+          if (!forward && (handled || _desktopNavigationBusy)) {
+            DesktopShellScope.markMouseBackHandled(context, event.pointer);
+          }
+        },
         onPointerMove: trackPointer,
         onPointerUp: trackPointer,
         child: desktop,
@@ -1653,10 +1652,7 @@ extension _ReaderPageBuild on _ReaderPageState {
                   order: 1,
                   onPressed: () => Navigator.pop(menu, 'refresh-chapter'),
                 ),
-              if (!_loading &&
-                  _error == null &&
-                  _ideas.total > 0 &&
-                  _chapterEndParagraph() != null)
+              if (!_loading && _error == null && _ideas.canOpenChapterComments)
                 GlassMenuItem(
                   key: ValueKey('${keyPrefix}reader-toolbar-chapter-comments'),
                   icon: CupertinoIcons.chat_bubble,
@@ -1804,6 +1800,16 @@ extension _ReaderPageBuild on _ReaderPageState {
                       preset: preset,
                       chapterIndex: _logicalIndex,
                       chapterCount: _logicalCount,
+                      chapterPreview:
+                          _showSeekPreview(preset) && _logicalCount > 0
+                          ? (index) => _seekPreview(
+                              preset,
+                              index,
+                              _logicalCount,
+                              chapters: true,
+                              logical: true,
+                            )
+                          : null,
                       chapterTitleAt: (index) => _currentEpubEntry != null
                           ? _epubOutline!
                                 .readable[index.clamp(0, _logicalCount - 1)]

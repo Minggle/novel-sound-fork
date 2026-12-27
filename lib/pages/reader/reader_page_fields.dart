@@ -107,7 +107,9 @@ mixin _ReaderPageFields on State<ReaderPage> {
   ReaderMenuSettings _menuSettings = const ReaderMenuSettings();
   bool _narrationParagraphJumping = false;
   bool _isEpub = false;
+  bool _useSavedEpubText = false;
   ReaderEpubDocument? _epubDocument;
+  bool _epubVerificationStarted = false;
   ReaderConfigValues _epubFeatures = const ReaderConfigValues();
   final _epubController = ReaderEpubController();
   ReaderEpubPosition? _epubPosition;
@@ -261,7 +263,12 @@ mixin _ReaderPageFields on State<ReaderPage> {
   // Keep its native window session until hidden/paused/detached, not focus loss.
   bool _deviceActive = true;
   bool _routeCurrent = false;
-  ({bool enabled, bool showStatusBar, bool showNavigationBar})?
+  ({
+    bool enabled,
+    bool showStatusBar,
+    bool showNavigationBar,
+    bool avoidCutout,
+  })?
   _lastSystemBarsRequest;
   bool _changingChapter = false;
   Completer<void>? _chapterNavigationCompletion;
@@ -492,4 +499,8 @@ class _PreparedLayoutJob {
   final Set<int> underlines;
   final Map<int, int> paragraphUnderlineColors;
   final ReaderChapterLayoutBuilder builder;
+
+  // Owned by this job only. A replacement job (including a rotation) starts
+  // with no preview and cannot receive the previous job's page.
+  ValueNotifier<ReaderTextPage?>? preview;
 }

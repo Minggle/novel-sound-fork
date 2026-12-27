@@ -651,6 +651,21 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       final loaded = await _chapterText(chapter);
       await _preferencesFuture;
       if (!mounted || generation != _loadGeneration) return;
+      final document = _epubDocument;
+      if (document != null) {
+        try {
+          await document.verifyChapter(chapter.itemId);
+        } on Exception catch (error) {
+          if (!mounted || generation != _loadGeneration) return;
+          if (identical(document, _epubDocument)) {
+            // The new chapter has no layout yet. Keep its restored position
+            // instead of translating offsets from the previous chapter.
+            _releaseEpubDocument();
+            _showEpubFallback(error);
+          }
+        }
+        if (!mounted || generation != _loadGeneration) return;
+      }
       Map<String, dynamic>? saved;
       try {
         saved =
@@ -672,7 +687,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
           _chapterCache[chapter.itemId] ??
           loaded.text;
       final content = _parsedChapterBody(chapter, text);
-      if (!_nativeEpub && content.withoutLeadingTitle(chapter.title).isEmpty) {
+      if (_missingChapterBody(chapter, content)) {
         throw const EmptyChapterException();
       }
       final replacement = await _replaceContent(content, chapter.title);
@@ -899,6 +914,18 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     return _chapterText(chapter, readDiskCache: false);
   }
 
+  bool _missingChapterBody(Chapter chapter, ChapterContent content) {
+    final document = _epubDocument;
+    // EPUB preparation has already checked the original DOM. A title page
+    // can contain just a heading, and SVG need not have a plain-text block.
+    if (document != null &&
+        !document.placeholders.contains(chapter.itemId) &&
+        (_nativeEpub || !content.isEmpty)) {
+      return false;
+    }
+    return content.withoutLeadingTitle(chapter.title).isEmpty;
+  }
+
   Future<String> _fetchChapter(
     Chapter chapter, {
     bool forDownload = false,
@@ -947,7 +974,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
           ? ChapterContent.fromCacheText(text)
           : ChapterContent.fromPlainText(text, illustrationsChecked: true);
     }
-    if (content.withoutLeadingTitle(chapter.title).isEmpty) {
+    if (_missingChapterBody(chapter, content)) {
       throw const EmptyChapterException();
     }
     return content.toCacheText();
@@ -1175,9 +1202,13 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     _chapterCache.remove(id);
     _chapterCache[id] = text;
     while (_chapterCache.length > 5) {
-      _chapterCache.remove(
-        _chapterCache.keys.firstWhere((id) => id != _chapter.itemId),
+      final oldest = _chapterCache.keys.firstWhere(
+        (id) => id != _chapter.itemId,
       );
+      _chapterCache.remove(oldest);
+      if (widget.textIdeasLoader != null) {
+        _ideasCache.remove('${widget.bookId}\u0000$oldest');
+      }
     }
   }
 
@@ -1208,6 +1239,10 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       ifAbsent: () => 1,
     );
     _rememberChapter(chapter.itemId, text);
+    final reloadIdeas = widget.textIdeasLoader != null;
+    if (reloadIdeas) {
+      _ideasCache.remove('${widget.bookId}\u0000${chapter.itemId}');
+    }
     // The same chapter may have been left and reopened while this one
     // deduplicated refresh was pending. Its identity still makes it current.
     if (_loading || chapter.itemId != _chapter.itemId || text == _content) {
@@ -1251,6 +1286,11 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       }
       _content = text;
       _chapterContent = content;
+      if (reloadIdeas) {
+        _ideas = ChapterIdeas.empty;
+        _desktopComments = null;
+        ++_ideasRevision;
+      }
       _applyChapterReplacement(replacement);
       _selection = null;
       // Keep the last committed page visible until the refreshed layout is
@@ -1260,6 +1300,7 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       _needsRestore = true;
       _progressReady = false;
     });
+    if (reloadIdeas) unawaited(_loadIdeas(chapter, loadGeneration));
   }
 
   ChapterCacheWriteToken? _chapterCacheWriteToken() {
@@ -1428,8 +1469,8 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     // Joined scrolling loads adjacent ideas itself; do not fetch twice.
     if (_joined) return;
     if (!_paragraphCommentsEnabled) return;
-    if (widget.localOnly) return;
-    final loader = widget.ideasLoader;
+    final loader = _ideasLoaderFor(chapter);
+    if (widget.localOnly && loader == null) return;
     if (loader == null && !_usesCore) return;
     if (loader == null && widget.chapterCache != null) return;
     try {
@@ -1575,7 +1616,13 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
     inlineImages: _readerSceneImages(chapter.itemId),
     inlineImageHeight: _readerSceneHeight,
     illustrationScope: _illustrationScopeFor(chapter),
+    ordinalParagraphIdeas: widget.ordinalParagraphIdeas,
     paragraphBubbles: bubblesVisible ? ideas.bubbleCounts : const {},
+    // Picture discussions are positional. An edited chapter can reorder them.
+    allowImageBubbles:
+        chapter.version.isEmpty ||
+        ideas.itemVersion.isEmpty ||
+        chapter.version == ideas.itemVersion,
     paragraphBubbleVariants: bubblesVisible ? ideas.bubbleVariants : const {},
     underlinedParagraphs: underlines,
     paragraphUnderlineColors: {
@@ -1600,7 +1647,10 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       job.spec == spec &&
       job.bubblesVisible == bubblesVisible &&
       job.contentText == _content &&
-      job.replacementSignature == _replacementSignature(_replacement) &&
+      // A slice usually retains the original immutable chapter content.
+      // Only a replacement swap needs the full source/display comparison.
+      (identical(job.replacement, _replacement) ||
+          job.replacementSignature == _replacementSignature(_replacement)) &&
       _sameChapterIdeas(job.ideas, ideas) &&
       setEquals(job.underlines, _underlines) &&
       mapEquals(job.paragraphUnderlineColors, _paragraphUnderlineColors);
@@ -1721,6 +1771,10 @@ extension _ReaderPageChapterLoading on _ReaderPageState {
       job.builder.step(maxElements: 6);
     }
     if (!job.builder.isDone) {
+      final preview = job.preview;
+      if (preview != null && preview.value == null) {
+        preview.value = job.builder.completedFirstPage;
+      }
       _scheduleForegroundLayoutPump();
       return;
     }

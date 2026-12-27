@@ -788,6 +788,10 @@ void main() {
       await pumpReaderAndSettle(tester);
       expect(find.byKey(const Key('library-menu-switchList')), findsNothing);
       expect(find.byKey(const Key('library-menu-importBook')), findsOneWidget);
+      expect(
+        find.byKey(const Key('library-menu-updateFanqie')),
+        findsOneWidget,
+      );
       expect(find.byKey(const Key('library-menu-cachedBooks')), findsOneWidget);
       await tester.tapAt(const Offset(10, 10));
       await pumpReaderAndSettle(tester);
@@ -827,25 +831,6 @@ void main() {
 
       expect(find.byType(LoadedContentSequence), findsOneWidget);
       expect(find.byType(LoadedContentItem), findsNWidgets(2));
-      expect(tester.takeException(), isNull);
-    });
-
-    testWidgets('视图弹层切换版式并持久化', (tester) async {
-      setSingleChapterPrefs({});
-      ShelfViewStore.instance.resetForTest();
-      await tester.runAsync(() async {
-        await ShelfStore.instance.add(_item('shelf-book'));
-      });
-      await pumpReaderWidget(tester, _app());
-      await pumpReaderAndSettle(tester);
-      expect(find.byKey(const Key('shelf-view-shelf')), findsOneWidget);
-
-      await _chooseMode(tester, 'list');
-      expect(find.byKey(const Key('shelf-view-list')), findsOneWidget);
-      expect(
-        (await SharedPreferences.getInstance()).getString('shelfLayout'),
-        'list',
-      );
       expect(tester.takeException(), isNull);
     });
 
@@ -1052,6 +1037,41 @@ void main() {
   });
 
   group('离线缓存扫描状态', () {
+    testWidgets('高刷切页超过 30 帧，动画完成后才扫描一次', (tester) async {
+      final slide = AnimationController(
+        vsync: tester,
+        duration: const Duration(milliseconds: 260),
+      );
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        slide.dispose();
+      });
+      var scans = 0;
+      slide.forward();
+      await pumpReaderWidget(
+        tester,
+        MaterialApp(
+          home: LibraryPage(
+            shellTransition: slide.view,
+            cacheStore: _ScanCache(() async {
+              scans++;
+              return const [];
+            }),
+          ),
+        ),
+      );
+      for (var i = 0; i < 31; i++) {
+        await tester.pump(const Duration(milliseconds: 8));
+      }
+      expect(slide.isAnimating, isTrue);
+      expect(scans, 0);
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(slide.isCompleted, isTrue);
+      expect(scans, 1);
+      await pumpReaderAndSettle(tester);
+      expect(scans, 1);
+    });
+
     testWidgets('5000 本书架按需构建，干净返回复用投影/滚动/封面且真实变化失效', (tester) async {
       await tester.binding.setSurfaceSize(const Size(400, 800));
       addTearDown(() async {
@@ -2146,6 +2166,12 @@ class _ScanCache extends ChapterCacheStore {
 
   @override
   Future<CachedBook?> savedCatalogue(String bookId) async => null;
+
+  @override
+  Future<({int total, int? sourceIndex})> shelfCatalogueInfo(
+    String bookId,
+    String? chapterId,
+  ) async => (total: 0, sourceIndex: null);
 }
 
 class _DelayedOpenCache extends MemoryChapterCache {
