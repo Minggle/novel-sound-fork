@@ -18,6 +18,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterShellArgs
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMethodCodec
 
 class MainActivity : FlutterActivity() {
     private val sleepShake by lazy { SleepShake(applicationContext) }
@@ -348,6 +349,8 @@ class MainActivity : FlutterActivity() {
             MethodChannel(
                 flutterEngine.dartExecutor.binaryMessenger,
                 "fqapp/renderer",
+                StandardMethodCodec.INSTANCE,
+                flutterEngine.dartExecutor.binaryMessenger.makeBackgroundTaskQueue(),
             ).also { channel ->
                 channel.setMethodCallHandler { call, result ->
                     when (call.method) {
@@ -355,6 +358,19 @@ class MainActivity : FlutterActivity() {
                             result.success((getSystemService(ACTIVITY_SERVICE) as? android.app.ActivityManager)?.isLowRamDevice == true)
                         "hasHardwareGles2" ->
                             result.success(RendererCompatibility.hasHardwareGles2(this))
+
+                        "getRendererCompatibility" ->
+                            result.success(RendererCompatibility.compatibility(applicationContext))
+
+                        "setRendererCompatibility" -> {
+                            val enabled = call.arguments as? Boolean
+                            if (enabled == null) {
+                                result.error("BAD_ARGUMENT", "Expected a boolean", null)
+                            } else {
+                                result.success(RendererCompatibility.setCompatibility(applicationContext, enabled))
+                            }
+                        }
+
                         else -> result.notImplemented()
                     }
                 }
