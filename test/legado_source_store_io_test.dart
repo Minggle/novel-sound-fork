@@ -12,8 +12,34 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:fqapp/models/legado_book_source.dart';
 import 'package:fqapp/pages/legado_source_manager_page.dart';
+import 'package:fqapp/services/app_theme.dart';
+import 'package:fqapp/services/app_theme_style.dart';
 import 'package:fqapp/services/legado_source_io.dart';
 import 'package:fqapp/services/legado_source_store.dart';
+
+img.Image _renderCode(QrCode qrCode) {
+  final qrImage = QrImage(qrCode);
+  const scale = 6;
+  const margin = 4;
+  final dim = (qrImage.moduleCount + margin * 2) * scale;
+  final raster = img.Image(width: dim, height: dim);
+  img.fill(raster, color: img.ColorRgb8(255, 255, 255));
+  for (var y = 0; y < qrImage.moduleCount; y++) {
+    for (var x = 0; x < qrImage.moduleCount; x++) {
+      if (qrImage.isDark(y, x)) {
+        img.fillRect(
+          raster,
+          x1: (x + margin) * scale,
+          y1: (y + margin) * scale,
+          x2: (x + margin + 1) * scale - 1,
+          y2: (y + margin + 1) * scale - 1,
+          color: img.ColorRgb8(0, 0, 0),
+        );
+      }
+    }
+  }
+  return raster;
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -150,33 +176,45 @@ void main() {
         data: qrPayload,
         errorCorrectLevel: QrErrorCorrectLevel.L,
       );
-      final qrImage = QrImage(qrCode);
-      const scale = 6;
-      const margin = 4;
-      final dim = (qrImage.moduleCount + margin * 2) * scale;
-      final raster = img.Image(width: dim, height: dim);
-      img.fill(raster, color: img.ColorRgb8(255, 255, 255));
-      for (var y = 0; y < qrImage.moduleCount; y++) {
-        for (var x = 0; x < qrImage.moduleCount; x++) {
-          if (qrImage.isDark(y, x)) {
-            img.fillRect(
-              raster,
-              x1: (x + margin) * scale,
-              y1: (y + margin) * scale,
-              x2: (x + margin + 1) * scale - 1,
-              y2: (y + margin + 1) * scale - 1,
-              color: img.ColorRgb8(0, 0, 0),
-            );
-          }
-        }
-      }
+      final raster = _renderCode(qrCode);
       final pngBytes = Uint8List.fromList(img.encodePng(raster));
       final decodedText = LegadoSourceIo.decodeQrImageBytes(pngBytes);
+      expect(decodedText, qrPayload);
+      final mono = raster.convert(format: img.Format.uint1, numChannels: 1);
+      final monoBytes = img.encodePng(mono);
+      expect(monoBytes[24], 1, reason: 'PNG must have a one-bit channel');
+      expect(LegadoSourceIo.decodeQrImageBytes(monoBytes), qrPayload);
       final fromQr = LegadoBookSource.parseJsonText(decodedText);
       expect(fromQr, hasLength(1));
       expect(fromQr.first.bookSourceUrl, 'https://dead-source.test');
     },
   );
+
+  test('中文书源二维码保留穿插的字母与数字编码段', () {
+    final code = QrCode(5, QrErrorCorrectLevel.L)
+      ..addAlphaNumeric('HTTPS://')
+      ..addData('example.test/青山/')
+      ..addNumeric('20261229184691023456789')
+      ..addData('/书库');
+    expect(
+      LegadoSourceIo.decodeQrImageBytes(img.encodePng(_renderCode(code))),
+      'HTTPS://example.test/青山/20261229184691023456789/书库',
+    );
+  });
+
+  test('无二维码的图片返回可读提示', () {
+    final blank = img.Image(width: 100, height: 100);
+    expect(
+      () => LegadoSourceIo.decodeQrImageBytes(img.encodePng(blank)),
+      throwsA(
+        isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          contains('未能识别二维码'),
+        ),
+      ),
+    );
+  });
 
   test(
     'LegadoSourceStore isolates cookies, login headers, and variables per source',
@@ -213,22 +251,84 @@ void main() {
   );
 
   testWidgets(
+    'M3 source filters distinguish no matches and restore both query and group',
+    (t) async {
+      t.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(320, 800);
+      addTearDown(t.view.reset);
+      final store = LegadoSourceStore.instance;
+      await store.upsertAll(LegadoBookSource.parseJsonText(sampleJsonArray));
+      await t.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.createTheme(
+            Brightness.dark,
+            style: AppThemeStyle.expressive,
+          ),
+          home: const LegadoSourceManagerPage(),
+        ),
+      );
+      await t.pumpAndSettle();
+      await t.drag(find.byType(ListView).first, const Offset(-1500, 0));
+      await t.pumpAndSettle();
+      await t.tap(find.text('精选'));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('搜索书源'));
+      await t.pumpAndSettle();
+      await t.enterText(find.byType(TextField), '不存在');
+      await t.pumpAndSettle();
+      expect(find.text('没有符合筛选条件的书源'), findsOneWidget);
+      await t.tap(find.text('重置筛选'));
+      await t.pumpAndSettle();
+      expect(find.text('全部').hitTestable(), findsOneWidget);
+      expect(find.text('社区测试源A'), findsOneWidget);
+      expect(find.text('失效测试源B'), findsOneWidget);
+      expect(
+        t.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      t.platformDispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(highContrast: true);
+      await t.pumpAndSettle();
+      expect(
+        t.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '全部')).selected,
+        isTrue,
+      );
+      expect(t.takeException(), isNull);
+    },
+  );
+  testWidgets(
     'LegadoSourceManagerPage batch-validates and disables failed sources',
     (tester) async {
       final store = LegadoSourceStore.instance;
-      await store.upsertAll(LegadoBookSource.parseJsonText(sampleJsonArray));
+      const slow = LegadoBookSource(
+        bookSourceName: '暂时超时源C',
+        bookSourceUrl: 'https://slow.test',
+        bookSourceGroup: '精选',
+      );
+      await store.upsertAll([
+        ...LegadoBookSource.parseJsonText(sampleJsonArray),
+        slow,
+      ]);
 
       await tester.pumpWidget(
         MaterialApp(
           home: LegadoSourceManagerPage(
             validator: (src) async {
               final ok = src.bookSourceUrl == 'https://example-a.test';
+              final timeout = src.sourceId == slow.sourceId;
               return LegadoSourceCheckResult(
                 sourceUrl: src.bookSourceUrl,
                 ok: ok,
+                issue: timeout ? LegadoCheckIssue.network : null,
                 elapsedMs: ok ? 120 : 8000,
                 stage: '搜索校验',
-                message: ok ? '正常' : '连接超时',
+                message: ok
+                    ? '正常'
+                    : timeout
+                    ? '连接超时'
+                    : '搜索规则错误',
               );
             },
           ),
@@ -242,8 +342,9 @@ void main() {
       await tester.tap(find.byTooltip('批量校验失效源'));
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('可用 1 个，失效 1 个'), findsOneWidget);
-      expect(find.textContaining('校验失败（搜索校验）：连接超时'), findsOneWidget);
+      expect(find.textContaining('可用 1 个，网络或站点异常 1 个，失效 1 个'), findsOneWidget);
+      expect(find.textContaining('网络或站点异常（搜索校验）：连接超时'), findsOneWidget);
+      expect(find.textContaining('校验失败（搜索校验）：搜索规则错误'), findsOneWidget);
 
       await tester.tap(find.text('禁用失效源'));
       await tester.pumpAndSettle();
@@ -254,6 +355,22 @@ void main() {
         contains('失效'),
       );
       expect(store.findByUrl('https://example-a.test')?.enabled, isTrue);
+      expect(store.findByUrl(slow.sourceId)?.enabled, isTrue);
+      expect(store.findByUrl(slow.sourceId)?.groups, slow.groups);
     },
   );
+
+  test('重启后只保留原有分组与耗时，不把历史标记作为批量禁用凭据', () async {
+    final store = LegadoSourceStore.instance;
+    final source = LegadoBookSource.parseJsonText(
+      sampleJsonArray,
+    ).first.copyWith(bookSourceGroup: '精选,搜索失效,失效', respondTime: 180000);
+    await store.upsertAll([source]);
+    store.resetForTest();
+    await store.init();
+    expect(store.checkResultOf(source.sourceId), isNull);
+    expect(await store.disableFailedSources(), 0);
+    expect(store.enabledSources.single.groups, source.groups);
+    expect(store.enabledSources.single.respondTime, 180000);
+  });
 }

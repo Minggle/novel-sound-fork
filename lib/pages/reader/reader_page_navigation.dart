@@ -744,6 +744,46 @@ extension _ReaderPageNavigation on _ReaderPageState {
     }
   }
 
+  Future<void> _openBookCache() async {
+    final action = widget.onCacheBook;
+    if (action == null) return _showCache();
+    if (_chapters.isEmpty) return;
+    _pauseAutoTurn();
+    final index = _joined ? _joinedKey.currentState?.position?.index : null;
+    await action(context, _chapters[index ?? _index]);
+  }
+
+  Future<void> _switchBookSource() async {
+    if (widget.onSwitchBookSource == null || _chapters.isEmpty) return;
+    _pauseAutoTurn();
+    await _persistProgress();
+    if (!mounted || ModalRoute.isCurrentOf(context) != true) return;
+    final joined = _joined ? _joinedKey.currentState?.position : null;
+    final chapter = _chapters[joined?.index ?? _index];
+    final layout = joined?.chapter.layout ?? _chapterLayout;
+    ReaderSourceAnchor? anchor;
+    if (_progressReady && !_loading && _error == null && layout != null) {
+      final offset = layout.sourceOffsetForDisplay(
+        joined == null ? _textOffset : layout.textOffsetAtScroll(joined.scroll),
+      );
+      final bodyStart = chapter.title.isEmpty ? 0 : chapter.title.length + 1;
+      if (offset >= bodyStart) {
+        anchor = (
+          before: layout.sourceTextInRange(
+            math.max(bodyStart, offset - 48),
+            offset,
+          ),
+          after: layout.sourceTextInRange(offset, offset + 48),
+          removeSameTitle: layout.spec.preferences.style.flag(
+            '_removeSameTitle',
+            true,
+          ),
+        );
+      }
+    }
+    await widget.onSwitchBookSource!(context, chapter, anchor);
+  }
+
   Future<void> _showClassicMore() async {
     if (_moreChapterReady != null) return;
     _pauseAutoTurn();
@@ -794,6 +834,7 @@ extension _ReaderPageNavigation on _ReaderPageState {
                     canFind: chapterReady,
                     canDetails: _canOpenReaderDetails,
                     canRefreshChapter: _canRefreshCurrentOnlineChapter,
+                    canSwitchSource: widget.onSwitchBookSource != null,
                     refreshingChapter: _refreshingCurrentChapter,
                   ),
                 ),
@@ -838,6 +879,8 @@ extension _ReaderPageNavigation on _ReaderPageState {
         await _showFind();
       case 'refresh-chapter':
         await _refreshCurrentOnlineChapter();
+      case 'switch-source':
+        await _switchBookSource();
     }
   }
 

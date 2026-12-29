@@ -46,6 +46,7 @@ import 'pages/audio_page.dart';
 import 'pages/cached_library_page.dart';
 import 'pages/drama_page.dart';
 import 'pages/library_page.dart';
+import 'pages/legado_import_link.dart';
 import 'pages/mine_page.dart';
 import 'pages/plugin_source_pages.dart';
 import 'pages/theme_page.dart';
@@ -102,7 +103,10 @@ import 'services/home_feed_cache.dart';
 import 'services/haptic_preferences.dart';
 import 'services/library_store.dart';
 import 'services/last_read_launcher.dart';
+import 'services/legado_cache_foreground.dart';
+import 'services/legado_cache_queue.dart';
 import 'services/legado_source_store.dart';
+import 'services/legado_switch_journal.dart';
 import 'services/legacy_ui_notice.dart';
 import 'services/plugin_manager.dart';
 import 'services/rank_cache.dart';
@@ -401,6 +405,11 @@ Future<void> _loadLocalData() async {
     optional(() async => TvModeService.instance.initialize(await spFuture)),
     themeStyleFuture,
   ]);
+  // Resolve any interrupted edition swap before sync, cache restoration
+  // or the first reader can observe both versions.
+  await optional(LegadoSwitchJournal.recover);
+  LegadoCacheForeground.instance.install();
+  await optional(LegadoCacheQueue.instance.restore);
   unawaited(optional(AudioPreferences.instance.load));
   // Until the saved profile loads, retain history so a startup write cannot
   // turn old cloud records into deletions.
@@ -558,6 +567,10 @@ class _FqAppState extends State<FqApp> {
       ? DesktopPlatform.navigatorKey
       : GlobalKey<NavigatorState>();
   final _localDataReady = Completer<void>();
+  late final _sourceLinks = LegadoImportLinks(
+    _navigatorKey,
+    _localDataReady.future,
+  );
   bool _lastMaterialEink = einkModeNotifier.value;
   Color? _lastExpressiveSeed;
 
@@ -565,6 +578,7 @@ class _FqAppState extends State<FqApp> {
   void initState() {
     super.initState();
     AiRequestForeground.onOpen = _aiTaskRoutes.open;
+    _sourceLinks.attach();
     _appearanceLifecycle = AppLifecycleListener(onResume: _refreshAccent);
   }
 
@@ -590,6 +604,7 @@ class _FqAppState extends State<FqApp> {
 
   @override
   void dispose() {
+    _sourceLinks.dispose();
     if (AiRequestForeground.onOpen == _aiTaskRoutes.open) {
       AiRequestForeground.onOpen = null;
     }
@@ -784,21 +799,23 @@ class _FqAppState extends State<FqApp> {
                         AppLocalizations.delegate,
                         ...GlobalMaterialLocalizations.delegates,
                       ],
-                      home: AndroidBackGuard(
-                        controller: _androidBack,
-                        child: AppBootstrap(
-                          backendStarter:
-                              widget.backendStarter ??
-                              BackendService.instance.start,
-                          initializer: _initializeData,
-                          child: RootShell(
-                            backendStarter: widget.backendStarter,
-                            takeReturnedInstall: Platform.isAndroid
-                                ? AndroidUpdatePlatform.takeReturnedInstall
-                                : null,
-                          ),
-                        ),
-                      ),
+                      // A cold-start source link still opens the normal shell.
+                      // The observer offers the preview after the stores open.
+                      onGenerateInitialRoutes:
+                          LegadoImportLinks.handles(
+                            WidgetsBinding
+                                .instance
+                                .platformDispatcher
+                                .defaultRouteName,
+                          )
+                          ? (_) => [
+                              MaterialPageRoute<void>(
+                                settings: const RouteSettings(name: '/'),
+                                builder: _buildHome,
+                              ),
+                            ]
+                          : null,
+                      routes: {'/': _buildHome},
                     );
                   },
                 );
@@ -809,6 +826,20 @@ class _FqAppState extends State<FqApp> {
       },
     );
   }
+
+  Widget _buildHome(BuildContext context) => AndroidBackGuard(
+    controller: _androidBack,
+    child: AppBootstrap(
+      backendStarter: widget.backendStarter ?? BackendService.instance.start,
+      initializer: _initializeData,
+      child: RootShell(
+        backendStarter: widget.backendStarter,
+        takeReturnedInstall: Platform.isAndroid
+            ? AndroidUpdatePlatform.takeReturnedInstall
+            : null,
+      ),
+    ),
+  );
 
   ThemeData _theme(
     Brightness brightness, {

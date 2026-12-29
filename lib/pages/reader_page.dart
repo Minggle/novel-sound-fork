@@ -54,6 +54,7 @@ import '../widgets/reader/reader_listen_button.dart';
 import '../widgets/reader/txt_toc_resplit_sheet.dart';
 import 'player_page.dart';
 import '../services/api_client.dart';
+import '../services/aggregated_novel_search.dart' show novelSourceError;
 import '../services/user_facing_error.dart';
 import '../services/app_theme.dart';
 import '../services/app_locale_service.dart';
@@ -70,6 +71,7 @@ import '../services/ai_reading/ai_coordinator.dart';
 import '../services/ai_reading/ai_feedback.dart';
 import '../services/ai_reading/ai_models.dart';
 import '../services/chapter_text_formatter.dart';
+import '../services/book_replacement_context.dart';
 import '../services/text_replacement_engine.dart';
 import '../services/text_replacement_store.dart';
 import '../services/imported_book_store.dart';
@@ -97,6 +99,7 @@ import '../services/reader_full_search.dart';
 import '../services/reader_search_options.dart';
 import '../services/book_resume.dart';
 import '../services/reader_history.dart';
+import '../services/reader_source_anchor.dart';
 import '../services/reader_chapter_order.dart';
 import '../services/audio_preferences.dart';
 import '../services/drama_feature_preferences.dart';
@@ -264,6 +267,15 @@ class ReaderPage extends StatefulWidget {
   final bool localOnly;
   final ChapterTextLoader? chapterLoader;
 
+  /// Source-specific actions, independent of the built-in catalogue.
+  final Future<void> Function(BuildContext, Chapter, ReaderSourceAnchor?)?
+  onSwitchBookSource;
+  final Future<void> Function(BuildContext, Chapter)? onCacheBook;
+
+  /// Allows a detail page to include pending edits in the same shelf write.
+  /// Returns whether the book is on the shelf after the operation.
+  final Future<bool> Function()? onToggleShelf;
+
   /// Whether the current source loader can explicitly refetch online content.
   /// Defaults to the built-in online reader policy. Other online sources opt
   /// in independently from [localOnly], which controls Fanqie-only actions.
@@ -317,6 +329,9 @@ class ReaderPage extends StatefulWidget {
     this.localOnly = false,
     this.listenOnOpen = false,
     this.chapterLoader,
+    this.onSwitchBookSource,
+    this.onCacheBook,
+    this.onToggleShelf,
     this.canRefreshChapter,
     this.readerStore,
     this.bookmarkStore,
