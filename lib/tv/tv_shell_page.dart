@@ -164,7 +164,8 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
     }
     // 3. 在导航栏首页，双击返回退出应用
     final now = DateTime.now();
-    if (_lastBackAt != null && now.difference(_lastBackAt!) <= _exitBackWindow) {
+    if (_lastBackAt != null &&
+        now.difference(_lastBackAt!) <= _exitBackWindow) {
       _lastBackAt = null;
       ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
       (widget.onExitApp ?? SystemNavigator.pop)();
@@ -175,10 +176,7 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(
       const SnackBar(
-        content: Text(
-          '再按一次返回键退出应用',
-          style: TextStyle(fontSize: 16),
-        ),
+        content: Text('再按一次返回键退出应用', style: TextStyle(fontSize: 16)),
         duration: _exitBackWindow,
       ),
     );
@@ -200,10 +198,7 @@ class _TvShellPageState extends ConsumerState<TvShellPage> {
               children: [
                 _buildLeftRail(),
                 Expanded(
-                  child: FocusScope(
-                    node: _contentScope,
-                    child: _buildBody(),
-                  ),
+                  child: FocusScope(node: _contentScope, child: _buildBody()),
                 ),
               ],
             ),
@@ -706,9 +701,10 @@ class _TvRecordsViewState extends State<_TvRecordsView> {
                   )
                 : LayoutBuilder(
                     builder: (context, constraints) {
-                      final cols = (constraints.maxWidth / 215)
-                          .floor()
-                          .clamp(3, 5);
+                      final cols = (constraints.maxWidth / 215).floor().clamp(
+                        3,
+                        5,
+                      );
                       return GridView.builder(
                         padding: const EdgeInsets.only(
                           top: 6,
@@ -749,10 +745,7 @@ class _TvRecordsViewState extends State<_TvRecordsView> {
 
 /// 电视端精简设置视图。
 class _TvSettingsView extends StatefulWidget {
-  const _TvSettingsView({
-    this.onExitApp,
-    required this.onRequestLeftRail,
-  });
+  const _TvSettingsView({this.onExitApp, required this.onRequestLeftRail});
 
   final VoidCallback? onExitApp;
   final VoidCallback onRequestLeftRail;
@@ -770,6 +763,7 @@ class _TvSettingsViewState extends State<_TvSettingsView> {
     }
     return KeyEventResult.ignored;
   }
+
   @override
   Widget build(BuildContext context) {
     final tv = TvModeService.instance;
@@ -835,9 +829,7 @@ class _TvSettingsViewState extends State<_TvSettingsView> {
                 final cs = CloudSyncEngine.instance;
                 return _settingCard(
                   title: '云端同步 (Cloudflare)',
-                  subtitle: cs.enabled
-                      ? cs.status
-                      : '多端同步短剧/漫剧播放进度、已看集数与收藏记录',
+                  subtitle: cs.enabled ? cs.status : '多端同步短剧/漫剧播放进度、已看集数与收藏记录',
                   child: Wrap(
                     spacing: 12,
                     runSpacing: 12,
@@ -913,7 +905,8 @@ class _TvSettingsViewState extends State<_TvSettingsView> {
                     icon: LucideIcons.power,
                     label: '退出应用',
                     onKeyEvent: _leftToRail,
-                    onPressed: () => (widget.onExitApp ?? SystemNavigator.pop)(),
+                    onPressed: () =>
+                        (widget.onExitApp ?? SystemNavigator.pop)(),
                   ),
                 ],
               ),

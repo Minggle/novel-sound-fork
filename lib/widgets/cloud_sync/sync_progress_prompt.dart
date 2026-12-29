@@ -24,7 +24,9 @@ Future<bool> showSyncProgressPromptDialog(
   bool? forceTvLayout,
 }) async {
   final isTv = forceTvLayout ?? TvModeService.instance.isTvMode.value;
-  final remoteDesc = RemoteProgressAdvisor.describeProgress(conflict.remoteEntry);
+  final remoteDesc = RemoteProgressAdvisor.describeProgress(
+    conflict.remoteEntry,
+  );
   final localDesc = RemoteProgressAdvisor.describeProgress(conflict.localEntry);
   final relativeTime = _formatRelativeTime(conflict.remoteServerTime);
   final deviceLabel = conflict.remoteDeviceName.isNotEmpty

@@ -193,56 +193,58 @@ class TvActionButton extends StatelessWidget {
         onKeyEvent: onKeyEvent,
         focusScale: 1.04,
         borderRadius: BorderRadius.circular(12),
-      builder: (context, focused) {
-        final bg = primary
-            ? TvPalette.accent
-            : (selected
-                  ? TvPalette.accentSoft
-                  : (focused ? TvPalette.surfaceElevated : TvPalette.surface));
-        final fg = primary
-            ? Colors.white
-            : (selected || focused
-                  ? TvPalette.textPrimary
-                  : TvPalette.textSecondary);
-        return Container(
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 16 : 22,
-            vertical: compact ? 10 : 14,
-          ),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: selected && !focused
-                  ? TvPalette.accent.withValues(alpha: 0.7)
-                  : TvPalette.border,
-              width: 1,
+        builder: (context, focused) {
+          final bg = primary
+              ? TvPalette.accent
+              : (selected
+                    ? TvPalette.accentSoft
+                    : (focused
+                          ? TvPalette.surfaceElevated
+                          : TvPalette.surface));
+          final fg = primary
+              ? Colors.white
+              : (selected || focused
+                    ? TvPalette.textPrimary
+                    : TvPalette.textSecondary);
+          return Container(
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 16 : 22,
+              vertical: compact ? 10 : 14,
             ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              if (icon != null) ...[
-                Icon(icon, size: compact ? 18 : 22, color: fg),
-                const SizedBox(width: 8),
-              ],
-              Flexible(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: fg,
-                    fontSize: compact ? 15 : 17,
-                    fontWeight: FontWeight.w600,
+            decoration: BoxDecoration(
+              color: bg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: selected && !focused
+                    ? TvPalette.accent.withValues(alpha: 0.7)
+                    : TvPalette.border,
+                width: 1,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (icon != null) ...[
+                  Icon(icon, size: compact ? 18 : 22, color: fg),
+                  const SizedBox(width: 8),
+                ],
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: fg,
+                      fontSize: compact ? 15 : 17,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-              ),
-            ],
-          ),
-        );
-      },
+              ],
+            ),
+          );
+        },
       ),
     );
   }

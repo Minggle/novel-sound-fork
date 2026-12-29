@@ -71,7 +71,8 @@ void main() {
   group('TvPlayerControlLayer', () {
     final episodes = List.generate(
       5,
-      (i) => Chapter(itemId: 'ep_${i + 1}', title: '第${i + 1}集', volumeName: ''),
+      (i) =>
+          Chapter(itemId: 'ep_${i + 1}', title: '第${i + 1}集', volumeName: ''),
     );
 
     testWidgets('响应遥控器上下键切集、菜单键打开倍速选集菜单、返回关闭菜单不退页', (tester) async {
@@ -296,9 +297,7 @@ void main() {
       await TvModeService.instance.setOverride(TvModeOverride.off);
     });
 
-    testWidgets('TV 模式下竖屏视频默认保持 9:16 原始比例居中，不被拉伸为 16:9', (
-      tester,
-    ) async {
+    testWidgets('TV 模式下竖屏视频默认保持 9:16 原始比例居中，不被拉伸为 16:9', (tester) async {
       tester.view.physicalSize = const Size(1920, 1080);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -310,9 +309,7 @@ void main() {
           home: VideoPlayerChrome(
             player: player,
             title: '测试竖屏短剧',
-            episodes: [
-              Chapter(itemId: 'ep1', title: '第1集', volumeName: ''),
-            ],
+            episodes: [Chapter(itemId: 'ep1', title: '第1集', volumeName: '')],
             currentIndex: 0,
             playingIndex: 0,
             duration: const Duration(minutes: 2),
@@ -327,7 +324,9 @@ void main() {
       );
       await tester.pump();
 
-      final frameRect = tester.getRect(find.byKey(const ValueKey('video-frame')));
+      final frameRect = tester.getRect(
+        find.byKey(const ValueKey('video-frame')),
+      );
       expect(frameRect.height, closeTo(1080.0, 0.5));
       expect(frameRect.width, closeTo(607.5, 0.5));
       expect(frameRect.center.dx, closeTo(960.0, 0.5));

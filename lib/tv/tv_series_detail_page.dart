@@ -125,9 +125,7 @@ class _TvSeriesDetailPageState extends State<TvSeriesDetailPage> {
       final history = results[2] as Map<String, dynamic>?;
       final watched = results[3] as Set<String>;
 
-      final flatEpisodes = <Chapter>[
-        for (final volume in volumes) ...volume,
-      ];
+      final flatEpisodes = <Chapter>[for (final volume in volumes) ...volume];
 
       var resumeIndex = 0;
       var hasProgress = false;
@@ -341,7 +339,9 @@ class _TvSeriesDetailPageState extends State<TvSeriesDetailPage> {
                                     ),
                                   ),
                                 ],
-                                for (final cat in _detail.categories.take(3)) ...[
+                                for (final cat in _detail.categories.take(
+                                  3,
+                                )) ...[
                                   const SizedBox(width: 10),
                                   Container(
                                     padding: const EdgeInsets.symmetric(
@@ -380,9 +380,7 @@ class _TvSeriesDetailPageState extends State<TvSeriesDetailPage> {
                             ),
                             const SizedBox(height: 12),
                             Text(
-                              _displayIntro.isNotEmpty
-                                  ? _displayIntro
-                                  : '暂无简介',
+                              _displayIntro.isNotEmpty ? _displayIntro : '暂无简介',
                               maxLines: 3,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -522,9 +520,10 @@ class _TvSeriesDetailPageState extends State<TvSeriesDetailPage> {
                   else
                     LayoutBuilder(
                       builder: (context, constraints) {
-                        final cols = (constraints.maxWidth / 108)
-                            .floor()
-                            .clamp(6, 10);
+                        final cols = (constraints.maxWidth / 108).floor().clamp(
+                          6,
+                          10,
+                        );
                         return GridView.builder(
                           shrinkWrap: true,
                           physics: const NeverScrollableScrollPhysics(),

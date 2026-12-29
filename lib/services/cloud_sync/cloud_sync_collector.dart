@@ -37,9 +37,12 @@ class CloudSyncCollector {
   static const _searchHistoryKey = 'search_history_v1';
   static const _localSha256Source = 'local_sha256';
 
-  static String _hash(String raw) => sha256.convert(utf8.encode(raw)).toString();
+  static String _hash(String raw) =>
+      sha256.convert(utf8.encode(raw)).toString();
 
-  static Future<({Map<String, String> localToSha, Map<String, String> shaToLocal})>
+  static Future<
+    ({Map<String, String> localToSha, Map<String, String> shaToLocal})
+  >
   _localBookShaIndex() async {
     final localToSha = <String, String>{};
     final shaToLocal = <String, String>{};
@@ -138,7 +141,9 @@ class CloudSyncCollector {
     final item = MediaItem(
       id: id,
       kind: kind,
-      source: (source == null || source.isEmpty) ? ShelfIdentity.fanqie : source,
+      source: (source == null || source.isEmpty)
+          ? ShelfIdentity.fanqie
+          : source,
       title: raw['title']?.toString() ?? '未知作品',
       cover: raw['cover']?.toString() ?? '',
       author: raw['author']?.toString() ?? '',
@@ -202,10 +207,7 @@ class CloudSyncCollector {
       }
       for (final w in snap.watched.entries) {
         if (w.key.startsWith('local_') || w.value.isEmpty) continue;
-        out['watched']![w.key] = {
-          'id': w.key,
-          'episodes': w.value,
-        };
+        out['watched']![w.key] = {'id': w.key, 'episodes': w.value};
       }
 
       // 2. Reading statistics (per media id + day)
@@ -276,7 +278,8 @@ class CloudSyncCollector {
             if (sha == null) continue;
             map['bookId'] = '$_localSha256Source:$sha';
           }
-          final key = 'bm|${_hash(canonicalCloudJson([map['bookId'], bm.chapterId, bm.sourceOffset]))}';
+          final key =
+              'bm|${_hash(canonicalCloudJson([map['bookId'], bm.chapterId, bm.sourceOffset]))}';
           out['reader_marks']![key] = map;
         }
       } catch (_) {}
@@ -291,7 +294,8 @@ class CloudSyncCollector {
             if (sha == null) continue;
             map['bookId'] = '$_localSha256Source:$sha';
           }
-          final key = 'up|${_hash(canonicalCloudJson([map['bookId'], p.chapterId, p.paraIndex, p.blockIndex]))}';
+          final key =
+              'up|${_hash(canonicalCloudJson([map['bookId'], p.chapterId, p.paraIndex, p.blockIndex]))}';
           out['reader_marks']![key] = map;
         }
         for (final s in ul.selections) {
@@ -301,7 +305,8 @@ class CloudSyncCollector {
             if (sha == null) continue;
             map['bookId'] = '$_localSha256Source:$sha';
           }
-          final key = 'ur|${_hash(canonicalCloudJson([map['bookId'], s.chapterId, s.start, s.end]))}';
+          final key =
+              'ur|${_hash(canonicalCloudJson([map['bookId'], s.chapterId, s.start, s.end]))}';
           out['reader_marks']![key] = map;
         }
       } catch (_) {}
@@ -334,9 +339,8 @@ class CloudSyncCollector {
         if (decoded is Map) {
           for (final e in decoded.entries) {
             if (e.value is Map) {
-              out['legado_books']![e.key.toString()] = Map<String, dynamic>.from(
-                e.value as Map,
-              );
+              out['legado_books']![e.key.toString()] =
+                  Map<String, dynamic>.from(e.value as Map);
             }
           }
         }
@@ -538,7 +542,9 @@ class CloudSyncCollector {
               pendingTextRulesEnabled = rec.payload!['enabled'] as bool?;
             } else if (rec.entityKey.startsWith('rule|')) {
               try {
-                pendingTextRules.add(TextReplacementRule.fromJson(rec.payload!));
+                pendingTextRules.add(
+                  TextReplacementRule.fromJson(rec.payload!),
+                );
               } catch (_) {}
             }
           }
@@ -707,7 +713,10 @@ class CloudSyncCollector {
     }
 
     if (!fromSelf &&
-        RemoteProgressAdvisor.isSignificantProgressDiff(existingLocal, hydrated)) {
+        RemoteProgressAdvisor.isSignificantProgressDiff(
+          existingLocal,
+          hydrated,
+        )) {
       // Do NOT silently clobber local progress! Queue a cross-device prompt.
       RemoteProgressAdvisor.instance.recordConflict(
         RemoteProgressConflict(
@@ -756,7 +765,9 @@ class CloudSyncCollector {
   }
 
   /// Parses `<source>/<kind>:<id>`.
-  static ({String source, String kind, String id})? _parseEntityKey(String key) {
+  static ({String source, String kind, String id})? _parseEntityKey(
+    String key,
+  ) {
     final slash = key.indexOf('/');
     if (slash <= 0) return null;
     final source = key.substring(0, slash);

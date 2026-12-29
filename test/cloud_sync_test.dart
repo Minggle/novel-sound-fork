@@ -16,22 +16,52 @@ void main() {
     test('detects novel chapter and textOffset differences', () {
       expect(
         RemoteProgressAdvisor.isSignificantProgressDiff(
-          {'kind': 'book', 'chapterId': 'c1', 'textOffset': 100, 'progress': 0.1},
-          {'kind': 'book', 'chapterId': 'c2', 'textOffset': 10, 'progress': 0.01},
+          {
+            'kind': 'book',
+            'chapterId': 'c1',
+            'textOffset': 100,
+            'progress': 0.1,
+          },
+          {
+            'kind': 'book',
+            'chapterId': 'c2',
+            'textOffset': 10,
+            'progress': 0.01,
+          },
         ),
         isTrue,
       );
       expect(
         RemoteProgressAdvisor.isSignificantProgressDiff(
-          {'kind': 'book', 'chapterId': 'c1', 'textOffset': 100, 'progress': 0.1},
-          {'kind': 'book', 'chapterId': 'c1', 'textOffset': 200, 'progress': 0.12},
+          {
+            'kind': 'book',
+            'chapterId': 'c1',
+            'textOffset': 100,
+            'progress': 0.1,
+          },
+          {
+            'kind': 'book',
+            'chapterId': 'c1',
+            'textOffset': 200,
+            'progress': 0.12,
+          },
         ),
         isFalse,
       );
       expect(
         RemoteProgressAdvisor.isSignificantProgressDiff(
-          {'kind': 'book', 'chapterId': 'c1', 'textOffset': 100, 'progress': 0.1},
-          {'kind': 'book', 'chapterId': 'c1', 'textOffset': 450, 'progress': 0.12},
+          {
+            'kind': 'book',
+            'chapterId': 'c1',
+            'textOffset': 100,
+            'progress': 0.1,
+          },
+          {
+            'kind': 'book',
+            'chapterId': 'c1',
+            'textOffset': 450,
+            'progress': 0.12,
+          },
         ),
         isTrue,
       );

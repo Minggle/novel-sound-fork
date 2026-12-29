@@ -82,7 +82,9 @@ class CloudSyncEngine extends ChangeNotifier with WidgetsBindingObserver {
     if (kIsWeb) return 'Web 浏览器';
     if (Platform.isIOS) return 'iPhone';
     if (Platform.isAndroid) {
-      return TvModeService.instance.isTvMode.value ? 'Android TV' : 'Android 手机';
+      return TvModeService.instance.isTvMode.value
+          ? 'Android TV'
+          : 'Android 手机';
     }
     if (Platform.isMacOS) return 'Mac';
     if (Platform.isWindows) return 'Windows 电脑';
@@ -388,10 +390,7 @@ class CloudSyncEngine extends ChangeNotifier with WidgetsBindingObserver {
 
         // Batch push (max 500 per request).
         for (var i = 0; i < changes.length; i += 400) {
-          final chunk = changes.sublist(
-            i,
-            min(i + 400, changes.length),
-          );
+          final chunk = changes.sublist(i, min(i + 400, changes.length));
           final pushRes = await client.push(
             deviceId: _config.deviceId,
             deviceName: _config.deviceName,
@@ -421,9 +420,7 @@ class CloudSyncEngine extends ChangeNotifier with WidgetsBindingObserver {
       }
     } catch (error) {
       _failures++;
-      _status = error is CloudSyncException
-          ? error.message
-          : '同步未完成，本机数据已安全保留';
+      _status = error is CloudSyncException ? error.message : '同步未完成，本机数据已安全保留';
       if (enabled && !_stopping) {
         final backoffSec = min(300, 15 * (1 << min(_failures, 4)));
         _retryTimer = Timer(Duration(seconds: backoffSec), () {
@@ -439,7 +436,10 @@ class CloudSyncEngine extends ChangeNotifier with WidgetsBindingObserver {
 
   static int _extractClientTime(Map<String, dynamic> payload, int fallback) {
     final candidate =
-        payload['time'] ?? payload['addedAt'] ?? payload['createdAt'] ?? payload['at'];
+        payload['time'] ??
+        payload['addedAt'] ??
+        payload['createdAt'] ??
+        payload['at'];
     if (candidate is num && candidate.isFinite && candidate > 0) {
       return candidate.toInt();
     }

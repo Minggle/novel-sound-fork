@@ -101,7 +101,13 @@ class RemoteProgressAdvisor extends ChangeNotifier {
   }
 
   static String _stripKnownPrefixes(String id) {
-    for (final prefix in const ['audio:', 'manga:', 'shuqi:', 'video:', 'manju:']) {
+    for (final prefix in const [
+      'audio:',
+      'manga:',
+      'shuqi:',
+      'video:',
+      'manju:',
+    ]) {
       if (id.startsWith(prefix)) return id.substring(prefix.length);
     }
     return id;

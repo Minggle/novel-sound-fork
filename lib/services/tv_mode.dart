@@ -43,7 +43,12 @@ class TvModeService {
         final detected = await _channel.invokeMethod<bool>('isTv');
         _deviceIsTv = detected == true;
       } catch (error, stack) {
-        AppLog.w('tv', '检测 Android TV 设备失败，按非电视设备处理', error: error, stack: stack);
+        AppLog.w(
+          'tv',
+          '检测 Android TV 设备失败，按非电视设备处理',
+          error: error,
+          stack: stack,
+        );
         _deviceIsTv = false;
       }
     }

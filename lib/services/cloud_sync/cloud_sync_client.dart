@@ -70,7 +70,10 @@ class CloudSyncClient {
     }
 
     if (response.statusCode == 401) {
-      throw const CloudSyncException('访问密钥 (API Token) 校验失败，请检查密钥是否正确', statusCode: 401);
+      throw const CloudSyncException(
+        '访问密钥 (API Token) 校验失败，请检查密钥是否正确',
+        statusCode: 401,
+      );
     }
     if (response.statusCode == 404) {
       throw const CloudSyncException('同步接口不存在，请确认服务器地址是否正确', statusCode: 404);
@@ -116,10 +119,7 @@ class CloudSyncClient {
     try {
       final res = await _http
           .get(
-            _uri('/api/v1/sync/pull', {
-              'since': '$since',
-              'limit': '$limit',
-            }),
+            _uri('/api/v1/sync/pull', {'since': '$since', 'limit': '$limit'}),
             headers: _headers(),
           )
           .timeout(timeout);

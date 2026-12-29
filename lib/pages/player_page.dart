@@ -308,7 +308,8 @@ class _PlayerPageState extends State<_PlayerSession>
       contextProvider: () => mounted ? context : null,
       onBeforePrompt: () => unawaited(_player?.pause()),
       onJump: (remote) async {
-        final epId = (remote['episodeId'] ?? remote['chapterId'])?.toString() ?? '';
+        final epId =
+            (remote['episodeId'] ?? remote['chapterId'])?.toString() ?? '';
         var target = epId.isNotEmpty
             ? _page.eps.indexWhere((e) => e.itemId == epId)
             : -1;
@@ -883,9 +884,7 @@ class _PlayerPageState extends State<_PlayerSession>
         !refresh &&
         recovery == null &&
         !silent;
-    final release = _teardownPlayer(
-      keepFrameForTvTransition: keepFrameForTv,
-    );
+    final release = _teardownPlayer(keepFrameForTvTransition: keepFrameForTv);
     // 重试一律重新取流：预热的播放器可能就是用旧地址建的。
     final warm = refresh || recovery != null ? null : _takeWarm(episode.itemId);
     if (refresh) _dropWarm();

@@ -40,7 +40,8 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
   String? _testMessage;
   bool _testOk = false;
 
-  bool get _isTv => widget.forceTvLayout ?? TvModeService.instance.isTvMode.value;
+  bool get _isTv =>
+      widget.forceTvLayout ?? TvModeService.instance.isTvMode.value;
 
   @override
   void initState() {
@@ -93,7 +94,10 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
       _testMessage = null;
     });
     try {
-      final snap = await _engine.testConnection(endpoint: endpoint, token: token);
+      final snap = await _engine.testConnection(
+        endpoint: endpoint,
+        token: token,
+      );
       if (!mounted) return;
       final histCount = snap.counts['history'] ?? 0;
       final shelfCount = snap.counts['shelf'] ?? 0;
@@ -360,8 +364,9 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
                         primary: true,
                         icon: LucideIcons.check,
                         label: _saving ? '正在保存…' : '保存并启用',
-                        onPressed:
-                            _saving ? null : () => _save(forceEnable: true),
+                        onPressed: _saving
+                            ? null
+                            : () => _save(forceEnable: true),
                       ),
                       TvActionButton(
                         compact: true,
@@ -521,7 +526,8 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
                     trailing: SettingsSwitch(
                       value: _syncPreferences,
                       semanticLabel: '同步主题与阅读偏好',
-                      onChanged: (val) => setState(() => _syncPreferences = val),
+                      onChanged: (val) =>
+                          setState(() => _syncPreferences = val),
                     ),
                   ),
                 ],
@@ -553,7 +559,10 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
                           decoration: InputDecoration(
                             labelText: '访问密钥 (SYNC_TOKEN)',
                             hintText: '填入 wrangler secret put 设置的密钥',
-                            prefixIcon: const Icon(LucideIcons.key_round, size: 18),
+                            prefixIcon: const Icon(
+                              LucideIcons.key_round,
+                              size: 18,
+                            ),
                             suffixIcon: IconButton(
                               icon: Icon(
                                 _obscureToken
@@ -561,8 +570,9 @@ class _CloudSyncPageState extends State<CloudSyncPage> {
                                     : LucideIcons.eye_off,
                                 size: 18,
                               ),
-                              onPressed: () =>
-                                  setState(() => _obscureToken = !_obscureToken),
+                              onPressed: () => setState(
+                                () => _obscureToken = !_obscureToken,
+                              ),
                             ),
                             border: const OutlineInputBorder(),
                           ),
