@@ -878,7 +878,11 @@ extension _ReaderPageBuild on _ReaderPageState {
   Widget _wrapFullPageTurnSurface(Widget child) => ClipRect(
     key: const ValueKey('reader-full-page-turn-overlay'),
     child: ExcludeSemantics(
-      child: ReaderIllustrationBookScope(bookId: widget.bookId, child: child),
+      child: ReaderIllustrationBookScope(
+        bookId: widget.bookId,
+        offlineOnly: widget.canRefreshChapter == false,
+        child: child,
+      ),
     ),
   );
 
@@ -1291,6 +1295,8 @@ extension _ReaderPageBuild on _ReaderPageState {
                                     animation: _scrollController,
                                     child: ReaderIllustrationBookScope(
                                       bookId: widget.bookId,
+                                      offlineOnly:
+                                          widget.canRefreshChapter == false,
                                       child: _buildContent(
                                         preset,
                                         windowPadding,
@@ -1446,6 +1452,42 @@ extension _ReaderPageBuild on _ReaderPageState {
                                   )
                                 : const SizedBox.shrink(),
                           ),
+                          if (_aiPreview != null)
+                            SafeArea(
+                              top: false,
+                              minimum: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                              child: Material(
+                                color: preset.panelColor,
+                                borderRadius: BorderRadius.circular(12),
+                                elevation: 2,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Semantics(
+                                          liveRegion: true,
+                                          child: Text(
+                                            _aiPreviewLocation != null
+                                                ? '正在打开临时预览…'
+                                                : '正在临时预览被拦截的 AI 修改',
+                                            style: TextStyle(
+                                              color: preset.textColor,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      TextButton(
+                                        onPressed: _exitAiPreview,
+                                        child: const Text('退出预览'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
                           if (_desktopImmersive)
                             const SizedBox.shrink()
                           else if (desktop) ...[
@@ -1629,13 +1671,26 @@ extension _ReaderPageBuild on _ReaderPageState {
           ),
         );
 
-  Future<void> _toggleReaderShelf({ValueChanged<String>? onMessage}) =>
-      toggleShelf(
-        context,
-        _shelfEntry,
-        onMessage: onMessage,
-        onToggle: widget.onToggleShelf,
+  Future<void> _toggleReaderShelf({ValueChanged<String>? onMessage}) async {
+    final entry = _shelfEntry;
+    final listen = entry.id.startsWith('legado:');
+    final wasSaved = listen && inShelf(entry);
+    await toggleShelf(
+      context,
+      entry,
+      onMessage: onMessage,
+      onToggle: widget.onToggleShelf,
+    );
+    if (!listen || !mounted || widget.bookId != entry.id) return;
+    final saved = inShelf(entry);
+    if (saved != wasSaved) {
+      unawaited(
+        _legadoBookEvent(
+          saved ? LegadoBookEvent.addBookShelf : LegadoBookEvent.delBookShelf,
+        ),
       );
+    }
+  }
 
   Widget _buildClassicToolbar(ReaderThemePreset preset) {
     // The shelf icon must follow shelf writes without rebuilding the page.
@@ -1698,6 +1753,16 @@ extension _ReaderPageBuild on _ReaderPageState {
                 ? CrossAxisAlignment.stretch
                 : CrossAxisAlignment.center,
             children: [
+              if (LegadoLocalScript.forBook(widget.bookId)?.hasButton ?? false)
+                GestureDetector(
+                  onLongPress: () => Navigator.pop(menu, 'long-source-button'),
+                  child: GlassMenuItem(
+                    key: ValueKey('${keyPrefix}reader-source-button'),
+                    icon: Icons.extension_outlined,
+                    label: '书源操作',
+                    onPressed: () => Navigator.pop(menu, 'source-button'),
+                  ),
+                ),
               if (widget.onSwitchBookSource != null)
                 GlassMenuItem(
                   key: ValueKey('${keyPrefix}reader-switch-source'),
@@ -1790,6 +1855,10 @@ extension _ReaderPageBuild on _ReaderPageState {
         await _openBookCache();
       case 'switch-source':
         await _switchBookSource();
+      case 'source-button':
+        await _legadoBookEvent(LegadoBookEvent.clickCustomButton);
+      case 'long-source-button':
+        await _legadoBookEvent(LegadoBookEvent.longClickCustomButton);
       case 'comments':
         await _showIdeas(focusParaIndex: _chapterEndParagraph());
       case 'refresh-chapter':

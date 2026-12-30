@@ -15,6 +15,7 @@ import '../widgets/expressive/expressive_button_group.dart';
 import '../widgets/settings/settings_presentation.dart';
 import '../widgets/settings/settings_widgets.dart';
 import 'theme_editor_page.dart';
+import 'resume_settings_page.dart';
 import 'theme_page.dart';
 
 /// The mode selects a workspace, while the style store owns the actual
@@ -541,6 +542,38 @@ class _AppearancePageState extends State<AppearancePage> {
                         prefs.setFont,
                       ),
                     ),
+                    SettingsRow(
+                      key: const ValueKey('appearance-resume-card'),
+                      title: '续读卡片',
+                      subtitle: '卡片样式、自动收起与展示行为',
+                      icon: LucideIcons.book_open,
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const ResumeSettingsPage(),
+                        ),
+                      ),
+                    ),
+                    if (prefs.supportsPredictiveBackSetting)
+                      SettingsRow(
+                        title: '预测性返回动画',
+                        icon: Icons.swipe_right_rounded,
+                        subtitle: ink ? '墨水屏模式下已暂停' : '侧滑返回时，跟随手势预览上一个页面',
+                        enabled: !ink,
+                        trailing: SettingsSwitch(
+                          semanticLabel: '预测性返回动画',
+                          value: !ink && prefs.predictiveBack,
+                          onChanged: ink
+                              ? null
+                              : (v) => _run(() => prefs.setPredictiveBack(v)),
+                        ),
+                        onTap: ink
+                            ? null
+                            : () => _run(
+                                () => prefs.setPredictiveBack(
+                                  !prefs.predictiveBack,
+                                ),
+                              ),
+                      ),
                   ],
                 ),
               ],

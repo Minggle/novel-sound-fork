@@ -16,6 +16,7 @@ import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/legado_book_pages.dart';
 import 'package:fqapp/pages/plugin_novel_pages.dart';
 import 'package:fqapp/pages/reader_page.dart';
+import 'package:fqapp/pages/search_page.dart';
 import 'package:fqapp/services/aggregated_novel_search.dart';
 import 'package:fqapp/services/chapter_cache_store.dart';
 import 'package:fqapp/services/legado_book_service.dart';
@@ -33,6 +34,7 @@ import 'package:fqapp/services/shelf_cover_store.dart';
 import 'package:fqapp/services/shelf_group_store.dart';
 import 'package:fqapp/services/shelf_store.dart';
 import 'package:fqapp/widgets/legado_switch_sheet.dart';
+import 'package:fqapp/widgets/search/search_scope_prefix.dart';
 
 import 'support/fakes.dart';
 
@@ -121,6 +123,29 @@ void main() {
     await Hive.close();
     await root.delete(recursive: true);
   });
+  test('旧署名书架同址仍是原书，不接受异作者或无从核实的改名', () async {
+    final current = book(first);
+    final old = current.copyWith(name: '山河录 作者：林一', author: '作者：林一');
+    expect(await LegadoReaderBridge.toggleShelf(first, old), isTrue);
+    Future<LegadoBookItem?> check(LegadoBookItem incoming) =>
+        LegadoReaderBridge.checkedShelfEdition(
+          LegadoReaderBridge.toShelfMediaItem(first, incoming),
+        );
+    expect((await check(current))?.name, old.name);
+    await expectLater(
+      check(current.copyWith(author: '林二')),
+      throwsA(isA<LegadoShelfConflict>()),
+    );
+    final unknown = LegadoBookItem(
+      sourceName: first.bookSourceName,
+      sourceUrl: first.sourceId,
+      bookUrl: current.bookUrl,
+      name: current.name,
+    );
+    await expectLater(check(unknown), throwsA(isA<LegadoShelfConflict>()));
+    expect(await LegadoReaderBridge.toggleShelf(first, current), isFalse);
+  });
+
   test('原文跨段匹配，跳过重复标题并按新版段落分隔符定位', () {
     const title = '第二章 风';
     const visible = '他伸手接过信笺，转身向山上走去。';
@@ -1093,7 +1118,7 @@ void main() {
     expect(find.text('乙书库'), findsOneWidget);
   });
 
-  testWidgets('插件搜索切换到 Legado 后替换页面', (t) async {
+  testWidgets('插件搜索同页切换到 Legado 且不更改首页来源', (t) async {
     const plugin = InstalledPlugin(
       id: 'test.plugin',
       name: '测试插件',
@@ -1108,19 +1133,28 @@ void main() {
       enabled: true,
     );
     await PluginManager.instance.setActiveSource(null);
+    await store.setActiveSource(first.sourceId);
     await t.pumpWidget(
       const MaterialApp(home: PluginNovelSearchPage(plugin: plugin)),
     );
     await t.pumpAndSettle();
-    await t.tap(find.text('测试插件'));
+    final searchState = t.state(find.byType(SearchPage));
+    await t.tap(find.byKey(const Key('search-source-menu')));
+    await t.pumpAndSettle();
+    await t.tap(find.text('移除不可用来源'));
     await t.pumpAndSettle();
     await t.ensureVisible(find.text('乙书库'));
     await t.tap(find.text('乙书库'));
     await t.pumpAndSettle();
+    await t.tap(find.byKey(const Key('search-scope-confirm')));
+    await t.pumpAndSettle();
     expect(
-      t.widget<LegadoSearchPage>(find.byType(LegadoSearchPage)).initialSource,
-      second,
+      t.widget<SearchScopePrefix>(find.byType(SearchScopePrefix)).scope.ids,
+      {'legado:${second.sourceId}'},
     );
-    expect(find.byType(PluginNovelSearchPage), findsNothing);
+    expect(t.state(find.byType(SearchPage)), same(searchState));
+    expect(find.byType(PluginNovelSearchPage), findsOneWidget);
+    expect(store.activeSourceUrl, first.sourceId);
+    expect(PluginManager.instance.activeSourceId, isNull);
   });
 }

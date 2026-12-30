@@ -2,16 +2,23 @@ import 'dart:async';
 
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/book_comment.dart';
 import '../models/legado_book_source.dart';
 import '../models/media_item.dart';
+import '../models/search_scope.dart';
 import '../services/aggregated_novel_search.dart';
+import '../services/book_open_preferences.dart';
 import '../services/chapter_download.dart';
 import '../services/drama_feature_preferences.dart';
 import '../services/legado_book_service.dart';
 import '../services/legado_candidates.dart';
+import '../services/legado_check_error.dart';
+import '../services/legado_http_client.dart';
+import '../services/legado_local_script.dart';
 import '../services/legado_reader_bridge.dart';
+import '../services/legado_reader_catalogue.dart';
 import '../services/legado_source_store.dart';
 import '../services/legado_switch.dart';
 import '../services/legado_webview_client.dart';
@@ -25,20 +32,53 @@ import '../widgets/book_export_dialog.dart';
 import '../widgets/book_source_switcher.dart';
 import '../widgets/detail/detail_reviews_sheet.dart';
 import '../widgets/detail/legado_book_directory.dart';
+import '../widgets/detail/legado_file_download.dart';
+import '../widgets/detail/legado_cover_picker.dart';
 import '../widgets/expressive/expressive_feedback.dart';
+import '../widgets/external_url.dart';
 import '../widgets/home/home_design.dart';
 import '../widgets/home/home_shelf.dart';
 import '../widgets/legado_cache_sheet.dart';
+import '../widgets/legado_explore_filters.dart';
 import '../widgets/legado_search_failures.dart';
 import '../widgets/legado_search_scope.dart';
 import '../widgets/legado_switch_sheet.dart';
 import '../widgets/search/expressive_search.dart' show DetailedSearchSkeleton;
+import '../widgets/search/novel_search_preview.dart';
+import '../widgets/search/novel_search_progress_sheet.dart';
 import '../widgets/shelf/shelf_book_edit_sheet.dart';
 import '../widgets/shelf/shelf_cover_image.dart';
 import 'legado_source_manager_page.dart';
-import 'plugin_novel_pages.dart';
+
 import 'search_page.dart';
 import 'shuqi_detail_page.dart';
+import 'detail_page.dart' show openBookDetail;
+
+// A result can outlive its source while the user manages sources on another
+// screen. Check the live rules before saving candidates or opening a route.
+LegadoBookSource? _listedSource(
+  BuildContext context,
+  LegadoBookSource listed, {
+  required bool search,
+}) {
+  final source = LegadoSourceStore.instance.findByUrl(listed.sourceId);
+  if (source != null &&
+      source.enabled &&
+      (search ? source.supportsSearch : source.supportsExplore)) {
+    return source;
+  }
+  final reason = source == null
+      ? '书源已删除'
+      : !source.enabled
+      ? '书源已禁用'
+      : !source.isTextSource
+      ? '${source.typeLabel}书源暂不支持小说阅读'
+      : '书源规则已更改';
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(content: Text('$reason，请${search ? '重新搜索' : '刷新发现页'}')),
+  );
+  return null;
+}
 
 /// Home body displayed when a Legado JSON book source is selected as the active
 /// first-class book source. Shows explore channels (`exploreUrl`), quick search,
@@ -48,6 +88,8 @@ class LegadoSourceHomeBody extends StatefulWidget {
     super.key,
     required this.source,
     this.exploreLoader,
+    this.exploreService,
+    this.detailService,
   });
 
   final Future<List<LegadoBookItem>> Function(
@@ -57,15 +99,24 @@ class LegadoSourceHomeBody extends StatefulWidget {
   exploreLoader;
 
   final LegadoBookSource source;
+  final LegadoBookService? exploreService;
+  final LegadoBookService? detailService;
 
   @override
   State<LegadoSourceHomeBody> createState() => _LegadoSourceHomeBodyState();
 }
 
 class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
+  LegadoBookService get _service =>
+      widget.exploreService ?? LegadoBookService.instance;
   List<LegadoExploreChannel> _channels = const [];
+  Map<String, String> _filters = const {};
   int _selectedChannel = 0;
   int _request = 0;
+  int _page = 0;
+  bool _more = false;
+  bool _loadingMore = false;
+  bool _retryMore = false;
   List<LegadoBookItem> _books = const [];
   // 空列表也是已完成加载的频道，下拉时仍需保留可滚动的刷新视图。
   bool _hasResult = false;
@@ -85,6 +136,7 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     final source = widget.source;
     if (previous.sourceId != source.sourceId ||
         previous.exploreUrl != source.exploreUrl ||
+        previous.jsLib != source.jsLib ||
         previous.supportsExplore != source.supportsExplore ||
         previous.ruleExplore != source.ruleExplore ||
         previous.ruleSearch != source.ruleSearch) {
@@ -98,6 +150,8 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     // Never show a previous channel's content under new rules.
     setState(() {
       _channels = const [];
+      _filters = const {};
+      _clearPaging();
       _selectedChannel = 0;
       _hasResult = false;
       _books = const [];
@@ -106,11 +160,14 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     });
     if (!_loading) return;
     try {
-      final ch = await LegadoBookService.instance.parseExploreChannels(
+      final filters = <String, String>{};
+      final ch = await _service.parseExploreChannels(
         widget.source,
+        infoMap: filters,
       );
       if (!mounted || request != _request) return;
       _channels = ch;
+      _filters = filters;
       if (ch.isEmpty) {
         setState(() => _loading = false);
         return;
@@ -125,6 +182,41 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
     }
   }
 
+  void _clearPaging() {
+    _page = 0;
+    _more = false;
+    _loadingMore = false;
+    _retryMore = false;
+  }
+
+  Future<List<LegadoBookItem>> _fetch(
+    LegadoExploreChannel channel,
+    int page,
+    Map<String, String> filters,
+  ) {
+    final source = widget.source;
+    return widget.exploreLoader?.call(source, channel.url) ??
+        _service.explore(
+          source,
+          channel.url,
+          page: page,
+          infoMap: filters,
+          controls: channel.controls,
+        );
+  }
+
+  void _replaceBooks(List<LegadoBookItem> list) {
+    final seen = <String>{};
+    _books = list.where((book) => seen.add(book.scopedBookId)).toList();
+    _hasResult = true;
+    _page = 1;
+    _more = _books.isNotEmpty && _channels[_selectedChannel].canPage;
+    _loadingMore = false;
+    _retryMore = false;
+    _loading = false;
+    _error = null;
+  }
+
   Future<void> _loadChannel(int index) async {
     if (index < 0 || index >= _channels.length) return;
     final request = ++_request;
@@ -133,23 +225,17 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
       if (index != _selectedChannel) {
         _books = const [];
         _hasResult = false;
+        _clearPaging();
       }
       _selectedChannel = index;
+      _loadingMore = false;
       _loading = true;
       _error = null;
     });
     try {
-      final list =
-          await (widget.exploreLoader ?? LegadoBookService.instance.explore)(
-            widget.source,
-            _channels[index].url,
-          );
+      final list = await _fetch(_channels[index], 1, _filters);
       if (!mounted || request != _request) return;
-      setState(() {
-        _books = list;
-        _hasResult = true;
-        _loading = false;
-      });
+      setState(() => _replaceBooks(list));
     } catch (e) {
       if (!mounted || request != _request) return;
       if (refreshing) showRefreshFailure(context);
@@ -158,6 +244,92 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
         _loading = false;
       });
     }
+  }
+
+  Future<void> _nextPage() async {
+    if (_loading || _loadingMore || !_more) return;
+    final request = ++_request;
+    final next = _page + 1;
+    setState(() => _loadingMore = true);
+    try {
+      final list = await _fetch(_channels[_selectedChannel], next, _filters);
+      if (!mounted || request != _request) return;
+      final known = _books.map((book) => book.scopedBookId).toSet();
+      final fresh = list.where((book) => known.add(book.scopedBookId)).toList();
+      setState(() {
+        _books = [..._books, ...fresh];
+        _page = next;
+        _more = fresh.isNotEmpty;
+        _retryMore = false;
+        _loadingMore = false;
+      });
+    } catch (_) {
+      if (!mounted || request != _request) return;
+      setState(() {
+        _loadingMore = false;
+        _retryMore = true;
+      });
+    }
+  }
+
+  Future<void> _chooseFilters() async {
+    final channels = _channels;
+    final current = channels[_selectedChannel];
+    final selection = await showLegadoExploreFilters(
+      context,
+      controls: current.controls,
+      current: _filters,
+    );
+    if (!mounted || selection == null || !identical(_channels, channels)) {
+      return;
+    }
+    final request = ++_request;
+    setState(() => _loading = true);
+    try {
+      final updated = await _service.parseExploreChannels(
+        widget.source,
+        infoMap: selection.values,
+        actions: selection.actions,
+      );
+      if (!mounted || request != _request) return;
+      if (updated.isEmpty) throw StateError('筛选后没有可用频道');
+      final same = updated.indexWhere(
+        (channel) => channel.title == current.title,
+      );
+      final index = same < 0 ? 0 : same;
+      final books = await _fetch(updated[index], 1, selection.values);
+      if (!mounted || request != _request) return;
+      setState(() {
+        _channels = updated;
+        _selectedChannel = index;
+        _filters = selection.values;
+        _replaceBooks(books);
+      });
+    } catch (_) {
+      if (!mounted || request != _request) return;
+      setState(() => _loading = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('筛选失败，保留原频道和列表')));
+    }
+  }
+
+  Widget _pageFooter() {
+    return SliverToBoxAdapter(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+        child: Center(
+          child: _loadingMore
+              ? const CircularProgressIndicator()
+              : !_more
+              ? const Text('已到最后一页')
+              : TextButton(
+                  onPressed: _loading ? null : _nextPage,
+                  child: Text(_retryMore ? '加载失败，重试下一页' : '加载下一页'),
+                ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -169,9 +341,11 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
         SliverToBoxAdapter(child: _header(context, src)),
         if (_channels.isNotEmpty)
           PinnedHeaderSliver(child: _channelBar(context)),
-        if (_hasResult)
-          _booksSliver(src)
-        else
+        if (_hasResult) ...[
+          _booksSliver(src),
+          if (_books.isNotEmpty && _channels[_selectedChannel].canPage)
+            _pageFooter(),
+        ] else
           SliverFillRemaining(
             hasScrollBody: false,
             child: _status(context, src),
@@ -202,6 +376,7 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
         children: [
           Expanded(
             child: DefaultTabController(
+              key: ObjectKey(channels),
               length: channels.length,
               initialIndex: _selectedChannel,
               child: TabBar(
@@ -226,6 +401,12 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
               ),
             ),
           ),
+          if (channels[_selectedChannel].controls.isNotEmpty)
+            IconButton(
+              tooltip: '筛选发现频道',
+              onPressed: _loading || _loadingMore ? null : _chooseFilters,
+              icon: const Icon(Icons.tune),
+            ),
           if (channels.length > 1)
             PopupMenuButton<int>(
               tooltip: '全部发现频道',
@@ -298,8 +479,7 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
                           Navigator.push(
                             context,
                             MaterialPageRoute<void>(
-                              builder: (_) =>
-                                  LegadoSearchPage(initialSource: src),
+                              builder: (_) => SearchPage.forLegado(source: src),
                             ),
                           );
                         },
@@ -311,7 +491,9 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
                         Navigator.push(
                           context,
                           MaterialPageRoute<void>(
-                            builder: (_) => const LegadoSearchPage(),
+                            builder: (_) => const SearchPage(
+                              initialScope: SearchScope.all(),
+                            ),
                           ),
                         );
                       },
@@ -445,8 +627,7 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
                         Navigator.push(
                           context,
                           MaterialPageRoute<void>(
-                            builder: (_) =>
-                                LegadoSearchPage(initialSource: src),
+                            builder: (_) => SearchPage.forLegado(source: src),
                           ),
                         );
                       },
@@ -515,7 +696,12 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
 
   Widget _booksSliver(LegadoBookSource src) {
     return SliverPadding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        8,
+        16,
+        _channels[_selectedChannel].canPage && _books.isNotEmpty ? 0 : 96,
+      ),
       sliver: SliverList.separated(
         itemCount: _books.isEmpty ? 1 : _books.length,
         separatorBuilder: (_, _) => const SizedBox(height: 8),
@@ -527,6 +713,23 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
             );
           }
           final b = _books[i];
+          void open({bool detailsOnly = false}) {
+            final source = _listedSource(ctx, src, search: false);
+            if (source == null) return;
+            Navigator.push(
+              ctx,
+              MaterialPageRoute<void>(
+                builder: (_) => LegadoBookDetailPage(
+                  source: source,
+                  book: b,
+                  requireInstalled: true,
+                  fromDiscovery: !detailsOnly,
+                  service: widget.detailService,
+                ),
+              ),
+            );
+          }
+
           return Card(
             margin: EdgeInsets.zero,
             child: ListTile(
@@ -540,15 +743,12 @@ class _LegadoSourceHomeBodyState extends State<LegadoSourceHomeBody> {
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                Navigator.push(
-                  ctx,
-                  MaterialPageRoute<void>(
-                    builder: (_) => LegadoBookDetailPage(source: src, book: b),
-                  ),
-                );
-              },
+              trailing: IconButton(
+                tooltip: '查看详情',
+                icon: const Icon(Icons.info_outline),
+                onPressed: () => open(detailsOnly: true),
+              ),
+              onTap: open,
             ),
           );
         },
@@ -566,11 +766,22 @@ class LegadoSearchPage extends StatefulWidget {
     this.initialSource,
     this.initialQuery = '',
     this.searchService,
+    this.detailService,
+    this.embeddedScope,
+    this.onPickScope,
+    this.onSearchAll,
   });
 
   final LegadoBookSource? initialSource;
   final String initialQuery;
   final AggregatedNovelSearchService? searchService;
+  final LegadoBookService? detailService;
+
+  /// A result panel hosted by the unified search page. The parent owns input,
+  /// history and scope. Its key changes when the committed query changes.
+  final SearchScope? embeddedScope;
+  final VoidCallback? onPickScope;
+  final VoidCallback? onSearchAll;
 
   @override
   State<LegadoSearchPage> createState() => _LegadoSearchPageState();
@@ -582,10 +793,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   List<AggregatedNovelSearchFailure> _failures = const [];
   final _groupIndex = NovelSearchGroups();
   int _indexedCount = 0;
-  (bool, bool)? _indexedFilters;
+  (bool, bool, String?)? _indexedFilters;
   List<AggregatedNovelSearchCandidateGroup>? _sorted;
   Map<ValueKey<String>, int> _indices = const {};
-  int? _retryOriginalTotal;
+  ({int completed, int total, Map<String, NovelSourceSearchStatus> statuses})?
+  _beforeRetry;
   AggregatedNovelSearchCancellation? _cancellation;
   int _searchGeneration = 0;
   String _searchedQuery = '';
@@ -602,6 +814,44 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   int _parallelism = 6;
   List<String> _history = const [];
   int _historyGeneration = 0;
+  final _sourceStatuses = <String, NovelSourceSearchStatus>{};
+  final _sourceStatusRevision = ValueNotifier<int>(0);
+  _NovelSearchSort _sort = _NovelSearchSort.relevance;
+  static const _searchVariantsKey = 'novel_search_variants_enabled_v1';
+  bool _searchVariants = true;
+  bool _searchPreferencesLoaded = false;
+  late final Future<void> _searchPreferencesReady;
+  String? _contentKind;
+  final _knownKinds = <String>{};
+  bool get _embedded => widget.embeddedScope != null;
+
+  Future<void> _loadSearchPreferences() async {
+    if (!_embedded) return;
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      setState(() {
+        _searchVariants = preferences.getBool(_searchVariantsKey) ?? true;
+      });
+    } catch (error) {
+      debugPrint('搜索偏好读取失败，${novelSourceError(error)}');
+    } finally {
+      if (mounted) setState(() => _searchPreferencesLoaded = true);
+    }
+  }
+
+  Future<void> _setSearchVariants(bool value) async {
+    setState(() => _searchVariants = value);
+    if (_hasSearched) unawaited(_doSearch());
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      if (!await preferences.setBool(_searchVariantsKey, value)) {
+        throw StateError('搜索偏好保存失败');
+      }
+    } catch (_) {
+      if (mounted) showAppNotice(context, '简繁搜索偏好未能保存，本次选择仍有效');
+    }
+  }
 
   Future<void> _updateHistory(Future<List<String>> operation) async {
     final generation = ++_historyGeneration;
@@ -646,8 +896,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   void _changeScope(String scope) {
     final query = _ctrl.text.trim();
     if (scope == 'fanqie' || scope == 'shuqi') {
-      _cancellation?.cancel();
-      ++_searchGeneration;
+      _stopCurrentSearch();
       Navigator.pushReplacement(
         context,
         MaterialPageRoute<void>(
@@ -660,11 +909,18 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       );
       return;
     }
+    final source = scope.startsWith('source:')
+        ? LegadoSourceStore.instance.findByUrl(scope.substring(7))
+        : null;
+    if (scope.startsWith('source:') && source == null) {
+      // The sheet shows a snapshot. Never widen a removed selection to all
+      // providers and send the user's query to unrelated sources.
+      showAppNotice(context, '该书源已移除，请重新选择搜索范围');
+      return;
+    }
     _onQueryChanged();
     setState(() {
-      _source = scope.startsWith('source:')
-          ? LegadoSourceStore.instance.findByUrl(scope.substring(7))
-          : null;
+      _source = source;
       _group = scope.startsWith('group:') ? scope.substring(6) : null;
     });
     if (query.isNotEmpty) unawaited(_doSearch());
@@ -677,28 +933,57 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   @override
   void initState() {
     super.initState();
+    _searchPreferencesReady = _loadSearchPreferences();
+    DramaFeaturePreferences.visibility.addListener(_visibilityChanged);
+    LegadoSourceStore.instance.addListener(_catalogChanged);
+    final source = _source;
+    if (source != null) {
+      _source = LegadoSourceStore.instance.findByUrl(source.sourceId) ?? source;
+    }
     if (widget.initialQuery.trim().isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _doSearch();
       });
-    } else {
+    } else if (!_embedded) {
       unawaited(_updateHistory(SearchHistoryStore.instance.load()));
     }
   }
 
   @override
   void dispose() {
-    _cancellation?.cancel();
+    DramaFeaturePreferences.visibility.removeListener(_visibilityChanged);
+    LegadoSourceStore.instance.removeListener(_catalogChanged);
+    _stopCurrentSearch();
     _ctrl.dispose();
+    _sourceStatusRevision.dispose();
     super.dispose();
   }
 
-  void _onQueryChanged() {
+  void _catalogChanged() {
+    final source = _source;
+    if (source == null) {
+      if (!_hasSearched && _ctrl.text.trim().isEmpty) setState(() {});
+      return;
+    }
+    final latest =
+        LegadoSourceStore.instance.findByUrl(source.sourceId) ??
+        source.copyWith(enabled: false);
+    if (identical(source, latest)) return;
+    setState(() => _source = latest);
+    if (!latest.canSearchNovels || !source.canSearchNovels) _onQueryChanged();
+  }
+
+  void _stopCurrentSearch() {
     // Results belong to the committed query, never to the text currently in
     // the field. Invalidate the generation before a provider can complete.
     _cancellation?.cancel();
     _cancellation = null;
     ++_searchGeneration;
+    _saveOpenedCandidates();
+  }
+
+  void _onQueryChanged() {
+    _stopCurrentSearch();
     setState(() {
       _searching = false;
       _hasSearched = false;
@@ -708,14 +993,16 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       _pinnedOrder = null;
       _replaceResults(const []);
       _failures = const [];
-      _retryOriginalTotal = null;
+      _beforeRetry = null;
       _expanded.clear();
-      _openedDuringSearch.clear();
     });
   }
 
   void _replaceResults(List<AggregatedNovelSearchEntry> entries) {
     _results = entries;
+    _knownKinds
+      ..clear()
+      ..addAll(entries.map((entry) => entry.contentKind));
     _groupIndex.clear();
     _indexedCount = 0;
     _sorted = null;
@@ -726,8 +1013,12 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     bool retryAll = false,
     AggregatedNovelSearchFailure? retryFailure,
   }) async {
+    final waitingGeneration = _searchGeneration;
+    await _searchPreferencesReady;
+    if (!mounted || waitingGeneration != _searchGeneration) return;
     final kw = _ctrl.text.trim();
     if (kw.isEmpty || !mounted) return;
+    if (_source?.canSearchNovels == false) return;
     final retried = retryFailure == null
         ? (retryAll ? _failures : null)
         : [retryFailure];
@@ -736,65 +1027,104 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       return;
     }
     FocusScope.of(context).unfocus();
-    if (!retry) unawaited(_updateHistory(SearchHistoryStore.instance.add(kw)));
-    _cancellation?.cancel();
+    if (!retry && !_embedded) {
+      unawaited(_updateHistory(SearchHistoryStore.instance.add(kw)));
+    }
+    _stopCurrentSearch();
     final cancellation = AggregatedNovelSearchCancellation();
     _cancellation = cancellation;
-    final generation = ++_searchGeneration;
+    final generation = _searchGeneration;
 
     setState(() {
       _searching = true;
       _hasSearched = true;
-      _cancelled = false;
+      if (!retry) _cancelled = false;
       _searchedQuery = kw;
       _highlightPattern = RegExp(
         RegExp.escape(kw),
         caseSensitive: false,
         unicode: true,
       );
-      _retryOriginalTotal = retry ? _total : null;
+      _beforeRetry = retry
+          ? (
+              completed: _completed,
+              total: _total,
+              statuses: Map.of(_sourceStatuses),
+            )
+          : null;
       if (!retry) {
         _replaceResults([]);
         _pinnedOrder = null;
         _expanded.clear();
         _failures = const [];
+        _sourceStatuses.clear();
       }
-      _openedDuringSearch.clear();
       _total = _completed = _failed = 0;
     });
 
     try {
       final src = _source;
       final group = _group;
-      if (src != null && !src.supportsSearch) {
-        throw StateError('未配置搜索规则');
-      }
       final engine =
           widget.searchService ??
           AggregatedNovelSearchService(
             legadoCatalogLoader: src == null ? null : () async => [src],
           );
-      final response = await engine.search(
-        kw,
-        cancellation: cancellation,
-        onlyFailures: retried,
-        parallelism: _parallelism,
-        legadoOnly: group != null || src != null,
-        includeLegado: (item) =>
-            (group == null || item.groups.contains(group)) &&
-            (src == null || item.sourceId == src.sourceId),
-        onProgress: (done, count, rows, failed) {
-          if (!mounted || generation != _searchGeneration) return;
-          setState(() {
-            _completed = done;
-            _total = count;
-            _failed = failed;
-            // Commit retries atomically so cancellation leaves the original
-            // list, failed targets and scroll position intact.
-            if (!retry) _results.addAll(rows);
-          });
-        },
-      );
+      void receiveProgress(
+        int done,
+        int count,
+        List<AggregatedNovelSearchEntry> rows,
+        int failed,
+      ) {
+        if (!mounted || generation != _searchGeneration) return;
+        setState(() {
+          _completed = done;
+          _total = count;
+          _failed = failed;
+          // Commit retries atomically so cancellation leaves the original
+          // list, failed targets and scroll position intact.
+          if (!retry) {
+            _results.addAll(rows);
+            _knownKinds.addAll(rows.map((entry) => entry.contentKind));
+          }
+        });
+      }
+
+      final scope = widget.embeddedScope;
+      final response = scope == null
+          ? await engine.search(
+              kw,
+              cancellation: cancellation,
+              onlyFailures: retried,
+              parallelism: _parallelism,
+              legadoOnly: group != null || src != null,
+              includeLegado: (item) =>
+                  (group == null || item.groups.contains(group)) &&
+                  (src == null || item.sourceId == src.sourceId),
+              onProgress: receiveProgress,
+            )
+          : await engine.searchInScope(
+              kw,
+              cancellation: cancellation,
+              onlyFailures: retried,
+              parallelism: _parallelism,
+              sourceIds: scope.kind == SearchScopeKind.selection
+                  ? scope.ids
+                  : null,
+              searchVariants: _searchVariants,
+              onProgress: receiveProgress,
+              onSourceStatus: (status) {
+                if (!mounted || generation != _searchGeneration) return;
+                setState(() {
+                  _sourceStatuses[status.scopeId] = status;
+                  ++_sourceStatusRevision.value;
+                  if (_sort == _NovelSearchSort.response &&
+                      status.state == NovelSourceSearchState.success) {
+                    _sorted = null;
+                  }
+                });
+              },
+            );
 
       if (!mounted || generation != _searchGeneration) return;
       setState(() {
@@ -802,10 +1132,19 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           final previousTasks = retried
               .where((item) => item.target?.id != null)
               .length;
-          _completed = _total =
-              _retryOriginalTotal! + (_total - previousTasks).clamp(0, _total);
-          _retryOriginalTotal = null;
-          _replaceResults([..._results, ...response.entries]);
+          // A stopped search may still have unfinished sources. Retrying
+          // failures must not count those sources as completed.
+          final original = _beforeRetry!;
+          final added = (_total - previousTasks).clamp(0, _total);
+          _completed = original.completed + added;
+          _total = original.total + added;
+          _beforeRetry = null;
+          _replaceResults(
+            {
+              for (final entry in _results) entry.identityKey: entry,
+              for (final entry in response.entries) entry.identityKey: entry,
+            }.values.toList(),
+          );
         } else {
           _replaceResults(response.entries);
         }
@@ -816,13 +1155,9 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         ];
         _failed = _failures.length;
         _searching = false;
+        _clearUnavailableKind();
+        ++_sourceStatusRevision.value;
       });
-      // A reader can open a fast result while other sources are still
-      // returning. Keep those later editions available on the next switch.
-      for (final book in _openedDuringSearch.values) {
-        _rememberCandidates(book);
-      }
-      _openedDuringSearch.clear();
     } catch (error) {
       if (!mounted || generation != _searchGeneration) return;
       setState(() {
@@ -837,32 +1172,81 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           ];
         }
         _searching = false;
+        _clearUnavailableKind();
+        ++_sourceStatusRevision.value;
       });
       if (retry) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('重试失败：${novelSourceError(error)}')),
         );
       }
+    } finally {
+      if (generation == _searchGeneration) _saveOpenedCandidates();
     }
   }
 
   void _restoreRetry() {
-    if (_retryOriginalTotal case final total?) {
-      _completed = _total = total;
-      _failed = _failures.length;
-      _retryOriginalTotal = null;
-    }
+    final original = _beforeRetry;
+    if (original == null) return;
+    _completed = original.completed;
+    _total = original.total;
+    _failed = _failures.length;
+    _sourceStatuses
+      ..clear()
+      ..addAll(original.statuses);
+    _sorted = null;
+    _beforeRetry = null;
   }
 
   void _cancelSearch() {
     if (!_searching) return;
-    _cancellation?.cancel();
-    ++_searchGeneration;
+    _stopCurrentSearch();
     setState(() {
-      _cancelled = _retryOriginalTotal == null;
-      _restoreRetry();
+      if (_beforeRetry != null) {
+        _restoreRetry();
+      } else {
+        _cancelled = true;
+        // Cancellation invalidates the response. Retain only sources that
+        // had actually failed before the user stopped this search.
+        if (_embedded) {
+          _failures = [
+            for (final status in _sourceStatuses.values)
+              if (status.state == NovelSourceSearchState.failed)
+                AggregatedNovelSearchFailure(
+                  sourceLabel: status.sourceLabel,
+                  message: status.message ?? '搜索失败',
+                  target: status.target,
+                ),
+          ];
+          _failed = _failures.length;
+        }
+      }
       _searching = false;
+      _clearUnavailableKind();
+      for (final entry in _sourceStatuses.entries.toList()) {
+        final status = entry.value;
+        if (status.state == NovelSourceSearchState.queued ||
+            status.state == NovelSourceSearchState.searching) {
+          _sourceStatuses[entry.key] = NovelSourceSearchStatus(
+            target: status.target,
+            sourceLabel: status.sourceLabel,
+            state: NovelSourceSearchState.cancelled,
+            elapsed: status.elapsed,
+            resultCount: status.resultCount,
+          );
+        }
+      }
+      ++_sourceStatusRevision.value;
     });
+  }
+
+  // A fast result can open before the other providers finish. Merge the
+  // editions that arrived before cancellation or a change of query, too.
+  void _saveOpenedCandidates() {
+    for (final book in _openedDuringSearch.values) {
+      _rememberCandidates(book);
+    }
+    _openedDuringSearch.clear();
   }
 
   void _rememberCandidates(LegadoBookItem book) {
@@ -874,22 +1258,27 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     );
   }
 
-  void _openResult(BuildContext context, AggregatedNovelSearchEntry entry) {
+  void _openResult(
+    BuildContext context,
+    AggregatedNovelSearchEntry entry, {
+    bool detailsOnly = false,
+  }) {
     switch (entry.kind) {
+      case AggregatedNovelSourceKind.fanqie:
+        unawaited(openBookDetail(context, entry.mediaItem!));
+        break;
       case AggregatedNovelSourceKind.officialPlugin:
       case AggregatedNovelSourceKind.thirdPartyPlugin:
-        final plugin = entry.plugin!;
+        final plugin = resolveSearchPlugin(context, entry.plugin!);
+        if (plugin == null) return;
         final book = entry.pluginBook!;
         if (!allowsPluginMedia(book.category, book.tags)) return;
-        Navigator.push(
-          context,
-          MaterialPageRoute<void>(
-            builder: (_) => PluginNovelDetailPage(
-              plugin: plugin,
-              bookId: book.bookId,
-              initialTitle: book.title,
-              initialItem: book,
-            ),
+        unawaited(
+          openPluginMediaCard(
+            context,
+            plugin: plugin,
+            item: book,
+            channelId: kindToPluginChannel(entry.contentKind),
           ),
         );
         break;
@@ -907,6 +1296,12 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         );
         break;
       case AggregatedNovelSourceKind.legado:
+        final source = _listedSource(
+          context,
+          entry.legadoSource!,
+          search: true,
+        );
+        if (source == null) return;
         final book = entry.legadoBook!;
         if (_searching) _openedDuringSearch[entry.identityKey] = book;
         _rememberCandidates(book);
@@ -914,8 +1309,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           context,
           MaterialPageRoute<void>(
             builder: (_) => LegadoBookDetailPage(
-              source: entry.legadoSource!,
-              book: entry.legadoBook!,
+              source: source,
+              book: book,
+              requireInstalled: true,
+              fromDiscovery: !detailsOnly,
+              service: widget.detailService,
             ),
           ),
         );
@@ -928,10 +1326,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         AggregatedNovelSourceKind.officialPlugin ||
         AggregatedNovelSourceKind.thirdPartyPlugin =>
           entry.pluginBook!.toMediaItem(
-            kind: pluginChannelToKind('novel'),
+            kind: entry.contentKind,
             source: entry.plugin!.id,
           ),
-        AggregatedNovelSourceKind.shuqi => entry.mediaItem!,
+        AggregatedNovelSourceKind.shuqi ||
+        AggregatedNovelSourceKind.fanqie => entry.mediaItem!,
         AggregatedNovelSourceKind.legado => LegadoReaderBridge.toShelfMediaItem(
           entry.legadoSource!,
           entry.legadoBook!,
@@ -939,6 +1338,20 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
       };
 
   Widget _emptyResults(BuildContext context) {
+    final source = _source;
+    if (source != null && !source.canSearchNovels) {
+      final reason = !source.isTextSource
+          ? '${source.typeLabel}书源暂不支持小说搜索'
+          : !source.enabled
+          ? '该书源已停用或移除'
+          : '该书源未配置搜索规则';
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Text('$reason，请切换搜索范围。', textAlign: TextAlign.center),
+        ),
+      );
+    }
     if (_searching) {
       return ListView.builder(
         itemCount: 4,
@@ -963,18 +1376,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           },
         );
       }
-      final source = _source;
       final sources = source == null
-          ? LegadoSourceStore.instance.enabledSources
+          ? LegadoSourceStore.instance.searchableSources
           : [source];
       final count = sources
-          .where(
-            (s) =>
-                s.enabled &&
-                s.bookSourceType == 0 &&
-                s.supportsSearch &&
-                (_group == null || s.groups.contains(_group)),
-          )
+          .where((s) => _group == null || s.groups.contains(_group))
           .length;
       final theme = Theme.of(context);
       return Center(
@@ -1011,6 +1417,8 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
               ? '搜索已取消，点击「搜索」重新查找'
               : _results.isEmpty && _failures.isNotEmpty
               ? '暂无结果，可查看失败来源后重试'
+              : _group != null && _total == 0
+              ? '该分组没有可搜索的文本书源，请切换搜索范围。'
               : _exactOnly
               ? '没有标题或作者与搜索词完全一致的结果'
               : '未搜索到匹配书籍',
@@ -1021,18 +1429,22 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   }
 
   TextSpan _highlight(String text, Color accent) {
-    final match = _highlightPattern?.firstMatch(text);
-    if (match == null) return TextSpan(text: text);
-    return TextSpan(
-      children: [
-        TextSpan(text: text.substring(0, match.start)),
+    final matches = _highlightPattern?.allMatches(text).toList();
+    if (matches == null || matches.isEmpty) return TextSpan(text: text);
+    final spans = <InlineSpan>[];
+    var offset = 0;
+    for (final match in matches) {
+      spans.add(TextSpan(text: text.substring(offset, match.start)));
+      spans.add(
         TextSpan(
           text: match.group(0),
           style: TextStyle(color: accent, fontWeight: FontWeight.bold),
         ),
-        TextSpan(text: text.substring(match.end)),
-      ],
-    );
+      );
+      offset = match.end;
+    }
+    spans.add(TextSpan(text: text.substring(offset)));
+    return TextSpan(children: spans);
   }
 
   Widget _resultList(
@@ -1072,14 +1484,22 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
-    valueListenable: DramaFeaturePreferences.visibility,
-    builder: (context, _, _) => _buildResults(context),
-  );
+  void _visibilityChanged() => setState(_clearUnavailableKind);
+
+  void _clearUnavailableKind() {
+    final kind = _contentKind;
+    if (kind == null) return;
+    // A later source can still return the selected type while streaming.
+    if (DramaFeaturePreferences.allowsKind(kind) &&
+        (_searching || _knownKinds.contains(kind))) {
+      return;
+    }
+    _contentKind = null;
+    _pinnedOrder = null;
+  }
 
   List<AggregatedNovelSearchCandidateGroup> _visibleGroups() {
-    final filters = (_exactOnly, DramaFeaturePreferences.visible);
+    final filters = (_exactOnly, DramaFeaturePreferences.visible, _contentKind);
     if (_indexedFilters != filters) {
       _indexedFilters = filters;
       _replaceResults(_results);
@@ -1088,6 +1508,8 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     // Index only new rows. Progress-only frames reuse the order and indices.
     while (_indexedCount < _results.length) {
       final entry = _results[_indexedCount++];
+      if (_contentKind != null && entry.contentKind != _contentKind) continue;
+      if (!DramaFeaturePreferences.allowsKind(entry.contentKind)) continue;
       final book = entry.pluginBook;
       if (book != null && !allowsPluginMedia(book.category, book.tags)) {
         continue;
@@ -1101,10 +1523,10 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     if (_sorted case final cached?) return cached;
     final candidateGroups = _groupIndex.values.toList();
     if (candidateGroups.length > 1) {
-      final q = _searchedQuery.toLowerCase();
+      final q = novelSearchText(_searchedQuery);
       int score(AggregatedNovelSearchCandidateGroup g) {
-        final name = g.title.trim().toLowerCase();
-        final author = g.author.trim().toLowerCase();
+        final name = novelSearchText(g.title);
+        final author = novelSearchText(g.author);
         return name == q
             ? 5
             : author == q
@@ -1132,6 +1554,17 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
         final right = ranks[b]!;
         final position = left.position.compareTo(right.position);
         if (position != 0) return position;
+        final preferred = switch (_sort) {
+          _NovelSearchSort.relevance => 0,
+          _NovelSearchSort.sources => b.candidates.length.compareTo(
+            a.candidates.length,
+          ),
+          _NovelSearchSort.response => _responseMillis(
+            a,
+          ).compareTo(_responseMillis(b)),
+          _NovelSearchSort.title => a.title.compareTo(b.title),
+        };
+        if (preferred != 0) return preferred;
         final byScore = right.score.compareTo(left.score);
         if (byScore != 0) return byScore;
         final count = b.candidates.length.compareTo(a.candidates.length);
@@ -1145,6 +1578,49 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     return _sorted = candidateGroups;
   }
 
+  Set<String> get _resultKinds => {
+    for (final kind in _knownKinds)
+      if (DramaFeaturePreferences.allowsKind(kind)) kind,
+  };
+
+  String _kindTitle(String kind) => switch (kind) {
+    'book' => '小说',
+    'manga' => '漫画',
+    'audio' => '听书',
+    'video' => '短剧',
+    'manju' => '漫剧',
+    _ => '其他',
+  };
+
+  Future<void> _showSourceProgress() async {
+    final generation = _searchGeneration;
+    await showNovelSearchProgress(
+      context,
+      statuses: _sourceStatuses,
+      revision: _sourceStatusRevision,
+      canRetry: () => mounted && !_searching && generation == _searchGeneration,
+      onRetry: (status) {
+        if (!mounted || _searching || generation != _searchGeneration) return;
+        final failed = _failures
+            .where((failure) => failure.target == status.target)
+            .firstOrNull;
+        if (failed != null) unawaited(_doSearch(retryFailure: failed));
+      },
+    );
+  }
+
+  int _responseMillis(AggregatedNovelSearchCandidateGroup group) {
+    var fastest = 1 << 30;
+    for (final entry in group.candidates) {
+      final status = _sourceStatuses[entry.scopeId];
+      final ms = status?.state == NovelSourceSearchState.success
+          ? status!.elapsed.inMilliseconds
+          : null;
+      if (ms != null && ms < fastest) fastest = ms;
+    }
+    return fastest;
+  }
+
   Future<void> _showFailures() async {
     final generation = _searchGeneration;
     final selected = await showNovelSearchFailures(context, _failures);
@@ -1153,7 +1629,7 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
   }
 
   Widget _progress(BuildContext context) {
-    final action = _retryOriginalTotal == null ? '搜索进度' : '重试进度';
+    final action = _beforeRetry == null ? '搜索进度' : '重试进度';
     if (_total == 0) {
       return LinearProgressIndicator(semanticsLabel: action);
     }
@@ -1171,10 +1647,13 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
     );
   }
 
-  Widget _buildResults(BuildContext context) {
+  @override
+  Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
     final candidateGroups = _visibleGroups();
 
+    final content = _searchContent(context, palette, candidateGroups);
+    if (_embedded) return content;
     return Scaffold(
       backgroundColor: palette.canvas,
       appBar: AppBar(
@@ -1243,7 +1722,11 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
                         ),
                       ),
                     TextButton(
-                      onPressed: _searching ? _cancelSearch : _doSearch,
+                      onPressed: _source?.canSearchNovels == false
+                          ? null
+                          : _searching
+                          ? _cancelSearch
+                          : _doSearch,
                       style: TextButton.styleFrom(
                         foregroundColor: palette.accentText,
                         padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1265,13 +1748,25 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
           ),
         ),
       ),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: Row(
-              children: [
-                Expanded(
+      body: content,
+    );
+  }
+
+  Widget _searchContent(
+    BuildContext context,
+    HomePalette palette,
+    List<AggregatedNovelSearchCandidateGroup> candidateGroups,
+  ) => Column(
+    children: [
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              if (!_embedded)
+                SizedBox(
+                  width: 130,
                   child: LegadoSearchScopeButton(
                     current: _source != null
                         ? 'source:${_source!.sourceId}'
@@ -1297,246 +1792,370 @@ class _LegadoSearchPageState extends State<LegadoSearchPage> {
                     ),
                   ),
                 ),
-                Tooltip(
-                  message: '只显示书名或作者完全匹配的结果',
-                  child: FilterChip(
-                    key: const Key('novel-search-exact-only-mode'),
-                    label: const Text('精确匹配'),
-                    selected: _exactOnly,
-                    onSelected: (value) => setState(() {
+              if (_embedded && widget.onPickScope != null)
+                TextButton.icon(
+                  onPressed: widget.onPickScope,
+                  icon: const Icon(Icons.filter_list, size: 18),
+                  label: const Text('搜索范围'),
+                ),
+              Tooltip(
+                message: '只显示书名或作者完全匹配的结果',
+                child: FilterChip(
+                  key: const Key('novel-search-exact-only-mode'),
+                  label: const Text('精确匹配'),
+                  selected: _exactOnly,
+                  onSelected: (value) => setState(() {
+                    _pinnedOrder = null;
+                    _exactOnly = value;
+                  }),
+                ),
+              ),
+              const SizedBox(width: 8),
+              PopupMenuButton<_NovelSearchSort>(
+                tooltip: '结果排序',
+                initialValue: _sort,
+                itemBuilder: (_) => [
+                  for (final mode in _NovelSearchSort.values)
+                    CheckedPopupMenuItem(
+                      value: mode,
+                      checked: mode == _sort,
+                      child: Text(mode.label),
+                    ),
+                ],
+                onSelected: (value) => setState(() {
+                  _sort = value;
+                  _pinnedOrder = null;
+                  _sorted = null;
+                }),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 12,
+                  ),
+                  child: Row(
+                    children: [
+                      Text(_sort.label),
+                      const Icon(Icons.arrow_drop_down),
+                    ],
+                  ),
+                ),
+              ),
+              if (_embedded)
+                FilterChip(
+                  label: const Text('简繁同搜'),
+                  selected: _searchVariants,
+                  onSelected: _searchPreferencesLoaded
+                      ? _setSearchVariants
+                      : null,
+                ),
+              if (_source == null)
+                PopupMenuButton<int>(
+                  tooltip: '搜索并发数',
+                  icon: const Icon(Icons.tune, size: 21),
+                  initialValue: _parallelism,
+                  itemBuilder: (_) => [
+                    for (final n in [1, 2, 4, 6])
+                      CheckedPopupMenuItem(
+                        value: n,
+                        checked: n == _parallelism,
+                        child: Text('同时搜索 $n 个来源'),
+                      ),
+                  ],
+                  onSelected: (value) {
+                    if (value == _parallelism) return;
+                    setState(() => _parallelism = value);
+                    // Keep an in-flight retry scoped to its failed sources.
+                    // The new limit applies to the next search or retry.
+                    if (_searching && _beforeRetry == null) {
+                      unawaited(_doSearch());
+                    }
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+      if (_embedded && (_resultKinds.length > 1 || _contentKind != null))
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Row(
+            children: [
+              ChoiceChip(
+                label: const Text('全部类型'),
+                selected: _contentKind == null,
+                onSelected: (_) => setState(() {
+                  _contentKind = null;
+                  _pinnedOrder = null;
+                }),
+              ),
+              for (final kind in _resultKinds)
+                Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: ChoiceChip(
+                    label: Text(_kindTitle(kind)),
+                    selected: _contentKind == kind,
+                    onSelected: (_) => setState(() {
+                      _contentKind = kind;
                       _pinnedOrder = null;
-                      _exactOnly = value;
                     }),
                   ),
                 ),
-                if (_source == null)
-                  PopupMenuButton<int>(
-                    tooltip: '搜索并发数',
-                    icon: const Icon(Icons.tune, size: 21),
-                    initialValue: _parallelism,
-                    itemBuilder: (_) => [
-                      for (final n in [1, 2, 4, 6])
-                        CheckedPopupMenuItem(
-                          value: n,
-                          checked: n == _parallelism,
-                          child: Text('同时搜索 $n 个来源'),
-                        ),
-                    ],
-                    onSelected: (value) {
-                      if (value == _parallelism) return;
-                      setState(() => _parallelism = value);
-                      // Keep an in-flight retry scoped to its failed sources.
-                      // The new limit applies to the next search or retry.
-                      if (_searching && _retryOriginalTotal == null) {
-                        unawaited(_doSearch());
-                      }
-                    },
-                  ),
-              ],
-            ),
+            ],
           ),
-          if (_total > 0)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  '共 ${candidateGroups.length} 本  ·  ${_retryOriginalTotal == null ? "" : "重试 "}$_completed/$_total 个来源${_failed == 0 ? "" : "  ·  失败 $_failed"}',
-                  style: Theme.of(context).textTheme.bodySmall,
+        ),
+      if (_total > 0)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+          child: Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            children: [
+              InkWell(
+                onTap: _sourceStatuses.isEmpty ? null : _showSourceProgress,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Text(
+                    '共 ${candidateGroups.length} 本  ·  ${_beforeRetry == null ? "" : "重试 "}$_completed/$_total 个来源${_failed == 0 ? "" : "  ·  失败 $_failed"}',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
                 ),
               ),
-            ),
-          SizedBox(height: 3, child: _searching ? _progress(context) : null),
-          if (!_searching && _failures.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Wrap(
-                spacing: 8,
-                children: [
-                  TextButton.icon(
-                    onPressed: _showFailures,
-                    icon: const Icon(Icons.info_outline, size: 18),
-                    label: const Text('查看失败来源'),
-                  ),
-                  if (_failures.any((item) => item.target != null))
-                    TextButton.icon(
-                      onPressed: () => _doSearch(retryAll: true),
-                      icon: const Icon(Icons.refresh, size: 18),
-                      label: const Text('仅重试失败项'),
-                    ),
-                ],
-              ),
-            ),
-          Expanded(
-            child: candidateGroups.isEmpty
-                ? _emptyResults(context)
-                : _resultList(
-                    candidateGroups,
-                    itemBuilder: (ctx, i) {
-                      final group = candidateGroups[i];
-                      final first = group.candidates.firstWhere(
-                        (e) =>
-                            ShelfStore.instance.containsItem(_shelfItemFor(e)),
-                        orElse: () => group.candidates.first,
-                      );
-                      final compact =
-                          group.candidates.length > 1 &&
-                          group.candidates.every((e) => e.legadoBook != null);
-                      final groupKey = group.key;
-                      final expanded = _expanded.contains(groupKey);
-                      final item = _shelfItemFor(first);
-                      final cover = first.coverUrl.trim().isEmpty
-                          ? group.coverUrl
-                          : first.coverUrl;
-                      final showCover =
-                          cover.isNotEmpty ||
-                          ShelfStore.instance.editedCoverOf(item) != null;
-                      final intro =
-                          (first.intro.trim().isEmpty
-                                  ? group.intro
-                                  : first.intro)
-                              .trim()
-                              .replaceAll(RegExp(r'[\r\n]+'), ' ');
-                      // Borrow missing display metadata only. Opening a
-                      // card still uses the selected edition's identity.
-                      String summary(
-                        String Function(AggregatedNovelSearchEntry) read,
-                      ) {
-                        final preferred = read(first).trim();
-                        if (!compact || preferred.isNotEmpty) return preferred;
-                        for (final entry in group.candidates) {
-                          final value = read(entry).trim();
-                          if (value.isNotEmpty) return value;
-                        }
-                        return '';
-                      }
-
-                      final words = summary(
-                        (e) => e.legadoBook?.wordCount ?? '',
-                      );
-                      final category = summary((e) => e.category);
-                      final latest = summary((e) => e.latestChapter);
-                      final meta = [
-                        if (group.author.isNotEmpty) group.author,
-                        if (compact && category.isNotEmpty) category,
-                        if (words.isNotEmpty) words,
-                      ].join(' · ');
-                      return Card(
-                        key: ValueKey(groupKey),
-                        margin: EdgeInsets.zero,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            InkWell(
-                              onTap: () => _openResult(ctx, first),
-                              child: Padding(
-                                padding: const EdgeInsets.fromLTRB(
-                                  16,
-                                  14,
-                                  16,
-                                  8,
-                                ),
-                                child: Row(
-                                  children: [
-                                    if (showCover) ...[
-                                      ShelfCoverImage(
-                                        item: item.copyWith(cover: cover),
-                                        width: 58,
-                                        height: 80,
-                                        radius: 6,
-                                      ),
-                                      const SizedBox(width: 12),
-                                    ],
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text.rich(
-                                            _highlight(
-                                              group.title,
-                                              palette.accentText,
-                                            ),
-                                            maxLines: 2,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: Theme.of(
-                                              context,
-                                            ).textTheme.titleMedium,
-                                          ),
-                                          if (meta.isNotEmpty) ...[
-                                            const SizedBox(height: 2),
-                                            Text.rich(
-                                              _highlight(
-                                                meta,
-                                                palette.accentText,
-                                              ),
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: Theme.of(
-                                                context,
-                                              ).textTheme.bodySmall,
-                                            ),
-                                          ],
-                                          if (intro.isNotEmpty)
-                                            Text(
-                                              intro,
-                                              maxLines: 2,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: Theme.of(
-                                                context,
-                                              ).textTheme.bodySmall,
-                                            ),
-                                          if (compact && latest.isNotEmpty)
-                                            Text(
-                                              latest,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                            if (compact)
-                              TextButton.icon(
-                                icon: Icon(
-                                  expanded
-                                      ? Icons.expand_less
-                                      : Icons.expand_more,
-                                ),
-                                onPressed: () => setState(() {
-                                  if (!_expanded.remove(groupKey)) {
-                                    _expanded.add(groupKey);
-                                  }
-                                }),
-                                label: Text(
-                                  '${group.candidates.length} 个书源 · ${first.sourceLabel}${ShelfStore.instance.containsItem(item) ? " · 已在书架" : ""}',
-                                ),
-                              ),
-                            if (!compact || expanded)
-                              for (final entry in group.candidates)
-                                _NovelSearchCandidateRow(
-                                  entry: entry,
-                                  exactField: entry.exactMatchField(
-                                    _searchedQuery,
-                                  ),
-                                  inShelf: ShelfStore.instance.containsItem(
-                                    _shelfItemFor(entry),
-                                  ),
-                                  onTap: () => _openResult(ctx, entry),
-                                ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
+              if (_sourceStatuses.isNotEmpty)
+                TextButton(
+                  onPressed: _showSourceProgress,
+                  child: const Text('来源状态'),
+                ),
+              if (_embedded && _searching)
+                TextButton.icon(
+                  onPressed: _cancelSearch,
+                  icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                  label: const Text('停止'),
+                ),
+            ],
           ),
-        ],
+        ),
+      SizedBox(height: 3, child: _searching ? _progress(context) : null),
+      if (!_searching && _failures.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Wrap(
+            spacing: 8,
+            children: [
+              TextButton.icon(
+                onPressed: _showFailures,
+                icon: const Icon(Icons.info_outline, size: 18),
+                label: const Text('查看失败来源'),
+              ),
+              if (_failures.any((item) => item.target != null))
+                TextButton.icon(
+                  onPressed: () => _doSearch(retryAll: true),
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: const Text('仅重试失败项'),
+                ),
+            ],
+          ),
+        ),
+      if (_embedded &&
+          !_searching &&
+          _hasSearched &&
+          candidateGroups.isEmpty &&
+          widget.onSearchAll != null &&
+          widget.embeddedScope!.kind == SearchScopeKind.selection)
+        Padding(
+          padding: const EdgeInsets.all(8),
+          child: TextButton.icon(
+            onPressed: widget.onSearchAll,
+            icon: const Icon(Icons.travel_explore),
+            label: const Text('在全部来源中搜索'),
+          ),
+        ),
+      Expanded(
+        child: candidateGroups.isEmpty
+            ? _emptyResults(context)
+            : _resultList(
+                candidateGroups,
+                itemBuilder: (ctx, i) {
+                  final group = candidateGroups[i];
+                  final first = group.candidates.firstWhere(
+                    (e) => ShelfStore.instance.containsItem(_shelfItemFor(e)),
+                    orElse: () => group.candidates.first,
+                  );
+                  final compact =
+                      group.candidates.length > 1 &&
+                      (_embedded ||
+                          group.candidates.every((e) => e.legadoBook != null));
+                  final groupKey = group.key;
+                  final expanded = _expanded.contains(groupKey);
+                  final item = _shelfItemFor(first);
+                  final cover = first.coverUrl.trim().isEmpty
+                      ? group.coverUrl
+                      : first.coverUrl;
+                  final showCover =
+                      cover.isNotEmpty ||
+                      ShelfStore.instance.editedCoverOf(item) != null;
+                  final intro =
+                      (first.intro.trim().isEmpty ? group.intro : first.intro)
+                          .trim()
+                          .replaceAll(RegExp(r'[\r\n]+'), ' ');
+                  // Borrow missing display metadata only. Opening a
+                  // card still uses the selected edition's identity.
+                  String summary(
+                    String Function(AggregatedNovelSearchEntry) read,
+                  ) {
+                    final preferred = read(first).trim();
+                    if (!compact || preferred.isNotEmpty) return preferred;
+                    for (final entry in group.candidates) {
+                      final value = read(entry).trim();
+                      if (value.isNotEmpty) return value;
+                    }
+                    return '';
+                  }
+
+                  final words = summary((e) => e.legadoBook?.wordCount ?? '');
+                  final category = summary((e) => e.category);
+                  final latest = summary((e) => e.latestChapter);
+                  final meta = [
+                    if (group.author.isNotEmpty) group.author,
+                    if (compact && category.isNotEmpty) category,
+                    if (words.isNotEmpty) words,
+                  ].join(' · ');
+                  return Card(
+                    key: ValueKey(groupKey),
+                    margin: EdgeInsets.zero,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        InkWell(
+                          onTap: () => _openResult(ctx, first),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+                            child: Row(
+                              children: [
+                                if (showCover) ...[
+                                  ShelfCoverImage(
+                                    item: item.copyWith(cover: cover),
+                                    width: 58,
+                                    height: 80,
+                                    radius: 6,
+                                  ),
+                                  const SizedBox(width: 12),
+                                ],
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text.rich(
+                                        _highlight(
+                                          group.title,
+                                          palette.accentText,
+                                        ),
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: Theme.of(
+                                          context,
+                                        ).textTheme.titleMedium,
+                                      ),
+                                      if (meta.isNotEmpty) ...[
+                                        const SizedBox(height: 2),
+                                        Text.rich(
+                                          _highlight(meta, palette.accentText),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: Theme.of(
+                                            context,
+                                          ).textTheme.bodySmall,
+                                        ),
+                                      ],
+                                      if (intro.isNotEmpty)
+                                        Text(
+                                          intro,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: Theme.of(
+                                            context,
+                                          ).textTheme.bodySmall,
+                                        ),
+                                      if (compact && latest.isNotEmpty)
+                                        Text(
+                                          latest,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        if (compact)
+                          TextButton.icon(
+                            icon: Icon(
+                              expanded ? Icons.expand_less : Icons.expand_more,
+                            ),
+                            onPressed: () => setState(() {
+                              if (!_expanded.remove(groupKey)) {
+                                _expanded.add(groupKey);
+                              }
+                            }),
+                            label: Text(
+                              '${group.candidates.length} 个书源 · ${first.sourceLabel}${ShelfStore.instance.containsItem(item) ? " · 已在书架" : ""}',
+                            ),
+                          ),
+                        if (!compact || expanded)
+                          for (final entry in group.candidates)
+                            _NovelSearchCandidateRow(
+                              entry: entry,
+                              exactField: entry.exactMatchField(_searchedQuery),
+                              inShelf: ShelfStore.instance.containsItem(
+                                _shelfItemFor(entry),
+                              ),
+                              onTap: () => _openResult(ctx, entry),
+                              onPreview: entry.legadoBook == null
+                                  ? null
+                                  : () {
+                                      final source = _listedSource(
+                                        ctx,
+                                        entry.legadoSource!,
+                                        search: true,
+                                      );
+                                      if (source != null) {
+                                        showNovelSearchPreview(
+                                          ctx,
+                                          source: source,
+                                          book: entry.legadoBook!,
+                                          service: widget.detailService,
+                                        );
+                                      }
+                                    },
+                              onDetails: entry.legadoBook == null
+                                  ? null
+                                  : () => _openResult(
+                                      ctx,
+                                      entry,
+                                      detailsOnly: true,
+                                    ),
+                            ),
+                      ],
+                    ),
+                  );
+                },
+              ),
       ),
-    );
-  }
+    ],
+  );
+}
+
+enum _NovelSearchSort {
+  relevance('综合排序'),
+  sources('来源数量'),
+  response('响应速度'),
+  title('书名排序');
+
+  const _NovelSearchSort(this.label);
+  final String label;
 }
 
 class _NovelSearchHistory extends StatefulWidget {
@@ -1657,12 +2276,16 @@ class _NovelSearchCandidateRow extends StatelessWidget {
     required this.exactField,
     required this.inShelf,
     required this.onTap,
+    this.onDetails,
+    this.onPreview,
   });
 
   final AggregatedNovelSearchEntry entry;
   final AggregatedNovelExactMatchField? exactField;
   final bool inShelf;
   final VoidCallback onTap;
+  final VoidCallback? onDetails;
+  final VoidCallback? onPreview;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -1684,6 +2307,21 @@ class _NovelSearchCandidateRow extends StatelessWidget {
                 if (exactField case final field?)
                   _NovelSearchExactBadge(field: field),
                 if (inShelf) const _NovelSearchShelfBadge(),
+                if (onPreview != null)
+                  TextButton.icon(
+                    onPressed: onPreview,
+                    icon: const Icon(
+                      Icons.chrome_reader_mode_outlined,
+                      size: 16,
+                    ),
+                    label: const Text('试读'),
+                  ),
+                if (onDetails != null)
+                  IconButton(
+                    tooltip: '查看详情',
+                    onPressed: onDetails,
+                    icon: const Icon(Icons.info_outline, size: 18),
+                  ),
               ],
             ),
             const SizedBox(height: 4),
@@ -1769,6 +2407,97 @@ class _NovelSearchShelfBadge extends StatelessWidget {
   );
 }
 
+/// A saved directory has reader IDs, not source URLs. Keep it read-only and
+/// leave remote covers, reviews and chapter requests to the online details.
+class LegadoOfflineDetailPage extends StatelessWidget {
+  const LegadoOfflineDetailPage({
+    super.key,
+    required this.item,
+    required this.book,
+    required this.chapters,
+    required this.reason,
+  });
+
+  final MediaItem item;
+  final LegadoBookItem? book;
+  final List<Chapter> chapters;
+  final String reason;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    final intro = item.intro.trim().isNotEmpty
+        ? item.intro.trim()
+        : book?.intro.trim() ?? '';
+    final author = item.author.trim().isNotEmpty
+        ? item.author.trim()
+        : book?.author.trim() ?? '';
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(item.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+      ),
+      body: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 840),
+            child: ListView.builder(
+              padding: const EdgeInsets.all(20),
+              itemCount: chapters.length + 1,
+              itemBuilder: (_, index) {
+                if (index == 0) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '$reason。仅显示本机保存的信息，暂时无法查看书评。',
+                        style: text.bodyMedium,
+                      ),
+                      const SizedBox(height: 20),
+                      if (author.isNotEmpty)
+                        Text(author, style: text.titleMedium),
+                      const SizedBox(height: 8),
+                      Text(
+                        intro.isEmpty ? '暂无简介' : intro,
+                        style: text.bodyLarge?.copyWith(height: 1.65),
+                      ),
+                      const SizedBox(height: 24),
+                      Text(
+                        chapters.isEmpty
+                            ? '暂无离线目录'
+                            : '目录 · ${chapters.length} 章',
+                        style: text.titleMedium,
+                      ),
+                      const Divider(),
+                    ],
+                  );
+                }
+                final chapter = chapters[index - 1];
+                final volume = chapter.volumeName.trim();
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (volume.isNotEmpty &&
+                          (index == 1 ||
+                              volume != chapters[index - 2].volumeName.trim()))
+                        Text(volume, style: text.titleSmall),
+                      Text(chapter.title),
+                      if (chapter.tag.isNotEmpty)
+                        Text(chapter.tag, style: text.bodySmall),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Book detail & paginated TOC page for a Legado book, wired directly into
 /// main `ReaderPage`, `ShelfStore`, `LibraryStore` history, and chapter cache.
 class LegadoBookDetailPage extends StatefulWidget {
@@ -1777,12 +2506,16 @@ class LegadoBookDetailPage extends StatefulWidget {
     required this.source,
     required this.book,
     this.autoOpenReader = false,
+    this.fromDiscovery = false,
+    this.requireInstalled = false,
     this.service,
   });
 
   final LegadoBookSource source;
   final LegadoBookItem book;
   final bool autoOpenReader;
+  final bool fromDiscovery;
+  final bool requireInstalled;
   final LegadoBookService? service;
 
   @override
@@ -1792,6 +2525,7 @@ class LegadoBookDetailPage extends StatefulWidget {
 class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   late LegadoBookItem _book;
   late LegadoBookSource _source;
+  bool _requireInstalled = false;
   int _request = 0;
   int get _firstReadable => _chapters.indexWhere((c) => !c.isVolume);
   bool get _canCache =>
@@ -1799,9 +2533,18 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   ShelfCoverDraft? _draftCover;
   bool _savingShelf = false;
   int _edition = 0;
+  DateTime? _conflictAddedAt;
+
+  bool get _shelfConflict =>
+      _conflictAddedAt != null &&
+      ShelfStore.instance
+              .recordOf(LegadoReaderBridge.toShelfMediaItem(_source, _book))
+              ?.addedAt ==
+          _conflictAddedAt;
 
   void _resetEdition() {
     _edition++;
+    _conflictAddedAt = null;
     _draftCover = null;
     _savingShelf = false;
     _loadingToc = false;
@@ -1812,16 +2555,18 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   void didUpdateWidget(covariant LegadoBookDetailPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.book.scopedBookId == widget.book.scopedBookId &&
-        oldWidget.source.sourceId == widget.source.sourceId) {
+        oldWidget.source.sourceId == widget.source.sourceId &&
+        !LegadoCandidates.conflicts(oldWidget.book, widget.book)) {
       return;
     }
     _resetEdition();
     _refreshOnReturn = false;
+    _requireInstalled = false;
     _source = widget.source;
     _book = widget.book;
     _chapters = const [];
     _resumeIndex = null;
-    _load();
+    _load(discoveryTap: widget.fromDiscovery);
   }
 
   void _followSourceChange() {
@@ -1833,6 +2578,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       // The original reader push completes at the first replacement. Further
       // switches still belong to that visit and must retain its return refresh.
       _resetEdition();
+      _requireInstalled = true;
       _source = target.source;
       _book = target.book;
       _chapters = target.chapters;
@@ -1860,10 +2606,24 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     _source = widget.source;
     LegadoSwitch.changed.addListener(_followSourceChange);
     ShelfStore.instance.listenable.addListener(_discardSavedDraft);
-    _load();
+    _load(discoveryTap: widget.fromDiscovery);
   }
 
-  Future<void> _load({bool refresh = false}) async {
+  static bool _canUseSavedDirectory(LegadoBookSource source, Object error) {
+    if (error is LegadoHttpStatusError &&
+        const {403, 407, 429, 451}.contains(error.statusCode)) {
+      return false;
+    }
+    // A login script can reject a successful HTTP response by returning
+    // invalid data. Never hide that failure behind a cached directory.
+    return switch (classifyLegadoCheckError(error)) {
+      LegadoCheckIssue.network => true,
+      LegadoCheckIssue.rule => source.loginCheckJs.trim().isEmpty,
+      _ => false,
+    };
+  }
+
+  Future<void> _load({bool refresh = false, bool discoveryTap = false}) async {
     if (_loadingToc) return;
     final request = ++_request;
     setState(() {
@@ -1877,51 +2637,133 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       // Wait for that rule before requesting an uncached directory.
       final source = _source;
       final store = LegadoSourceStore.instance;
-      final installed = store.findByUrl(source.sourceId) != null;
+      // Allow a standalone preview, but never demote an installed source to
+      // a preview when the user deletes it and retries this page.
+      _requireInstalled =
+          _requireInstalled ||
+          widget.requireInstalled ||
+          store.findByUrl(source.sourceId) != null;
+      void checkSource() => LegadoReaderCatalogue.requireEnabled(
+        source,
+        allowUninstalled: !_requireInstalled,
+      );
+      Future<LegadoBookItem?> checkEdition(
+        LegadoBookItem book, {
+        bool resolved = false,
+      }) async {
+        final item = LegadoReaderBridge.toShelfMediaItem(source, book);
+        try {
+          return await LegadoReaderBridge.checkedShelfEdition(
+            item,
+            resolvingConflict: _shelfConflict,
+            renamedFrom:
+                resolved &&
+                    source.ruleBookInfo?.canReName.trim().isNotEmpty == true
+                ? initial
+                : null,
+          );
+        } on LegadoShelfConflict {
+          if (mounted && request == _request) {
+            _conflictAddedAt = ShelfStore.instance.recordOf(item)?.addedAt;
+          }
+          rethrow;
+        }
+      }
+
       final result = await LegadoBookService.withSession(source, () async {
         if (!mounted || request != _request) return null;
-        final enabled = store.findByUrl(source.sourceId)?.enabled;
-        if (!source.enabled ||
-            enabled == false ||
-            (installed && enabled == null)) {
-          throw StateError('书源已停用，请启用或换源');
-        }
+        checkSource();
         LegadoBookItem info;
         List<LegadoChapterItem>? offline;
         try {
           info = await service.bookInfo(source, initial);
-        } catch (_) {
+        } catch (error, stack) {
           if (!mounted || request != _request) return null;
-          if (refresh) rethrow;
-          // Some sources use the book URL itself as the directory. On a detail
-          // failure only reuse a saved directory there, never retry the same URL.
-          offline =
-              initial.tocUrl.trim().isEmpty || source.needsBookInitialization
+          // A failed retry cannot disprove a conflict established by a
+          // previous detail response, even if the list omits the author.
+          if (refresh || _shelfConflict || initial.downloadOnly(source)) {
+            rethrow;
+          }
+          checkSource();
+          LegadoBookItem? saved;
+          try {
+            saved = await checkEdition(initial);
+          } on LegadoShelfConflict {
+            // Keep the actual site error visible alongside the shelf conflict.
+            Error.throwWithStackTrace(error, stack);
+          }
+          if (!mounted || request != _request) return null;
+          checkSource();
+          if (!_canUseSavedDirectory(source, error)) rethrow;
+          info = initial;
+          // A search or discovery row may omit the separate directory URL,
+          // author or latest chapter used to key the saved directory. Only
+          // consult that edition's cache, never request an old address here.
+          if (_requireInstalled && saved != null) {
+            if (saved.sourceUrl != source.sourceId ||
+                saved.downloadOnly(source)) {
+              rethrow;
+            }
+            if (initial.tocUrl.trim().isEmpty) {
+              final candidate = saved.copyWith(
+                requestUrl: initial.requestUrl,
+                ruleVariables: initial.ruleVariables,
+              );
+              offline = await service.cachedToc(source, candidate);
+              if (offline != null && offline.isNotEmpty) info = candidate;
+            }
+          }
+          // The shelf can retain a previous account's directory URL. If the
+          // detail request failed, only the current login's cache is trusted.
+          offline ??=
+              initial.tocUrl.trim().isEmpty ||
+                  source.needsBookInitialization ||
+                  service.hasLoginDirectory(source)
               ? await service.cachedToc(source, initial)
               : await service.toc(source, initial);
           if (offline == null || offline.isEmpty) rethrow;
-          info = initial;
         }
+        if (offline == null) await checkEdition(info, resolved: true);
         if (!mounted || request != _request) return null;
-        final loaded = refresh
+        checkSource();
+        final downloadOnly = info.downloadOnly(source);
+        final loaded = downloadOnly
+            ? const <LegadoChapterItem>[]
+            : refresh
             ? await service.refreshToc(source, info)
             : offline ?? await service.toc(source, info);
-        if (refresh && !loaded.any((chapter) => !chapter.isVolume)) {
+        if (refresh && !downloadOnly && !loaded.any((c) => !c.isVolume)) {
           throw StateError('未找到可读章节');
         }
-        return (info, loaded);
+        return (info, loaded, offline == null);
       });
       if (result == null || !mounted || request != _request) return;
-      final (info, loaded) = result;
+      final (info, loaded, detailLoaded) = result;
+      // Discovery only resumes a saved chapter on the first successful tap.
+      // A retry or a cached directory after detail failure stays on this page.
+      final preferences = BookOpenPreferences.instance;
+      if (discoveryTap) await preferences.load();
+      if (!mounted || request != _request) return;
+      checkSource();
+      final resumeDiscovery =
+          discoveryTap &&
+          detailLoaded &&
+          preferences.directReaderFor(BookOpenEntry.discover) &&
+          _draftCover == null &&
+          !_savingShelf;
       setState(() {
         if (info.scopedBookId != _book.scopedBookId) _resetEdition();
+        _conflictAddedAt = null;
         _book = info;
         _chapters = loaded;
         // A refreshed directory may be shorter or reorder existing chapters.
         _resumeIndex = null;
         _loadingToc = false;
       });
-      if (!refresh && widget.autoOpenReader && loaded.isNotEmpty) {
+      if (info.downloadOnly(source)) return;
+      if (!refresh &&
+          (widget.autoOpenReader || resumeDiscovery) &&
+          loaded.isNotEmpty) {
         await LegadoReaderBridge.openInMainReader(
           context,
           source: _source,
@@ -1933,7 +2775,9 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
         );
         return;
       }
-      await LegadoReaderBridge.rememberBook(_source, info);
+      // An incomplete listing must not overwrite the shelf's full metadata
+      // or the origin needed for restoring chapter variables.
+      if (detailLoaded) await LegadoReaderBridge.rememberBook(_source, info);
       final resumeIndex = await LegadoReaderBridge.savedChapterIndex(
         info.scopedBookId,
         loaded,
@@ -1944,7 +2788,10 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       });
     } catch (e) {
       if (!mounted || request != _request) return;
-      if (!refresh && widget.autoOpenReader) {
+      if (!refresh &&
+          !_shelfConflict &&
+          widget.autoOpenReader &&
+          !_book.downloadOnly(_source)) {
         await LegadoReaderBridge.openOffline(
           context,
           LegadoReaderBridge.toShelfMediaItem(_source, _book),
@@ -1970,16 +2817,28 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     bool current() => mounted && _edition == edition;
     setState(() => _savingShelf = true);
     try {
+      if (_shelfConflict) throw const LegadoShelfConflict();
+      if (_loadingToc && LegadoReaderBridge.isInShelf(_source, _book)) {
+        throw const FormatException('正在核对书架版本，请稍后再试');
+      }
       if (editCover) {
-        final item = LegadoReaderBridge.toShelfMediaItem(_source, _book);
+        final book = _book;
+        final item = LegadoReaderBridge.toShelfMediaItem(_source, book);
         final record = ShelfStore.instance.recordOf(item);
+        if (record != null) {
+          await LegadoReaderBridge.checkedShelfEdition(item);
+          if (!mounted || _edition != edition) return;
+        }
         final draft = await showShelfCoverEditor(
           context,
           item: item,
           saved: record,
           draft: _draftCover,
+          browseCovers: (context) =>
+              showLegadoCoverPicker(context, book: book, item: item),
         );
         if (!current() || draft == null) return;
+        if (_shelfConflict) throw const LegadoShelfConflict();
         if (record == null) {
           if (ShelfStore.instance.containsItem(item)) {
             throw const FormatException('书架记录已变化，请重新操作');
@@ -1991,7 +2850,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           LegadoReaderBridge.toShelfMediaItem(_source, _book),
           draft,
           original: record,
-          stillCurrent: current,
+          stillCurrent: () => current() && !_shelfConflict && !_loadingToc,
         );
       } else {
         final added = await LegadoReaderBridge.toggleShelf(
@@ -2001,6 +2860,11 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
           stillCurrent: current,
         );
         if (!mounted || _edition != edition) return;
+        unawaited(
+          _sourceEvent(
+            added ? LegadoBookEvent.addBookShelf : LegadoBookEvent.delBookShelf,
+          ),
+        );
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(added ? '已加入书架，可缓存章节供离线阅读' : '已移出书架')),
         );
@@ -2032,16 +2896,26 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     final service = widget.service ?? LegadoBookService.instance;
     final source = _source;
     final book = _book;
+    final allowUninstalled = !_requireInstalled;
+    void checkSource() => LegadoReaderCatalogue.requireEnabled(
+      source,
+      allowUninstalled: allowUninstalled,
+    );
     await showDetailReviewsSheet(
       context,
       bookId: book.scopedBookId,
       title: book.name,
       initialComments: const BookCommentPage(hasMore: true),
-      loader: (offset) => service.bookReviews(
-        source,
-        book,
-        cursor: offset == 0 ? null : '$offset',
-      ),
+      loader: (offset) async {
+        checkSource();
+        final page = await service.bookReviews(
+          source,
+          book,
+          cursor: offset == 0 ? null : '$offset',
+        );
+        checkSource();
+        return page;
+      },
     );
   }
 
@@ -2104,6 +2978,38 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   }
 
   Future<void> _openChapter(int index) async {
+    final chapter = _chapters[index];
+    if (chapter.requiresPurchase) {
+      final page = chapter.accessPage(_source);
+      final edition = _edition;
+      final open = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('VIP 章节'),
+          scrollable: true,
+          content: Text(
+            '《${chapter.title}》尚未确认已购。'
+            '${page == null ? '请在原站确认权限。' : '可在浏览器打开 ${page.host} 确认权限。'}'
+            '应用不会自动购买，确认后请刷新目录。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('取消'),
+            ),
+            if (page != null)
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('前往原站'),
+              ),
+          ],
+        ),
+      );
+      if (mounted && open == true && page != null && edition == _edition) {
+        await launchExternalUrl(context, page.toString());
+      }
+      return;
+    }
     await LegadoReaderBridge.openInMainReader(
       context,
       source: _source,
@@ -2150,11 +3056,34 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     );
   }
 
+  Future<void> _sourceEvent(LegadoBookEvent event) async {
+    final edition = _edition;
+    final script = LegadoLocalScript.forBook(_book.scopedBookId);
+    if (script == null) return;
+    final message = await script.dispatch(
+      event,
+      title: _book.name,
+      author: _book.author,
+    );
+    if (message == null || !mounted || edition != _edition) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('书源提示：$message')));
+  }
+
   Widget _actions() {
     return Wrap(
       spacing: 8,
       runSpacing: 6,
       children: [
+        if (_book.downloadUrls.isNotEmpty)
+          FilledButton.icon(
+            key: const Key('legado-file-download'),
+            onPressed: () =>
+                showLegadoFileDownload(context, source: _source, book: _book),
+            icon: const Icon(Icons.download_outlined),
+            label: const Text('下载电子书'),
+          ),
         if (_firstReadable >= 0)
           FilledButton.icon(
             onPressed: () => _openChapter(_resumeIndex ?? _firstReadable),
@@ -2165,17 +3094,40 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                   : '继续阅读 · 第${_chapters.take(_resumeIndex! + 1).where((c) => !c.isVolume).length}章',
             ),
           ),
-        ValueListenableBuilder<int>(
-          valueListenable: ShelfStore.instance.listenable,
-          builder: (context, _, _) {
-            final saved = LegadoReaderBridge.isInShelf(_source, _book);
-            return OutlinedButton.icon(
-              onPressed: _savingShelf ? null : _changeShelf,
-              icon: Icon(saved ? Icons.bookmark : Icons.bookmark_border),
-              label: Text(saved ? '已在书架' : '加入书架'),
-            );
-          },
-        ),
+        if (!_book.downloadOnly(_source))
+          ValueListenableBuilder<int>(
+            valueListenable: ShelfStore.instance.listenable,
+            builder: (context, _, _) {
+              final saved = LegadoReaderBridge.isInShelf(_source, _book);
+              final conflict = _shelfConflict;
+              return OutlinedButton.icon(
+                onPressed: _savingShelf ? null : _changeShelf,
+                icon: Icon(
+                  conflict
+                      ? Icons.info_outline
+                      : saved
+                      ? Icons.bookmark
+                      : Icons.bookmark_border,
+                ),
+                label: Text(
+                  conflict
+                      ? '书架版本不同'
+                      : saved
+                      ? '已在书架'
+                      : '加入书架',
+                ),
+              );
+            },
+          ),
+        if (LegadoLocalScript.forBook(_book.scopedBookId)?.hasButton ?? false)
+          OutlinedButton.icon(
+            key: const Key('legado-detail-source-button'),
+            onPressed: () => _sourceEvent(LegadoBookEvent.clickCustomButton),
+            onLongPress: () =>
+                _sourceEvent(LegadoBookEvent.longClickCustomButton),
+            icon: const Icon(Icons.extension_outlined),
+            label: const Text('书源操作'),
+          ),
         if (_source.ruleComment?.hasReviews ?? false)
           OutlinedButton.icon(
             key: const Key('legado_detail_reviews'),
@@ -2281,7 +3233,7 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                 valueListenable: ShelfStore.instance.listenable,
                 builder: (context, _, _) => ShelfCoverImage(
                   item: draft == null ? item : item.copyWith(cover: draft.link),
-                  editingCover: draft != null,
+                  editingCover: draft != null || _shelfConflict || _loadingToc,
                   width: width,
                   height: height,
                   radius: 10,
@@ -2317,7 +3269,11 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       padding: const EdgeInsets.all(24),
       children: [
         Text(
-          _error == null ? '暂无可读章节' : '加载详情与目录失败：$_error',
+          _error != null
+              ? '加载详情与目录失败：$_error'
+              : _book.downloadOnly(_source)
+              ? '本书提供文件下载。请从简介页下载，导入后可在本地书架查看目录。'
+              : '暂无可读章节',
           textAlign: TextAlign.center,
         ),
         const SizedBox(height: 12),
@@ -2356,12 +3312,18 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                   ? '目录 · 共 $count 章'
                   : _loadingToc
                   ? '目录加载中…'
+                  : _book.downloadOnly(_source)
+                  ? _book.downloadUrls.isEmpty
+                        ? '文件型书籍，暂无可用下载地址'
+                        : '文件型书籍，下载后可在本地书架阅读'
                   : _error == null
                   ? '暂无可读章节'
                   : '加载目录失败',
             ),
             subtitle: current < 0
-                ? null
+                ? _error == null
+                      ? null
+                      : Semantics(liveRegion: true, child: Text(_error!))
                 : Text(
                     _chapters[current].title,
                     maxLines: 1,

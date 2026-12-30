@@ -4,6 +4,7 @@ import '../../models/media_item.dart';
 import '../../models/shuqi_book.dart';
 import '../home/home_design.dart';
 import 'search_media_tile.dart';
+import 'search_title_span.dart';
 
 /// 经典搜索的列表行：无封面，书名 + 一行次级信息。
 ///
@@ -13,11 +14,13 @@ import 'search_media_tile.dart';
 class ClassicSearchResultRow extends StatelessWidget {
   final MediaItem item;
   final VoidCallback onTap;
+  final String query;
 
   const ClassicSearchResultRow({
     super.key,
     required this.item,
     required this.onTap,
+    this.query = '',
   });
 
   @override
@@ -74,6 +77,7 @@ class ClassicSearchResultRow extends StatelessWidget {
         ),
       );
     }
+    final classic = palette.useClassicLayout(context);
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -86,13 +90,15 @@ class ClassicSearchResultRow extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                item.title,
+              Text.rich(
+                searchTitleSpan(item.title, query, palette.accentText),
+                semanticsLabel: item.title,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   color: palette.ink,
                   fontSize: 15,
+                  height: classic ? 1.4 : null,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -104,7 +110,13 @@ class ClassicSearchResultRow extends StatelessWidget {
                 ].join(' · '),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: palette.muted, fontSize: 11.5),
+                style: TextStyle(
+                  color: classic && palette.dark
+                      ? const Color(0xFFB5B1AC)
+                      : palette.muted,
+                  fontSize: classic ? 12 : 11.5,
+                  height: classic ? 1.35 : null,
+                ),
               ),
             ],
           ),

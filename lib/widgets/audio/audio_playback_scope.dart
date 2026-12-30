@@ -15,6 +15,10 @@ class AudioPlaybackScope extends StatefulWidget {
   /// Supplies the cold-start idle capsule. Null disables it.
   final RecentListenLoader? recentListen;
 
+  /// The home resume prompt yields to the existing audio and TTS controls.
+  static ValueNotifier<bool>? homePlayer(BuildContext context) =>
+      context.findAncestorStateOfType<_AudioPlaybackScopeState>()?._homePlayer;
+
   static Future<void> startSystemTts(
     BuildContext context,
     SystemTtsBook book, {
@@ -149,6 +153,8 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
   late final Future<void> Function(NativePlayer) _playGate = _beforePlay;
   late final Future<void> Function() _bossKeyPause = _pauseAllForBossKey;
 
+  final _homePlayer = ValueNotifier(false);
+
   /// Rebuilds the capsule, which lives in the Navigator's Overlay instead of
   /// under this widget.
   final _tick = ValueNotifier<int>(0);
@@ -170,7 +176,11 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     super.initState();
     NativePlayer.beforePlay = _playGate;
     BossKeyService.pauseAudioScope = _bossKeyPause;
-    unawaited(_loadRecent());
+    if (widget.recentListen != null) {
+      // Reserve the slot until history resolves, avoiding a flash of both controls.
+      _homePlayer.value = true;
+      unawaited(_loadRecent().whenComplete(_changed));
+    }
   }
 
   @override
@@ -195,7 +205,6 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     }
     if (!mounted || recent == null || _session != null || _tts != null) return;
     _recent = recent;
-    _changed();
   }
 
   Future<void> _beforePlay(NativePlayer player) async {
@@ -453,8 +462,11 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     SystemTtsPlayback? replacing,
   }) async {
     if (httpRule == null) requireSystemTtsSupport();
+    bool authorized() =>
+        httpRule == null ||
+        identical(httpRule, LegadoHttpTtsStore.instance.selectedRule);
     final next = _queue.then((_) async {
-      if (!mounted || book.chapters.isEmpty) return false;
+      if (!mounted || book.chapters.isEmpty || !authorized()) return false;
       // Rule loading and media ownership are asynchronous. Never replace a
       // newer session or use a position captured before the queue drained.
       if (replacing != null && (replacing.closed || replacing != _tts)) {
@@ -463,7 +475,7 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
       final resumeAt = replacing?.enginePosition;
       await _closeCurrent();
       await _closeTts();
-      if (!mounted) return false;
+      if (!mounted || !authorized()) return false;
       late final SystemTtsPlayback session;
       session = SystemTtsPlayback(
         book,
@@ -646,6 +658,11 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _rebuildPending = false;
       if (!mounted) return;
+      _homePlayer.value =
+          _routes != null &&
+          (_session?._closed == false ||
+              _tts?.closed == false ||
+              _recent != null);
       _tick.value++;
       _toastNewError();
     });
@@ -671,6 +688,7 @@ class _AudioPlaybackScopeState extends State<AudioPlaybackScope> {
     if (tts != null) unawaited(Future<void>.microtask(tts.close));
     _routes?.unmount();
     _routes = null;
+    _homePlayer.dispose();
     _tick.dispose();
     super.dispose();
   }

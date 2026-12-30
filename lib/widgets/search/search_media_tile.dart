@@ -1,3 +1,4 @@
+import 'search_title_span.dart';
 import 'dart:math' as math;
 
 import 'package:cupertino_ui/cupertino_ui.dart';
@@ -6,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../models/media_item.dart';
 import '../../models/shuqi_book.dart';
 import '../../services/app_style_tokens.dart';
+import '../home/home_design.dart';
 import '../home/home_media_card.dart';
 import '../media_card.dart';
 import '../wenku/wenku_archive.dart';
@@ -34,15 +36,23 @@ String searchMediaMeta(MediaItem item) => joinMetaSegments([
 
 /// MediaItem adapter for the upstream `NovelRow` result grammar.
 class SearchNovelRow extends StatelessWidget {
-  const SearchNovelRow({super.key, required this.item, required this.onTap});
+  const SearchNovelRow({
+    super.key,
+    required this.item,
+    this.query = "",
+    required this.onTap,
+  });
 
   final MediaItem item;
+  final String query;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final style = AppStyleTokens.of(context);
+    final palette = HomePalette.of(context);
+    final archive = palette.useArchiveLayout(context);
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
     return Semantics(
       button: true,
@@ -76,14 +86,14 @@ class SearchNovelRow extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (style.showDecorativeCodes) ...[
+                    if (style.showDecorativeCodes && !archive) ...[
                       ArchiveCode(_fileCode(item)),
                       const SizedBox(height: 4),
                     ],
-                    Text(
+                    searchTitleText(
+                      context,
                       item.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
+                      query,
                       style: const TextStyle(
                         fontSize: 15,
                         height: 1.4,
@@ -104,6 +114,10 @@ class SearchNovelRow extends StatelessWidget {
                         color: scheme.onSurfaceVariant,
                       ),
                     ),
+                    if (archive && style.showDecorativeCodes) ...[
+                      const SizedBox(height: 6),
+                      ArchiveCode(_fileCode(item), color: palette.muted),
+                    ],
                   ],
                 ),
               ),
@@ -121,10 +135,12 @@ class SearchBookGridTile extends StatelessWidget {
   const SearchBookGridTile({
     super.key,
     required this.item,
+    this.query = "",
     required this.onTap,
   });
 
   final MediaItem item;
+  final String query;
   final VoidCallback onTap;
 
   @override
@@ -156,10 +172,10 @@ class SearchBookGridTile extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 10),
-                Text(
+                searchTitleText(
+                  context,
                   item.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+                  query,
                   style: const TextStyle(
                     fontSize: 14,
                     height: 1.4,

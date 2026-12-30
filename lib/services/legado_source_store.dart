@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'dart:io' show HttpDate, HttpException;
+import 'dart:math' show Random;
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/legado_book_source.dart';
+import 'legado_login_store.dart';
 
 class LegadoImportOptions {
   const LegadoImportOptions({
@@ -65,22 +67,32 @@ class LegadoImportRow {
 /// Completely isolated from the host app's Fanqie account login state,
 /// bookshelf, reading history, and chapter cache.
 class LegadoSourceStore extends ChangeNotifier {
-  LegadoSourceStore._();
+  LegadoSourceStore._([this._transient = false]);
+  final bool _transient;
 
   static final LegadoSourceStore instance = LegadoSourceStore._();
+  LegadoLoginStore _loginForms = LegadoLoginStore();
+  LegadoLoginStore get loginForms => _loginForms;
+
+  @visibleForTesting
+  set testLoginForms(LegadoLoginStore forms) => _loginForms = forms;
 
   static const _sourcesPrefsKey = 'fq_legado_book_sources_v1';
   static const _activeSourcePrefsKey = 'fq_legado_active_source_url_v1';
   static const _cookiesPrefsPrefix = 'fq_legado_cookies_v1_';
   static const _loginHeaderPrefsPrefix = 'fq_legado_login_header_v1_';
   static const _variablePrefsPrefix = 'fq_legado_variable_v1_';
+  static const _tocSessionPrefix = 'fq_legado_toc_session_v1_';
 
   final List<LegadoBookSource> _sources = [];
   Map<String, LegadoBookSource>? _bookIndex;
   static final _bookIdPattern = RegExp(r'^legado:([0-9a-f]{12}):[0-9a-f]{16}$');
   final Map<String, LegadoSourceCheckResult> _checkResults = {};
+  final Map<String, LegadoBookSource> _checkedSources = {};
   final Map<String, _SourceCookies> _cookieCache = {};
   final Map<String, int> _sessionVersions = {};
+  final _loginVersions = <String, int>{};
+  final _invalidatingToc = <String, int>{};
   final Map<String, String> _loginHeaderCache = {};
   final Map<String, String> _variableCache = {};
 
@@ -99,13 +111,16 @@ class LegadoSourceStore extends ChangeNotifier {
   List<LegadoBookSource> get enabledSources =>
       _sources.where((s) => s.enabled).toList(growable: false);
 
+  List<LegadoBookSource> get searchableSources =>
+      _sources.where((s) => s.canSearchNovels).toList(growable: false);
+
   String? get activeSourceUrl => _activeSourceUrl;
 
   LegadoBookSource? get activeSource {
     final url = _activeSourceUrl;
     if (url == null || url.isEmpty) return null;
     for (final s in _sources) {
-      if (s.sourceId == url && s.enabled) return s;
+      if (s.sourceId == url && s.enabled && s.isTextSource) return s;
     }
     return null;
   }
@@ -264,6 +279,12 @@ class LegadoSourceStore extends ChangeNotifier {
       }
     }
     _activeSourceUrl = active;
+    // Previous versions allowed activating audio, comic and file sources.
+    // Fall back to the default without changing the imported definitions.
+    if (active != null && activeSource == null) {
+      _activeSourceUrl = null;
+      await prefs.remove(_activeSourcePrefsKey);
+    }
     _bookIndex = null;
     _initialized = true;
     notifyListeners();
@@ -394,8 +415,16 @@ class LegadoSourceStore extends ChangeNotifier {
     _bookIndex = null;
     for (final url in invalidate) {
       _checkResults.remove(url);
+      _checkedSources.remove(url);
     }
     _checkResults.addAll(checks);
+    if (checks.isNotEmpty) {
+      for (final source in next) {
+        if (checks.containsKey(source.sourceId)) {
+          _checkedSources[source.sourceId] = source;
+        }
+      }
+    }
     if (_activeSourceUrl != null && activeSource == null) {
       _activeSourceUrl = null;
       try {
@@ -547,28 +576,172 @@ class LegadoSourceStore extends ChangeNotifier {
 
   Future<int> removeAll(Iterable<String> sourceUrls) {
     final selected = sourceUrls.toSet();
-    return _write(() async {
-      final targets = _sources
-          .where((s) => selected.contains(s.sourceId))
-          .toList();
-      if (targets.isEmpty) return 0;
-      await _commit([
-        for (final s in _sources)
-          if (!selected.contains(s.sourceId)) s,
-      ], invalidate: selected);
-      for (final s in targets) {
-        await clearSourceSession(s.sourceKey);
-      }
-      return targets.length;
+    return _write(() => _removeSources(selected));
+  }
+
+  /// Delete only the records shown in a confirmation. A replacement with the
+  /// same ID, including deletion followed by import, belongs to a new snapshot.
+  Future<int> removeUnchangedSources(Iterable<LegadoBookSource> selected) {
+    final snapshot = selected.toList(growable: false);
+    return _write(() {
+      final installed = {
+        for (final source in _sources) source.sourceId: source,
+      };
+      return _removeSources({
+        for (final source in snapshot)
+          if (identical(installed[source.sourceId], source)) source.sourceId,
+      });
     });
+  }
+
+  /// Only the latest published rule failure can authorize cleanup. Metadata
+  /// edits retain their visible check label but invalidate this confirmation.
+  Future<int> removeFailedSources(Iterable<LegadoSourceCheckResult> results) {
+    final snapshot = results.toList(growable: false);
+    return _write(() {
+      final installed = {
+        for (final source in _sources) source.sourceId: source,
+      };
+      return _removeSources({
+        for (final result in snapshot)
+          if (result.failed &&
+              identical(_checkResults[result.sourceUrl], result) &&
+              _checkedSources[result.sourceUrl] != null &&
+              identical(
+                installed[result.sourceUrl],
+                _checkedSources[result.sourceUrl],
+              ))
+            result.sourceUrl,
+      });
+    });
+  }
+
+  /// Legacy named variants can share an identical full URL and definition.
+  /// Ordinary imports already deduplicate IDs. Never merge paths, fragments,
+  /// rule variants, authentication settings, or unknown extension fields.
+  List<LegadoBookSource> duplicateSources(Iterable<LegadoBookSource> scope) {
+    final installed = {for (final source in _sources) source.sourceId: source};
+    return [
+      for (final pair in _duplicatePairs(scope))
+        if (identical(installed[pair.original.sourceId], pair.original) &&
+            identical(installed[pair.copy.sourceId], pair.copy))
+          pair.copy,
+    ];
+  }
+
+  /// Recheck both sides of each confirmed pair inside the edit queue. If the
+  /// original was replaced, removed, or edited, its copy remains installed.
+  Future<int> removeDuplicateSources(
+    Iterable<LegadoBookSource> selected, {
+    required Iterable<LegadoBookSource> scope,
+  }) {
+    final chosen = Set<LegadoBookSource>.identity()..addAll(selected);
+    final pairs = _duplicatePairs(scope);
+    return _write(() {
+      final installed = {
+        for (final source in _sources) source.sourceId: source,
+      };
+      final definitions = Map<LegadoBookSource, String>.identity();
+      String definition(LegadoBookSource source) =>
+          definitions.putIfAbsent(source, () => _duplicateKey(source));
+      return _removeSources({
+        for (final pair in pairs)
+          if (chosen.contains(pair.copy) &&
+              identical(installed[pair.original.sourceId], pair.original) &&
+              identical(installed[pair.copy.sourceId], pair.copy) &&
+              definition(pair.original) == definition(pair.copy))
+            pair.copy.sourceId,
+      });
+    });
+  }
+
+  List<({LegadoBookSource original, LegadoBookSource copy})> _duplicatePairs(
+    Iterable<LegadoBookSource> scope,
+  ) {
+    final byUrl = <String, List<LegadoBookSource>>{};
+    final seen = <String>{};
+    for (final source in scope) {
+      if (!seen.add(source.sourceId)) continue;
+      byUrl.putIfAbsent(source.bookSourceUrl, () => []).add(source);
+    }
+    final pairs = <({LegadoBookSource original, LegadoBookSource copy})>[];
+    for (final sameUrl in byUrl.values) {
+      // The common case has one record per full URL. Avoid serializing large
+      // rule definitions when no duplicate can exist for that address.
+      if (sameUrl.length < 2) continue;
+      final groups = <String, List<LegadoBookSource>>{};
+      for (final source in sameUrl) {
+        groups.putIfAbsent(_duplicateKey(source), () => []).add(source);
+      }
+      for (final group in groups.values) {
+        if (group.length < 2) continue;
+        final original =
+            group.where((source) => source.variantName == null).firstOrNull ??
+            group.first;
+        for (final source in group) {
+          if (!identical(source, original)) {
+            pairs.add((original: original, copy: source));
+          }
+        }
+      }
+    }
+    return pairs;
+  }
+
+  static String _duplicateKey(LegadoBookSource source) {
+    final definition = source.toJson();
+    for (final field in const [
+      'bookSourceName',
+      'bookSourceGroup',
+      'bookSourceComment',
+      'customOrder',
+      'lastUpdateTime',
+      'respondTime',
+      'weight',
+    ]) {
+      definition.remove(field);
+    }
+    return jsonEncode(_orderedJson(definition));
+  }
+
+  static Object? _orderedJson(Object? value) {
+    if (value is Map) {
+      final keys = value.keys.cast<String>().toList()..sort();
+      return {for (final key in keys) key: _orderedJson(value[key])};
+    }
+    if (value is List) return [for (final item in value) _orderedJson(item)];
+    return value;
+  }
+
+  // Called only from an existing write operation so all removal paths share
+  // persistence, active-source invalidation, notifications and session cleanup.
+  Future<int> _removeSources(Set<String> selected) async {
+    final targets = _sources
+        .where((s) => selected.contains(s.sourceId))
+        .toList();
+    if (targets.isEmpty) return 0;
+    await _commit([
+      for (final s in _sources)
+        if (!selected.contains(s.sourceId)) s,
+    ], invalidate: selected);
+    for (final source in targets) {
+      await clearSourceSession(source.sourceKey);
+    }
+    return targets.length;
   }
 
   Future<void> setActiveSource(String? sourceUrl) => _write(() async {
     final norm = (sourceUrl == null || sourceUrl.trim().isEmpty)
         ? null
         : sourceUrl.trim();
-    if (norm != null && findByUrl(norm)?.enabled != true) {
-      throw StateError('该 Legado 书源未安装或未启用');
+    if (norm != null) {
+      final source = findByUrl(norm);
+      if (source == null || !source.enabled) {
+        throw StateError('该 Legado 书源未安装或未启用');
+      }
+      if (!source.isTextSource) {
+        throw StateError('${source.typeLabel}书源暂不支持小说阅读，请切换到文本书源');
+      }
     }
     if (_activeSourceUrl == norm) return;
     final prefs = await _getPrefs();
@@ -595,6 +768,7 @@ class LegadoSourceStore extends ChangeNotifier {
       final result = results[source];
       if (result == null ||
           result.sourceUrl != source.sourceId ||
+          result.issue == LegadoCheckIssue.unsupported ||
           result.issue == LegadoCheckIssue.cancelled) {
         return source;
       }
@@ -654,6 +828,95 @@ class LegadoSourceStore extends ChangeNotifier {
   /// Requests that started before a clear must not restore the old session.
   int sessionVersion(String sourceKey) => _sessionVersions[sourceKey] ?? 0;
 
+  // A rule may clear cookies during loginCheckJs and still return a valid
+  // response. Only a user login or full session clear invalidates that result.
+  int loginVersion(String sourceKey) => _loginVersions[sourceKey] ?? 0;
+
+  /// Opaque ID persisted across restarts, independent of cookie contents.
+  /// If preferences are unavailable online reading can proceed without cache.
+  Future<String?> tocSession(String sourceKey) async {
+    try {
+      final prefs = await _getPrefs();
+      if (_invalidatingToc.containsKey(sourceKey)) return null;
+      final key = '$_tocSessionPrefix$sourceKey';
+      final saved = prefs.getString(key);
+      if (saved != null) return saved;
+      final random = Random.secure();
+      final id = base64UrlEncode(List.generate(16, (_) => random.nextInt(256)));
+      return await prefs.setString(key, id) ? id : null;
+    } catch (error) {
+      debugPrint('书源目录缓存标识不可用 (${error.runtimeType})');
+      return null;
+    }
+  }
+
+  Future<void> _invalidateToc(
+    SharedPreferences prefs,
+    String key,
+    int version,
+  ) async {
+    if (_invalidatingToc[key] != version) return;
+    final cacheKey = '$_tocSessionPrefix$key';
+    if (prefs.containsKey(cacheKey) && !await prefs.remove(cacheKey)) {
+      throw StateError('无法更新目录缓存标识');
+    }
+  }
+
+  /// Isolate script and WebView writes until a user-initiated login completes.
+  /// Failed/cancelled attempts must leave a working session untouched.
+  Future<T> withLoginSession<T>(
+    String key,
+    Future<T> Function(LegadoSourceStore) run, {
+    required bool publish,
+    void Function(int)? onPublished,
+  }) async {
+    final version = sessionVersion(key);
+    void check() {
+      if (sessionVersion(key) != version) throw StateError('登录状态已清除');
+    }
+
+    await hydrateSourceSession(key);
+    check();
+    final cookies = jsonEncode(_cookieCache[key] ?? _SourceCookies());
+    final header = getLoginHeaderSync(key);
+    final variable = getSourceVariableSync(key);
+    final session = LegadoSourceStore._(true);
+    session._cookieCache[key] = _SourceCookies(cookies);
+    session._loginHeaderCache[key] = header;
+    session._variableCache[key] = variable;
+    final result = await run(session);
+    check();
+    if (publish) {
+      // Invalidate disk state before publishing any new credentials. Update
+      // all memory snapshots together before yielding to another request.
+      final prefs = await _getPrefs();
+      check();
+      _invalidatingToc[key] = version;
+      await _invalidateToc(prefs, key, version);
+      check();
+      final encoded = jsonEncode(session._cookieCache[key]);
+      final updated = session.getLoginHeaderSync(key);
+      final value = session.getSourceVariableSync(key);
+      final writes = await Future.wait([
+        if (encoded != cookies)
+          prefs.setString('$_cookiesPrefsPrefix$key', encoded),
+        if (updated != header)
+          prefs.setString('$_loginHeaderPrefsPrefix$key', updated),
+        if (value != variable)
+          prefs.setString('$_variablePrefsPrefix$key', value),
+      ]);
+      check();
+      if (writes.contains(false)) throw StateError('无法保存书源登录状态');
+      if (encoded != cookies) _cookieCache[key] = _SourceCookies(encoded);
+      if (updated != header) _loginHeaderCache[key] = updated;
+      if (value != variable) _variableCache[key] = value;
+      _loginVersions[key] = _sessionVersions[key] = version + 1;
+      _invalidatingToc.remove(key);
+      onPublished?.call(version + 1);
+    }
+    return result;
+  }
+
   Future<_SourceCookies> _loadCookies(String sourceKey) async {
     final cached = _cookieCache[sourceKey];
     if (cached != null) return cached;
@@ -679,6 +942,7 @@ class LegadoSourceStore extends ChangeNotifier {
       _cookieCache[sourceKey]?.header(key) ?? '';
 
   Future<void> _saveCookies(String sourceKey, _SourceCookies cookies) async {
+    if (_transient) return;
     final prefs = await _getPrefs();
     if (_cookieCache[sourceKey] != cookies) return;
     await prefs.setString(
@@ -719,16 +983,21 @@ class LegadoSourceStore extends ChangeNotifier {
     String sourceKey, {
     required bool cookiesOnly,
   }) async {
-    _sessionVersions[sourceKey] = sessionVersion(sourceKey) + 1;
+    final version = _sessionVersions[sourceKey] = sessionVersion(sourceKey) + 1;
+    if (!cookiesOnly) _loginVersions[sourceKey] = version;
     final cleared = _cookieCache[sourceKey] = _SourceCookies();
+    if (_transient) return;
     if (!cookiesOnly) {
       _loginHeaderCache[sourceKey] = '';
       _variableCache[sourceKey] = '';
     }
+    _invalidatingToc[sourceKey] = version;
     final prefs = await _getPrefs();
     // A script can synchronously clear and then set new values. Do not
     // remove a newer write if preferences initialization was still pending.
     await Future.wait([
+      _invalidateToc(prefs, sourceKey, version),
+      if (!cookiesOnly) loginForms.clear(sourceKey),
       if (_cookieCache[sourceKey] == cleared && cleared.header(null).isEmpty)
         prefs.remove('$_cookiesPrefsPrefix$sourceKey'),
       if (!cookiesOnly && _loginHeaderCache[sourceKey] == '')
@@ -736,6 +1005,9 @@ class LegadoSourceStore extends ChangeNotifier {
       if (!cookiesOnly && _variableCache[sourceKey] == '')
         prefs.remove('$_variablePrefsPrefix$sourceKey'),
     ]);
+    if (_invalidatingToc[sourceKey] == version) {
+      _invalidatingToc.remove(sourceKey);
+    }
   }
 
   Future<String> getLoginHeader(String sourceKey) async {
@@ -755,6 +1027,7 @@ class LegadoSourceStore extends ChangeNotifier {
 
   Future<void> putLoginHeader(String sourceKey, String headerJson) async {
     _loginHeaderCache[sourceKey] = headerJson;
+    if (_transient) return;
     final prefs = await _getPrefs();
     if (_loginHeaderCache[sourceKey] != headerJson) return;
     await prefs.setString('$_loginHeaderPrefsPrefix$sourceKey', headerJson);
@@ -777,6 +1050,7 @@ class LegadoSourceStore extends ChangeNotifier {
 
   Future<void> setSourceVariable(String sourceKey, String value) async {
     _variableCache[sourceKey] = value;
+    if (_transient) return;
     final prefs = await _getPrefs();
     if (_variableCache[sourceKey] != value) return;
     await prefs.setString('$_variablePrefsPrefix$sourceKey', value);
@@ -813,8 +1087,12 @@ class LegadoSourceStore extends ChangeNotifier {
     _sources.clear();
     _bookIndex = null;
     _checkResults.clear();
+    _checkedSources.clear();
     _cookieCache.clear();
     _sessionVersions.clear();
+    _loginVersions.clear();
+    _invalidatingToc.clear();
+    _loginForms = LegadoLoginStore();
     _loginHeaderCache.clear();
     _variableCache.clear();
     _activeSourceUrl = null;

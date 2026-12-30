@@ -302,17 +302,30 @@ class AppTheme {
     AppThemeStyle style = AppThemeStyle.archive,
     ThemePackage? package,
   }) {
-    final base = _createBaseTheme(
+    var base = _createBaseTheme(
       brightness,
       einkMode: einkMode,
       oledMode: oledMode,
       style: package?.baseStyle ?? style,
     );
     if (einkMode) return base;
+    final appearance = AppearancePreferences.instance;
+    if (appearance.supportsPredictiveBackSetting &&
+        !appearance.predictiveBack) {
+      // Use Flutter's normal Android transition without its gesture observer.
+      base = base.copyWith(
+        pageTransitionsTheme: PageTransitionsTheme(
+          builders: {
+            ...base.pageTransitionsTheme.builders,
+            TargetPlatform.android: const FadeForwardsPageTransitionsBuilder(),
+          },
+        ),
+      );
+    }
     if (package == null) {
       if (style != AppThemeStyle.expressive) return _controls(base);
       final colors = base.colorScheme;
-      // Preserve predictive back and Cupertino's edge gesture.
+      // Preserve the Android transition preference and Cupertino's edge gesture.
       return _controls(
         base.copyWith(
           dividerTheme: DividerThemeData(
@@ -580,7 +593,7 @@ class AppTheme {
         : minimal
         ? (isDark ? const Color(0xFF111113) : const Color(0xFFF2F3F5))
         : study
-        ? (isDark ? const Color(0xFF17191A) : const Color(0xFFF5F1E8))
+        ? (isDark ? const Color(0xFF151E20) : const Color(0xFFF5F1E8))
         : style == AppThemeStyle.classic
         ? (isDark ? const Color(0xFF151517) : const Color(0xFFF6F6F6))
         : (isDark ? const Color(0xFF191919) : const Color(0xFFF4F3EF));
@@ -589,7 +602,7 @@ class AppTheme {
         : minimal
         ? (isDark ? const Color(0xFF1B1B1E) : Colors.white)
         : study
-        ? (isDark ? const Color(0xFF222527) : const Color(0xFFFBF8F2))
+        ? (isDark ? const Color(0xFF202C2E) : const Color(0xFFFBF8F2))
         : (isDark ? const Color(0xFF242427) : Colors.white);
     final surfaceContainerLow = oled
         ? const Color(0xFF121215)
@@ -612,9 +625,9 @@ class AppTheme {
         ? (isDark ? const Color(0xFFEEE9E0) : const Color(0xFF2B2A27))
         : (isDark ? const Color(0xFFF5F1EB) : const Color(0xFF262522));
     final muted = minimal
-        ? (isDark ? const Color(0xFF9A9AA2) : const Color(0xFF6B7280))
+        ? (isDark ? const Color(0xFF9A9AA2) : const Color(0xFF636A77))
         : study
-        ? (isDark ? const Color(0xFFA8A39B) : const Color(0xFF75706A))
+        ? (isDark ? const Color(0xFFA8A39B) : const Color(0xFF6B655F))
         : (isDark ? const Color(0xFFA7A39E) : const Color(0xFF706C66));
     final line = oled
         ? (minimal ? const Color(0xFF27272C) : const Color(0xFF2E2E34))

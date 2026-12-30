@@ -61,9 +61,11 @@ class ClassicSearchContentToolbar extends StatelessWidget {
   /// 「筛选已加载结果…」提示只在结果态且评分阈值生效、面板收起时跟在工具条下面。
   final bool showRatingHint;
 
+  final Widget? resultOptions;
   final SearchResultLayout? phoneLayout;
   const ClassicSearchContentToolbar({
     this.phoneLayout,
+    this.resultOptions,
     super.key,
     required this.shuqi,
     required this.filtersEnabled,
@@ -180,6 +182,7 @@ class ClassicSearchContentToolbar extends StatelessWidget {
                   )
                 else
                   const Spacer(),
+                ?resultOptions,
                 IconButton(
                   key: const Key('search-layout-toggle'),
                   tooltip: switch (phoneLayout) {
@@ -506,6 +509,7 @@ class ClassicSearchContentToolbar extends StatelessWidget {
                   for (final item in children)
                     _panelOption(
                       palette,
+                      classic: palette.useClassicLayout(context),
                       label: item.label,
                       selected: item.selected,
                       onTap: item.onTap,
@@ -524,6 +528,7 @@ class ClassicSearchContentToolbar extends StatelessWidget {
     required String label,
     required bool selected,
     required VoidCallback onTap,
+    bool classic = false,
   }) {
     return Semantics(
       button: true,
@@ -535,9 +540,17 @@ class ClassicSearchContentToolbar extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           decoration: BoxDecoration(
-            color: selected ? palette.ink : palette.soft,
+            color: selected && classic
+                ? palette.accentText.withValues(alpha: .1)
+                : selected
+                ? palette.ink
+                : palette.soft,
             borderRadius: BorderRadius.circular(14),
-            border: palette.eink
+            border: classic
+                ? Border.all(
+                    color: selected ? palette.accentText : palette.line,
+                  )
+                : palette.eink
                 ? Border.all(
                     color: selected ? palette.ink : palette.line,
                     width: 1,
@@ -550,7 +563,13 @@ class ClassicSearchContentToolbar extends StatelessWidget {
               fontSize: 12,
               height: 1.2,
               fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-              color: selected ? palette.canvas : palette.ink,
+              color: selected && classic
+                  ? (palette.dark
+                        ? const Color(0xFFFF9483)
+                        : const Color(0xFFAC3020))
+                  : selected
+                  ? palette.canvas
+                  : palette.ink,
             ),
           ),
         ),

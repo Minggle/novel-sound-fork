@@ -1,3 +1,4 @@
+import '../search/search_title_span.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 import '../expressive/expressive_motion.dart';
@@ -6,6 +7,7 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../../models/media_item.dart';
 import '../../services/app_style_tokens.dart';
+import '../../services/legado_local_script.dart';
 import '../../services/poster_cache.dart';
 import '../../services/shelf_store.dart';
 import '../../services/theme_package.dart' show ThemePresentation;
@@ -45,6 +47,8 @@ String homeScoreText(double score) => score == score.roundToDouble()
 bool needsBookCoverPipeline(BuildContext context, MediaItem item) {
   if (!usesBookCover(item)) return false;
   if (BookCoverScope.of(context).value.active ||
+      LegadoLocalScript.forBook(item.id)?.image(item.cover, cover: true) !=
+          null ||
       (item.id.trim().isNotEmpty &&
           ShelfStore.instance.editedCoverOf(item) != null)) {
     return true;
@@ -270,6 +274,7 @@ class HomeMediaCard extends StatelessWidget {
 
   /// 书名字号。首页 14.5，其他页面保持原来的 15。
   final double titleSize;
+  final String titleQuery;
 
   /// 书名下面的一行等宽档案编号；null 或经典主题时连同间距一起移除。
   final String? archiveCode;
@@ -283,12 +288,17 @@ class HomeMediaCard extends StatelessWidget {
     this.coverTag,
     this.radius = 12,
     this.titleSize = 15,
+    this.titleQuery = "",
     this.archiveCode,
   });
 
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
+    final classic = palette.useClassicLayout(context);
+    final secondary = classic && palette.dark
+        ? const Color(0xFFB5B1AC)
+        : palette.muted;
     final pixelRatio = MediaQuery.devicePixelRatioOf(context);
     final scaler = MediaQuery.textScalerOf(context);
     final horizontal = PosterGrid.horizontal(context);
@@ -376,10 +386,10 @@ class HomeMediaCard extends StatelessWidget {
           details: [
             SizedBox(
               height: horizontal ? null : scaler.scale(titleSize) * 1.35 * 2,
-              child: Text(
+              child: searchTitleText(
+                context,
                 item.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+                titleQuery,
                 style: TextStyle(
                   fontSize: titleSize,
                   height: 1.35,
@@ -397,7 +407,7 @@ class HomeMediaCard extends StatelessWidget {
                 style: homeCodeStyle(
                   palette,
                   size: homeCardCodeSize,
-                  color: palette.muted,
+                  color: secondary,
                 ),
               ),
             ],
@@ -410,7 +420,7 @@ class HomeMediaCard extends StatelessWidget {
                 style: TextStyle(
                   fontSize: homeCardMetaSize,
                   height: 1.3,
-                  color: palette.muted,
+                  color: secondary,
                 ),
               ),
             ],
