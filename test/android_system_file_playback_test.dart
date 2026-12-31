@@ -1,0 +1,1825 @@
+import 'dart:convert';
+import 'package:fqapp/services/narration_checkpoint.dart';
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:fqapp/models/media_item.dart';
+import 'package:fqapp/services/audio_preferences.dart';
+import 'package:fqapp/services/backend_transport.dart';
+import 'package:fqapp/services/chapter_text_formatter.dart';
+import 'package:fqapp/services/legado_http_tts_cache.dart';
+import 'package:fqapp/services/legado_http_tts_rule.dart';
+import 'package:fqapp/services/legado_http_tts_store.dart';
+import 'package:fqapp/services/legado_http_tts_synthesizer.dart';
+import 'package:fqapp/services/legado_http_tts_voice.dart';
+import 'package:fqapp/services/narration_roles.dart';
+import 'package:fqapp/services/narration_delivery.dart';
+import 'package:fqapp/services/system_tts.dart';
+import 'package:fqapp/services/playback_clock.dart';
+import 'package:fqapp/services/audio_playback_choice.dart';
+import 'package:fqapp/services/system_tts_file_synthesizer.dart';
+import 'package:fqapp/services/system_tts_voice_binding.dart';
+import 'support/controlled_player.dart';
+import 'support/fakes.dart' show MemoryReaderStore;
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  const channel = MethodChannel('fqapp/system_tts');
+  late Directory directory;
+  late List<Map> synths;
+  late List<MethodCall> calls;
+  late List<MethodCall> nativeCalls;
+  var focusGranted = true;
+  late List<ControlledNativePlayer> players;
+  late _Http http;
+  String? blockText;
+  var failSynthesis = false;
+  Completer<String>? pending;
+  String? pendingId;
+  Completer<void>? createGate;
+  Completer<Map<String, Object>>? engineGate;
+  var serial = 0;
+  Map<String, dynamic>? nativeState;
+  Completer<bool>? nativeStartGate;
+  var nativeTime = 0;
+  int? nativeSleepDeadline;
+
+  Future<void> until(bool Function() check) async {
+    for (var i = 0; i < 200 && !check(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(check(), isTrue);
+  }
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    AudioPreferences.instance.resetForTest();
+    await AudioPreferences.instance.load();
+    final store = LegadoHttpTtsStore.instance..resetForTest();
+    await store.load();
+    await store.saveRule(
+      LegadoHttpTtsRule.fromJson({
+        'id': 'web',
+        'name': 'HTTP',
+        'url': 'https://8.8.8.8/?t={{speakTextEncoded}}',
+      }),
+      select: true,
+    );
+    await const SystemTtsPreferences(
+      engine: 'native.a',
+      voice: 'voice-a',
+      rate: 1.5,
+    ).save();
+    TestWidgetsFlutterBinding.instance.handleAppLifecycleStateChanged(
+      AppLifecycleState.resumed,
+    );
+    directory = await Directory.systemTemp.createTemp('system-file-test-');
+    synths = [];
+    calls = [];
+    nativeCalls = [];
+    nativeState = null;
+    nativeStartGate = null;
+    nativeTime = 0;
+    nativeSleepDeadline = null;
+    focusGranted = true;
+    players = [];
+    http = _Http();
+    blockText = null;
+    failSynthesis = false;
+    pending = null;
+    pendingId = null;
+    createGate = null;
+    engineGate = null;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'fileSynthesisSupported') return true;
+      if (call.method == 'engines') {
+        return engineGate?.future ?? {'defaultEngine': 'native.a'};
+      }
+      if (call.method == 'synthesizeFile') {
+        final args = call.arguments as Map;
+        synths.add(args);
+        if ((args['text'] as String).length > 4000) {
+          throw PlatformException(code: 'invalid_text');
+        }
+        if (failSynthesis) throw PlatformException(code: "synthesis_failed");
+        if (args['text'] == blockText) {
+          pendingId = args['id'] as String;
+          pending = Completer<String>();
+          return pending!.future;
+        }
+        final file = File('${directory.path}/stage-${++serial}.wav');
+        await file.writeAsBytes(List.filled(100, 1));
+        return file.path;
+      }
+      if (call.method == 'cancelFileSynthesis' &&
+          (call.arguments as Map)['id'] == pendingId &&
+          pending?.isCompleted == false) {
+        pending!.completeError(PlatformException(code: 'cancelled'));
+      }
+      return null;
+    });
+    for (final name in [
+      'fqapp/native_player',
+      'fqapp/system_tts_events',
+      'plugins.flutter.io/path_provider',
+    ]) {
+      messenger.setMockMethodCallHandler(MethodChannel(name), (call) async {
+        if (name == 'fqapp/native_player') nativeCalls.add(call);
+        if (call.method == 'nativeNarrationRoot') return directory.path;
+        if (call.method == 'nativeNarrationCacheRoot') {
+          return (await Directory(
+            '${directory.path}/native-audio',
+          ).create()).path;
+        }
+        if (call.method == 'nativeNarrationSnapshot') {
+          if (nativeState != null) {
+            final remaining = nativeSleepDeadline == null
+                ? 0
+                : (nativeSleepDeadline! - nativeTime).clamp(0, 1 << 53);
+            nativeState!['sleepRemainingMs'] = remaining;
+            if (nativeSleepDeadline != null && remaining == 0) {
+              nativeState!['wantPlay'] = false;
+              nativeSleepDeadline = null;
+            }
+          }
+          return nativeState == null
+              ? null
+              : Map<String, dynamic>.of(nativeState!);
+        }
+        if (call.method == 'nativeNarrationCancelStart') {
+          if (nativeStartGate?.isCompleted == false) {
+            nativeStartGate!.completeError(
+              PlatformException(code: 'cancelled'),
+            );
+          }
+          return null;
+        }
+        if (call.method == 'nativeNarrationStart') {
+          final args = call.arguments as Map;
+          final requestedDeadline = args['sleepRemainingMs'] == null
+              ? null
+              : nativeTime + (args['sleepRemainingMs'] as int);
+          await nativeStartGate?.future;
+          nativeSleepDeadline = requestedDeadline;
+          final manifest =
+              jsonDecode(
+                    await File('${args['plan']}/manifest.json').readAsString(),
+                  )
+                  as Map;
+          final chapter =
+              jsonDecode(
+                    await File(
+                      '${args['plan']}/${args['chapter']}.json',
+                    ).readAsString(),
+                  )
+                  as Map;
+          nativeState = {
+            'owner': manifest['owner'],
+            'bookId': manifest['bookId'],
+            'plan': args['plan'],
+            'chapterId': chapter['id'],
+            'text': chapter['text'],
+            'start': 0,
+            'end': 2,
+            'wantPlay':
+                args['autoplay'] != false &&
+                (requestedDeadline == null || requestedDeadline > nativeTime),
+            'sleepChapter': args['sleepChapter'] ?? -1,
+            'chapter': args['chapter'],
+            'loading': false,
+            'ended': false,
+          };
+          return true;
+        }
+        if (call.method == 'nativeNarrationCommand') {
+          final args = call.arguments as Map;
+          if (nativeState?['owner'] != args['owner']) return false;
+          if (args['action'] == 'pause') nativeState?['wantPlay'] = false;
+          if (args['action'] == 'play') nativeState?['wantPlay'] = true;
+          if (args['action'] == 'stop') {
+            nativeState = null;
+            nativeSleepDeadline = null;
+          }
+          if (args['action'] == 'sleep') {
+            final remaining = args['positionMs'] as int;
+            nativeSleepDeadline = remaining < 0 ? null : nativeTime + remaining;
+            nativeState!['sleepChapter'] = args['chapter'];
+          }
+          return true;
+        }
+        if (call.method == 'requestNarrationFocus') return focusGranted;
+        return name.endsWith('path_provider') ? directory.path : null;
+      });
+    }
+  });
+  tearDown(() async {
+    if (pending?.isCompleted == false) {
+      pending!.completeError(PlatformException(code: 'cancelled'));
+    }
+    for (final name in [
+      'fqapp/system_tts',
+      'fqapp/native_player',
+      'fqapp/system_tts_events',
+      'plugins.flutter.io/path_provider',
+    ]) {
+      messenger.setMockMethodCallHandler(MethodChannel(name), null);
+    }
+    await directory.delete(recursive: true);
+  });
+
+  Future<SystemTtsPlayback> launch({
+    String body = '甲。乙。丙。丁。',
+    bool httpDefault = false,
+    String? dialogue,
+    String? nextBody,
+    Future<String> Function()? firstLoader,
+    Duration preparationTimeout = const Duration(seconds: 60),
+    Future<void> Function()? handoff,
+    PlaybackClock? clock,
+    NarrationCheckpointStore? checkpointStore,
+    Map<String, dynamic>? restoreCheckpoint,
+    bool paused = false,
+  }) async {
+    final script = NarrationRoles(
+      'file-book',
+      '1',
+      body,
+      httpDefault ? 'http:web' : 'native.a',
+    )..enabled = dialogue != null;
+    if (dialogue != null) script.voices[NarrationRoles.fallback] = dialogue;
+    await script.save();
+    final cache = _TestCache(
+      directory: () async => Directory('${directory.path}/cache'),
+    );
+    final playback = SystemTtsPlayback(
+      SystemTtsBook(
+        bookId: 'file-book',
+        title: '书',
+        startIndex: 0,
+        startOffset: restoreCheckpoint?['offset'] as int? ?? 0,
+        chapters: [
+          Chapter(itemId: '1', title: '', volumeName: ''),
+          if (nextBody != null || firstLoader != null)
+            Chapter(itemId: '2', title: '', volumeName: ''),
+        ],
+        textLoader: firstLoader != null
+            ? (_) => firstLoader()
+            : nextBody == null
+            ? null
+            : (_) async => nextBody,
+        initialContent: ChapterContent.fromPlainText(body),
+        historyStore: MemoryReaderStore(),
+      ),
+      beforePlay: handoff ?? () async {},
+      preparationTimeout: preparationTimeout,
+      clock: clock,
+      checkpointStore: checkpointStore,
+      restoreCheckpoint: restoreCheckpoint,
+      onStop: () {},
+      httpRule: httpDefault ? LegadoHttpTtsStore.instance.selectedRule : null,
+      httpSynthesizer: http,
+      httpCache: cache,
+      httpPlayerFactory: () {
+        final player = ControlledNativePlayer(createGate: createGate);
+        players.add(player);
+        return player;
+      },
+    );
+    addTearDown(() async {
+      await playback.close();
+      // Production writes deliberately do not block close. Drain them before
+      // deleting this test's temporary directory.
+      await until(() => cache.active == 0);
+      await cache.trim();
+      await checkpointStore?.load();
+    });
+    playback.start(
+      paused: paused,
+      resumeAt: firstLoader == null ? null : (index: 1, offset: 0),
+    );
+    return playback;
+  }
+
+  test(
+    'native handoff exports future chapter recipes without pre-rendering audio',
+    () async {
+      final tts = await launch(paused: true, nextBody: '下一章。');
+      await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+      await tts.prepareNativeBackground();
+      expect(tts.nativeBackground, true);
+      expect(tts.wantPlay, true);
+      expect(synths, isEmpty);
+      expect(players, isEmpty);
+      final plan = nativeState!['plan'] as String;
+      final next = jsonDecode(await File('$plan/1.json').readAsString()) as Map;
+      expect(next['text'], '下一章。');
+      expect((next['clips'] as List).first['recipe']['kind'], 'system');
+      final stop = nativeCalls.indexWhere(
+        (c) => c.method == 'stopListenForeground',
+      );
+      final start = nativeCalls.indexWhere(
+        (c) => c.method == 'nativeNarrationStart',
+      );
+      expect(stop, greaterThanOrEqualTo(0));
+      expect(stop, lessThan(start));
+      await tts.pause();
+      expect(tts.wantPlay, false);
+      await tts.resume();
+      expect(tts.wantPlay, true);
+      expect(synths, isEmpty);
+    },
+  );
+
+  test(
+    'native handoff copies the current cache file before carrying millisecond position',
+    () async {
+      final tts = await launch();
+      await until(() => players.isNotEmpty && players.first.playWhenReady);
+      players.first.emitPosition(const Duration(milliseconds: 2345));
+      await tts.prepareNativeBackground();
+      final started =
+          nativeCalls
+                  .lastWhere((c) => c.method == 'nativeNarrationStart')
+                  .arguments
+              as Map;
+      expect(started['positionMs'], 2345);
+      final chapter =
+          jsonDecode(await File('${started['plan']}/0.json').readAsString())
+              as Map;
+      final key = (chapter['clips'] as List).first['key'];
+      expect(await File('${directory.path}/native-audio/$key').length(), 100);
+    },
+  );
+
+  test(
+    'cold native restore remains paused and resumes its saved chapter and milliseconds',
+    () async {
+      final first = await launch(paused: true, nextBody: '第二章。');
+      await until(() => first.spokenText.isNotEmpty && !first.loading);
+      await first.prepareNativeBackground();
+      final plan = nativeState!['plan'] as String;
+      await first.close();
+      await File(
+        '$plan/position.json',
+      ).writeAsString(jsonEncode({'chapter': 1, 'clip': 0, 'positionMs': 765}));
+      final before = nativeCalls.length;
+      final restored = await launch(
+        paused: true,
+        restoreCheckpoint: {'nativePlan': plan},
+      );
+      await until(
+        () => restored.nativeBackground && restored.spokenText == '第二章。',
+      );
+      expect(restored.wantPlay, false);
+      expect(
+        nativeCalls
+            .skip(before)
+            .where((c) => c.method == 'nativeNarrationStart'),
+        isEmpty,
+      );
+      await restored.resume();
+      final started =
+          nativeCalls
+                  .lastWhere((c) => c.method == 'nativeNarrationStart')
+                  .arguments
+              as Map;
+      expect(started['chapter'], 1);
+      expect(started['positionMs'], 765);
+    },
+  );
+
+  test('cancelled chapter export never starts native playback', () async {
+    final gate = Completer<String>();
+    final tts = await launch(paused: true, nextBody: 'next');
+    await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+    // Pause already loaded the current chapter; block the future chapter loader.
+    final blocked = SystemTtsPlayback(
+      SystemTtsBook(
+        bookId: 'cancel-book',
+        title: 'cancel',
+        startIndex: 0,
+        chapters: [
+          Chapter(itemId: '1', title: '', volumeName: ''),
+          Chapter(itemId: '2', title: '', volumeName: ''),
+        ],
+        initialContent: ChapterContent.fromPlainText('第一章。'),
+        textLoader: (_) => gate.future,
+        historyStore: MemoryReaderStore(),
+      ),
+      beforePlay: () async {},
+      onStop: () {},
+    );
+    addTearDown(blocked.close);
+    blocked.start(paused: true);
+    await until(() => blocked.spokenText.isNotEmpty && !blocked.loading);
+    final preparing = blocked.prepareNativeBackground();
+    final assertion = expectLater(preparing, throwsStateError);
+    await until(() => blocked.nativePreparationProgress == '已准备 1 / 2 章');
+    blocked.cancelNativePreparation();
+    gate.complete('第二章。');
+    await assertion;
+    expect(
+      nativeCalls.where((c) => c.method == 'nativeNarrationStart'),
+      isEmpty,
+    );
+    expect(blocked.nativeBackground, false);
+  });
+
+  test(
+    'cancel during foreground readiness cancels the native start before audio adoption',
+    () async {
+      final tts = await launch(paused: true);
+      await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+      nativeStartGate = Completer<bool>();
+      final preparing = tts.prepareNativeBackground();
+      final assertion = expectLater(
+        preparing,
+        throwsA(isA<PlatformException>()),
+      );
+      await until(
+        () => nativeCalls.any((c) => c.method == 'nativeNarrationStart'),
+      );
+      tts.cancelNativePreparation();
+      await assertion;
+      expect(nativeState, isNull);
+      expect(tts.nativeBackground, false);
+      expect(
+        nativeCalls.any((c) => c.method == 'nativeNarrationCancelStart'),
+        true,
+      );
+    },
+  );
+
+  test(
+    'a new Dart controller reconnects to native service without acquiring focus or synthesis',
+    () async {
+      final first = await launch(paused: true, nextBody: '第二章。');
+      await until(() => first.spokenText.isNotEmpty && !first.loading);
+      await first.prepareNativeBackground();
+      final before = nativeCalls.length;
+      final next = await launch(paused: true);
+      await until(() => next.nativeBackground);
+      expect(next.wantPlay, true);
+      expect(next.spokenText, first.spokenText);
+      expect(
+        nativeCalls
+            .skip(before)
+            .where(
+              (c) =>
+                  c.method == 'requestNarrationFocus' ||
+                  c.method == 'nativeNarrationStart',
+            ),
+        isEmpty,
+      );
+      expect(synths, isEmpty);
+    },
+  );
+
+  for (final minutes in [true, false]) {
+    for (final roles in [true, false]) {
+      test(
+        'native takeover and ${roles ? "roles" : "voice/rate"} rebuild retain ${minutes ? "remaining minutes" : "chapter target"}',
+        () async {
+          final tts = await launch(
+            paused: true,
+            nextBody: '第二章。',
+            clock: PlaybackClock(readLocal: () => nativeTime),
+          );
+          await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+          tts.setSleepTimer(
+            minutes
+                ? const SleepTimerChoice.minutes(15)
+                : const SleepTimerChoice.chapters(2),
+          );
+          nativeTime = 120000;
+          await tts.prepareNativeBackground();
+          Map startArgs() =>
+              nativeCalls
+                      .lastWhere((c) => c.method == 'nativeNarrationStart')
+                      .arguments
+                  as Map;
+          expect(startArgs()['sleepRemainingMs'], minutes ? 780000 : null);
+          expect(startArgs()['sleepChapter'], minutes ? -1 : 2);
+          await tts.pause();
+          expect(tts.hasSleepTimer, true);
+          nativeTime += 60000;
+          if (roles) {
+            await tts.applyRoles(tts.roles!.draft()..enabled = true);
+          } else {
+            await tts.applyPreferences(
+              const SystemTtsPreferences(
+                engine: 'native.a',
+                voice: 'voice-b',
+                rate: 1.25,
+              ),
+            );
+          }
+          expect(startArgs()['sleepRemainingMs'], minutes ? 720000 : null);
+          expect(startArgs()['sleepChapter'], minutes ? -1 : 2);
+          await tts.pause();
+          expect(tts.hasSleepTimer, true);
+          if (minutes) {
+            expect(tts.sleepRemaining, const Duration(minutes: 12));
+          } else {
+            expect(tts.sleepChoice.chapters, 2);
+          }
+        },
+      );
+    }
+
+    test(
+      'cold native restore applies a newly selected ${minutes ? "minute" : "chapter"} timer before play',
+      () async {
+        final first = await launch(paused: true, nextBody: '第二章。');
+        await until(() => first.spokenText.isNotEmpty && !first.loading);
+        await first.prepareNativeBackground();
+        final plan = nativeState!['plan'] as String;
+        await first.close();
+        await File('$plan/position.json').writeAsString(
+          jsonEncode({'chapter': 1, 'clip': 0, 'positionMs': 765}),
+        );
+        final restored = await launch(
+          paused: true,
+          restoreCheckpoint: {'nativePlan': plan},
+          clock: PlaybackClock(readLocal: () => nativeTime),
+        );
+        await until(
+          () => restored.nativeBackground && restored.spokenText == '第二章。',
+        );
+        final before = nativeCalls.length;
+        restored.setSleepTimer(
+          minutes
+              ? const SleepTimerChoice.minutes(15)
+              : const SleepTimerChoice.endOfChapter(),
+        );
+        nativeTime = 30000;
+        expect(
+          nativeCalls
+              .skip(before)
+              .where((c) => c.method == 'nativeNarrationStart'),
+          isEmpty,
+        );
+        await restored.resume();
+        final args =
+            nativeCalls
+                    .lastWhere((c) => c.method == 'nativeNarrationStart')
+                    .arguments
+                as Map;
+        expect(args['sleepRemainingMs'], minutes ? 870000 : null);
+        expect(args['sleepChapter'], minutes ? -1 : 2);
+        expect(restored.hasSleepTimer, true);
+      },
+    );
+
+    test(
+      'reconnected native UI reads ${minutes ? "remaining time" : "remaining chapters"} without resetting it',
+      () async {
+        final first = await launch(
+          paused: true,
+          nextBody: '第二章。',
+          clock: PlaybackClock(readLocal: () => nativeTime),
+        );
+        await until(() => first.spokenText.isNotEmpty && !first.loading);
+        await first.prepareNativeBackground();
+        first.setSleepTimer(
+          minutes
+              ? const SleepTimerChoice.minutes(15)
+              : const SleepTimerChoice.chapters(2),
+        );
+        await until(
+          () => nativeCalls.any(
+            (c) =>
+                c.method == 'nativeNarrationCommand' &&
+                (c.arguments as Map)['action'] == 'sleep',
+          ),
+        );
+        nativeTime = 180000;
+        if (!minutes) {
+          nativeState!['chapter'] = 1;
+          nativeState!['chapterId'] = '2';
+        }
+        final before = nativeCalls.length;
+        final next = await launch(
+          paused: true,
+          clock: PlaybackClock(readLocal: () => nativeTime + 10000),
+        );
+        await until(() => next.nativeBackground && next.hasSleepTimer);
+        if (minutes) {
+          expect(next.sleepRemaining, const Duration(minutes: 12));
+        } else {
+          expect(next.sleepChoice.chapters, 1);
+        }
+        expect(
+          nativeCalls
+              .skip(before)
+              .where(
+                (c) =>
+                    c.method == 'nativeNarrationStart' ||
+                    c.method == 'nativeNarrationCommand' &&
+                        (c.arguments as Map)['action'] == 'sleep',
+              ),
+          isEmpty,
+        );
+      },
+    );
+  }
+
+  test(
+    'timer changed during native readiness wins over startup snapshot',
+    () async {
+      final tts = await launch(
+        paused: true,
+        clock: PlaybackClock(readLocal: () => nativeTime),
+      );
+      await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+      tts.setSleepTimer(const SleepTimerChoice.minutes(15));
+      nativeStartGate = Completer<bool>();
+      final preparing = tts.prepareNativeBackground();
+      await until(
+        () => nativeCalls.any((c) => c.method == 'nativeNarrationStart'),
+      );
+      tts.setSleepTimer(const SleepTimerChoice.endOfChapter());
+      nativeStartGate!.complete(true);
+      await preparing;
+      await tts.pause();
+      expect(tts.sleepChoice, const SleepTimerChoice.endOfChapter());
+      expect(nativeState!['sleepChapter'], 1);
+      expect(nativeSleepDeadline, isNull);
+    },
+  );
+
+  test('sleep expiring during native readiness prevents autoplay', () async {
+    final tts = await launch(
+      paused: true,
+      clock: PlaybackClock(readLocal: () => nativeTime),
+    );
+    await until(() => tts.spokenText.isNotEmpty && !tts.loading);
+    tts.setSleepTimer(const SleepTimerChoice.minutes(1));
+    nativeStartGate = Completer<bool>();
+    final preparing = tts.prepareNativeBackground();
+    await until(
+      () => nativeCalls.any((c) => c.method == 'nativeNarrationStart'),
+    );
+    nativeTime += 61000;
+    nativeStartGate!.complete(true);
+    await preparing;
+    expect(nativeState!['wantPlay'], false);
+    expect(tts.wantPlay, false);
+    await tts.pause();
+    expect(tts.hasSleepTimer, false);
+  });
+
+  test(
+    'cold restore stays paused and resumes the same clip at exact milliseconds',
+    () async {
+      final checkpoints = NarrationCheckpointStore(
+        directory: () async => Directory('${directory.path}/checkpoint'),
+      );
+      final original = await launch(checkpointStore: checkpoints);
+      await until(() => players.isNotEmpty && players.first.playing);
+      players.first.emitPosition(const Duration(milliseconds: 1379));
+      await original.pause();
+      final saved = await checkpoints.load();
+      expect(saved?['clipPositionMs'], 1379);
+      await original.close();
+      final count = players.length;
+      await const SystemTtsPreferences(
+        engine: 'native.b',
+        voice: 'voice-b',
+        rate: 2,
+      ).save();
+      nativeCalls.clear();
+      final restored = await launch(
+        checkpointStore: checkpoints,
+        restoreCheckpoint: saved,
+        paused: true,
+      );
+      await until(() => !restored.loading && restored.spokenText.isNotEmpty);
+      expect(restored.wantPlay, isFalse);
+      expect(players.length, count);
+      expect(
+        nativeCalls.where(
+          (c) =>
+              c.method == 'startListenForeground' ||
+              c.method == 'requestNarrationFocus',
+        ),
+        isEmpty,
+      );
+      expect((await checkpoints.load())?['clipPositionMs'], 1379);
+      await restored.resume();
+      await until(() => players.length > count && players.last.playing);
+      expect(players.last.createdStartMs, [1379]);
+      await restored.pause();
+      final resumedCount = players.length;
+      await restored.resume();
+      await until(() => players.length > resumedCount && players.last.playing);
+      expect(restored.rate, 1.5);
+      expect(synths.where((s) => s['engine'] == 'native.b'), isEmpty);
+    },
+  );
+
+  test('slow checkpoint storage cannot delay pause or close', () async {
+    final disk = Completer<Directory>();
+    final checkpoints = NarrationCheckpointStore(directory: () => disk.future);
+    final playback = await launch(checkpointStore: checkpoints);
+    await until(() => players.isNotEmpty && players.first.playing);
+    await playback.pause().timeout(const Duration(seconds: 1));
+    await playback.close().timeout(const Duration(seconds: 1));
+    expect(playback.closed, isTrue);
+    expect(players.first.disposed, isTrue);
+    disk.complete(Directory('${directory.path}/slow-checkpoint'));
+    expect(await checkpoints.load(), isNotNull);
+  });
+
+  test(
+    'changed audio identity rejects a checkpoint millisecond offset',
+    () async {
+      final checkpoints = NarrationCheckpointStore(
+        directory: () async => Directory('${directory.path}/checkpoint'),
+      );
+      final original = await launch(checkpointStore: checkpoints);
+      await until(() => players.isNotEmpty && players.first.playing);
+      players.first.emitPosition(const Duration(milliseconds: 1234));
+      await original.pause();
+      final saved = (await checkpoints.load())!..['clipKey'] = 'obsolete.wav';
+      await original.close();
+      final count = players.length;
+      await launch(restoreCheckpoint: saved);
+      await until(() => players.length > count && players.last.playing);
+      expect(players.last.createdStartMs, isEmpty);
+    },
+  );
+
+  test(
+    'foreground loading precedes synthesis and pause clears play intent',
+    () async {
+      final notices = <Map>[];
+      final gate = Completer<void>();
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('fqapp/native_player'),
+        (call) async {
+          if (call.method == 'requestNarrationFocus') return true;
+          if (call.method == 'startListenForeground') {
+            notices.add(call.arguments as Map);
+            if (!gate.isCompleted) await gate.future;
+          }
+          return null;
+        },
+      );
+      final playback = await launch();
+      await until(() => notices.isNotEmpty);
+      expect(notices.last['playWhenReady'], isTrue);
+      expect(notices.last['playing'], isFalse);
+      expect(synths, isEmpty);
+      gate.complete();
+      await until(() => players.isNotEmpty && players.first.playing);
+      await playback.pause();
+      await until(() => notices.last['playWhenReady'] == false);
+      expect(notices.last['playing'], isFalse);
+    },
+  );
+
+  test('segment and chapter handoff retain foreground play intent', () async {
+    final notices = <Map>[];
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('fqapp/native_player'),
+      (call) async {
+        if (call.method == 'requestNarrationFocus') return true;
+        if (call.method == 'startListenForeground') {
+          notices.add(call.arguments as Map);
+        }
+        return null;
+      },
+    );
+    await launch(body: '甲。乙。', nextBody: '丙。');
+    await until(() => players.isNotEmpty && players.last.playing);
+    players.last.emitCompleted();
+    await until(() => players.length == 2 && players.last.playing);
+    players.last.emitCompleted();
+    await until(() => players.length == 3 && players.last.playing);
+    expect(notices.where((n) => n['playing'] == false), isNotEmpty);
+    expect(notices.every((n) => n['playWhenReady'] == true), isTrue);
+  });
+
+  test(
+    'initial chapter request has foreground ownership before it loads',
+    () async {
+      final notices = <Map>[];
+      final content = Completer<String>();
+      var requested = false;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('fqapp/native_player'),
+        (call) async {
+          if (call.method == 'requestNarrationFocus') return true;
+          if (call.method == 'startListenForeground') {
+            notices.add(call.arguments as Map);
+          }
+          return null;
+        },
+      );
+      final playback = await launch(
+        firstLoader: () {
+          requested = true;
+          expect(notices, isNotEmpty);
+          expect(notices.last['playWhenReady'], isTrue);
+          expect(notices.last['playing'], isFalse);
+          return content.future;
+        },
+      );
+      await until(() => requested);
+      await playback.pause();
+      await until(() => notices.last['playWhenReady'] == false);
+      content.complete('甲。');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(synths, isEmpty);
+      expect(players, isEmpty);
+    },
+  );
+
+  test(
+    'synthesis failure clears foreground play intent and close stops service',
+    () async {
+      final notices = <Map>[];
+      var stopped = false;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('fqapp/native_player'),
+        (call) async {
+          if (call.method == 'requestNarrationFocus') return true;
+          if (call.method == 'startListenForeground') {
+            notices.add(call.arguments as Map);
+          }
+          if (call.method == 'stopListenForeground') stopped = true;
+          return null;
+        },
+      );
+      failSynthesis = true;
+      final playback = await launch();
+      await until(() => playback.error != null);
+      await until(
+        () => notices.isNotEmpty && notices.last['playWhenReady'] == false,
+      );
+      expect(notices.last['playing'], isFalse);
+      await playback.close();
+      expect(stopped, isTrue);
+    },
+  );
+
+  Future<void> focusEvent(String action, {String? owner}) async {
+    final current = nativeCalls.lastWhere(
+      (c) => c.method == 'requestNarrationFocus',
+    );
+    final done = Completer<void>();
+    messenger.handlePlatformMessage(
+      'fqapp/native_player',
+      const StandardMethodCodec().encodeMethodCall(
+        MethodCall('onNotificationAction', {
+          'owner': owner ?? (current.arguments as Map)['owner'],
+          'action': action,
+        }),
+      ),
+      (_) => done.complete(),
+    );
+    await done.future;
+  }
+
+  test(
+    'temporary focus loss cancels prefetch and resumes exact cached position',
+    () async {
+      blockText = '乙。';
+      final playback = await launch();
+      await until(
+        () => players.isNotEmpty && players.first.playing && pending != null,
+      );
+      players.first.emitPosition(const Duration(milliseconds: 1379));
+      await focusEvent('interruptionPause');
+      await until(() => !playback.wantPlay && players.first.disposed);
+      expect(pending!.isCompleted, isTrue);
+      await until(
+        () =>
+            nativeCalls
+                .where((c) => c.method == 'startListenForeground')
+                .last
+                .arguments['playWhenReady'] ==
+            false,
+      );
+      expect(
+        nativeCalls.where((c) => c.method == 'releaseNarrationFocus'),
+        isEmpty,
+      );
+      blockText = null;
+      final firstClipCount = synths.where((s) => s['text'] == '甲。').length;
+      await focusEvent('interruptionResume');
+      await until(() => players.length == 2 && players.last.playing);
+      expect(players.last.createdStartMs, [1379]);
+      expect(synths.where((s) => s['text'] == '甲。').length, firstClipCount);
+    },
+  );
+
+  Future<void> serviceStopped({String? owner, int? revision}) async {
+    final args =
+        nativeCalls
+                .lastWhere((c) => c.method == 'startListenForeground')
+                .arguments
+            as Map;
+    final done = Completer<void>();
+    messenger.handlePlatformMessage(
+      'fqapp/native_player',
+      const StandardMethodCodec().encodeMethodCall(
+        MethodCall('onNotificationAction', {
+          'owner': owner ?? args['owner'],
+          'clientRevision': revision ?? args['clientRevision'],
+          'action': 'serviceStopped',
+        }),
+      ),
+      (_) => done.complete(),
+    );
+    await done.future;
+  }
+
+  test(
+    'service exit closes playback and cancels prefetch with no UI callback',
+    () async {
+      blockText = '乙。';
+      final playback = await launch();
+      await until(
+        () => players.isNotEmpty && players.first.playing && pending != null,
+      );
+      await serviceStopped();
+      await until(() => playback.closed);
+      await playback.close();
+      expect(playback.closed, isTrue);
+      expect(playback.wantPlay, isFalse);
+      expect(players.first.disposed, isTrue);
+      expect(pending!.isCompleted, isTrue);
+      expect(
+        nativeCalls.where((c) => c.method == 'releaseNarrationFocus'),
+        isNotEmpty,
+      );
+      final count = players.length;
+      await focusEvent('interruptionResume');
+      await serviceStopped();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(players.length, count);
+    },
+  );
+
+  for (final text in ['甲。', '乙。']) {
+    test(
+      'service exit cancels HTTP request for $text and rejects late audio',
+      () async {
+        http.blockText = text;
+        final playback = await launch(httpDefault: true);
+        await until(() => http.pendingRequest != null);
+        await serviceStopped();
+        await until(() => playback.closed && http.pendingRequest!.isCancelled);
+        http.release.complete();
+        await playback.close();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(players.every((p) => p.disposed), isTrue);
+        expect(playback.wantPlay, isFalse);
+      },
+    );
+  }
+
+  test(
+    'service exit cancels synthesis before a slow focus release completes',
+    () async {
+      blockText = '甲。';
+      final playback = await launch();
+      await until(() => pending != null);
+      final release = Completer<void>();
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('fqapp/native_player'),
+        (call) async {
+          nativeCalls.add(call);
+          if (call.method == 'releaseNarrationFocus') await release.future;
+          return null;
+        },
+      );
+      addTearDown(() {
+        if (!release.isCompleted) release.complete();
+      });
+      await serviceStopped();
+      await until(() => playback.closed && pending!.isCompleted);
+      expect(players, isEmpty);
+      release.complete();
+      await playback.close();
+    },
+  );
+
+  test(
+    'stale service exit cannot close a newer notification or owner',
+    () async {
+      final playback = await launch();
+      await until(() => players.isNotEmpty && players.first.playing);
+      await serviceStopped(owner: 'retired-owner');
+      await serviceStopped(revision: -1);
+      expect(playback.closed, isFalse);
+      expect(players.first.playing, isTrue);
+      await serviceStopped();
+      await until(() => playback.closed);
+    },
+  );
+
+  test(
+    'service exit during chapter loading rejects the late chapter result',
+    () async {
+      final chapter = Completer<String>();
+      var loading = false;
+      final playback = await launch(
+        firstLoader: () {
+          loading = true;
+          return chapter.future;
+        },
+      );
+      await until(
+        () =>
+            loading &&
+            nativeCalls.any((c) => c.method == 'startListenForeground'),
+      );
+      await serviceStopped();
+      await until(() => playback.closed);
+      chapter.complete('下一章。');
+      await playback.close();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(players, isEmpty);
+      expect(synths, isEmpty);
+    },
+  );
+
+  test('service exit while paused still closes the session', () async {
+    final playback = await launch();
+    await until(() => players.isNotEmpty && players.first.playing);
+    await playback.pause();
+    await serviceStopped();
+    await until(() => playback.closed);
+  });
+
+  test(
+    'manual pause during interruption prevents gain from restarting speech',
+    () async {
+      final playback = await launch();
+      await until(() => players.isNotEmpty && players.first.playing);
+      await focusEvent('interruptionPause');
+      await until(() => !playback.wantPlay && players.first.disposed);
+      await playback.pause();
+      await focusEvent('interruptionResume');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(playback.wantPlay, isFalse);
+      expect(players.length, 1);
+      expect(
+        nativeCalls.where((c) => c.method == 'releaseNarrationFocus'),
+        isNotEmpty,
+      );
+    },
+  );
+
+  test('focus gain waits for interrupted decoder release', () async {
+    final playback = await launch();
+    await until(() => players.isNotEmpty && players.first.playing);
+    final release = players.first.releaseGate = Completer<void>();
+    players.first.emitPosition(const Duration(milliseconds: 987));
+    await focusEvent('interruptionPause');
+    await focusEvent('interruptionResume');
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(players.length, 1);
+    release.complete();
+    await until(() => players.length == 2 && players.last.playing);
+    expect(playback.wantPlay, isTrue);
+    expect(players.last.createdStartMs, [987]);
+  });
+
+  test(
+    'earphone removal during synthesis cancels work and never auto resumes',
+    () async {
+      blockText = '甲。';
+      final playback = await launch();
+      await until(() => pending != null);
+      await focusEvent('interruptionStop');
+      await until(() => !playback.wantPlay && pending!.isCompleted);
+      await focusEvent('interruptionResume');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(players, isEmpty);
+      expect(playback.wantPlay, isFalse);
+      expect(
+        nativeCalls.where((c) => c.method == 'releaseNarrationFocus'),
+        isNotEmpty,
+      );
+    },
+  );
+
+  test(
+    'denied focus prevents synthesis and stale owner cannot pause playback',
+    () async {
+      focusGranted = false;
+      final playback = await launch();
+      await until(
+        () => nativeCalls.any((c) => c.method == 'releaseNarrationFocus'),
+      );
+      expect(synths, isEmpty);
+      expect(playback.wantPlay, isFalse);
+      focusGranted = true;
+      await playback.resume();
+      await until(() => players.isNotEmpty && players.first.playing);
+      await focusEvent('interruptionStop', owner: 'retired-owner');
+      expect(playback.wantPlay, isTrue);
+    },
+  );
+
+  test(
+    'late gain cannot reacquire focus while another interruption is active',
+    () async {
+      final playback = await launch();
+      await until(() => players.isNotEmpty && players.first.playing);
+      await focusEvent('interruptionPause');
+      await until(() => players.first.disposed);
+      focusGranted = false;
+      await focusEvent('interruptionResume');
+      await until(
+        () => nativeCalls.any(
+          (c) =>
+              c.method == 'requestNarrationFocus' &&
+              c.arguments['resumeOnly'] == true,
+        ),
+      );
+      await until(() => !playback.wantPlay);
+      expect(
+        nativeCalls.where((c) => c.method == 'releaseNarrationFocus'),
+        isEmpty,
+      );
+      expect(players.length, 1);
+      focusGranted = true;
+      await focusEvent('interruptionResume');
+      await until(() => players.length == 2 && players.last.playing);
+    },
+  );
+
+  test(
+    'noisy callback pauses file playback even without a foreground service',
+    () async {
+      await AudioPreferences.instance.setBackgroundPlayback(false);
+      final playback = await launch();
+      await until(() => players.isNotEmpty && players.first.playing);
+      final done = Completer<void>();
+      messenger.handlePlatformMessage(
+        'fqapp/native_player',
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('onAudioBecomingNoisy'),
+        ),
+        (_) => done.complete(),
+      );
+      await done.future;
+      await until(() => !playback.wantPlay && players.first.disposed);
+      expect(
+        nativeCalls.where((c) => c.method == 'releaseNarrationFocus'),
+        isNotEmpty,
+      );
+    },
+  );
+
+  test(
+    'focus loss during chapter decoder creation cannot start stale audio',
+    () async {
+      final playback = await launch(body: '甲。', nextBody: '乙。');
+      await until(() => players.isNotEmpty && players.first.playing);
+      final gate = createGate = Completer<void>();
+      players.first.emitCompleted();
+      await until(() => players.length == 2);
+      await focusEvent('interruptionPause');
+      await until(() => !playback.wantPlay && players[1].disposed);
+      createGate = null;
+      gate.complete();
+      await focusEvent('interruptionResume');
+      await until(() => players.length == 3 && players.last.playing);
+      expect(players[1].calls.where((c) => c == 'play'), isEmpty);
+      expect(playback.index, 1);
+    },
+  );
+
+  test(
+    'interruption during completed clip release keeps the next sentence boundary',
+    () async {
+      final playback = await launch(body: '甲。乙。');
+      await until(() => players.isNotEmpty && players.first.playing);
+      final release = players.first.releaseGate = Completer<void>();
+      players.first.emitCompleted();
+      await until(() => players.first.calls.contains('dispose'));
+      await focusEvent('interruptionPause');
+      expect(playback.spokenOffset, 2);
+      release.complete();
+      await focusEvent('interruptionResume');
+      await until(() => players.length == 2 && players.last.playing);
+      expect(playback.spokenOffset, 2);
+    },
+  );
+
+  test(
+    'whole preparation deadline covers handoff and permits a clean retry',
+    () async {
+      final handoff = Completer<void>();
+      final playback = await launch(
+        preparationTimeout: const Duration(milliseconds: 500),
+        handoff: () => handoff.future,
+      );
+      await until(() => playback.error != null);
+      expect(playback.wantPlay, isFalse);
+      expect(synths, isEmpty);
+      handoff.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(players, isEmpty);
+      await playback.resume();
+      await until(() => players.isNotEmpty && players.last.playing);
+    },
+  );
+
+  test(
+    'late foreground receipt cannot restart an expired preparation',
+    () async {
+      final ready = Completer<void>();
+      var stopped = false;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('fqapp/native_player'),
+        (call) async {
+          if (call.method == 'startListenForeground') await ready.future;
+          if (call.method == 'stopListenForeground') stopped = true;
+          if (call.method == 'requestNarrationFocus') return true;
+          return null;
+        },
+      );
+      final playback = await launch(
+        preparationTimeout: const Duration(milliseconds: 500),
+      );
+      await until(() => playback.error != null && stopped);
+      ready.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(synths, isEmpty);
+      expect(playback.wantPlay, isFalse);
+      expect(playback.loading, isFalse);
+    },
+  );
+
+  test('foreground start rejection stops loading before synthesis', () async {
+    messenger.setMockMethodCallHandler(
+      const MethodChannel('fqapp/native_player'),
+      (call) async {
+        if (call.method == 'startListenForeground') {
+          throw PlatformException(code: 'FOREGROUND_SERVICE_NOT_ALLOWED');
+        }
+        return null;
+      },
+    );
+    final playback = await launch();
+    await until(() => playback.error != null);
+    expect(playback.wantPlay, isFalse);
+    expect(playback.loading, isFalse);
+    expect(synths, isEmpty);
+  });
+
+  test(
+    'preparation timeout cancels a pending decoder and ignores late creation',
+    () async {
+      final gate = createGate = Completer<void>();
+      final playback = await launch(
+        preparationTimeout: const Duration(milliseconds: 500),
+      );
+      await until(() => players.isNotEmpty);
+      await until(() => playback.error != null && players.first.disposed);
+      gate.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(players.first.calls.contains('play'), isFalse);
+      expect(playback.wantPlay, isFalse);
+    },
+  );
+
+  test(
+    'close does not wait for a foreground receipt that never arrives',
+    () async {
+      final ready = Completer<void>();
+      var requested = false;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('fqapp/native_player'),
+        (call) async {
+          if (call.method == 'startListenForeground') {
+            requested = true;
+            await ready.future;
+          }
+          return null;
+        },
+      );
+      final playback = await launch();
+      await until(() => requested);
+      await playback.close().timeout(const Duration(seconds: 1));
+      ready.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(synths, isEmpty);
+      expect(playback.closed, isTrue);
+    },
+  );
+
+  test(
+    'sleep deadline follows monotonic elapsed time and expires once',
+    () async {
+      var elapsed = 0;
+      final playback = await launch(
+        clock: PlaybackClock(readLocal: () => elapsed),
+      );
+      await until(() => players.isNotEmpty && players.first.playing);
+      playback.setSleepTimer(const SleepTimerChoice.minutes(1));
+      elapsed = 20000;
+      expect(playback.sleepRemaining, const Duration(seconds: 40));
+      elapsed = 61000;
+      await until(() => !playback.wantPlay);
+      expect(playback.hasSleepTimer, isFalse);
+      expect(
+        nativeCalls.where((c) => c.method == 'releaseNarrationFocus').length,
+        1,
+      );
+    },
+  );
+
+  test('successful playback cancels the preparation deadline', () async {
+    final playback = await launch(
+      preparationTimeout: const Duration(milliseconds: 500),
+    );
+    await until(() => players.isNotEmpty && players.last.playing);
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    expect(playback.error, isNull);
+    expect(playback.wantPlay, isTrue);
+  });
+
+  test(
+    'pause cancels preparation timeout while the foreground receipt is pending',
+    () async {
+      final ready = Completer<void>();
+      var requested = false;
+      var cancelled = false;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('fqapp/native_player'),
+        (call) async {
+          if (call.method == 'cancelListenForegroundStart') cancelled = true;
+          if (call.method == 'startListenForeground') {
+            requested = true;
+            await ready.future;
+          }
+          return null;
+        },
+      );
+      final playback = await launch(
+        preparationTimeout: const Duration(milliseconds: 500),
+      );
+      await until(() => requested);
+      await playback.pause();
+      await until(() => cancelled);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(playback.error, isNull);
+      ready.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(synths, isEmpty);
+      expect(playback.wantPlay, isFalse);
+    },
+  );
+
+  test(
+    'transition deadline also covers release of the completed decoder',
+    () async {
+      final playback = await launch(
+        body: '甲。乙。',
+        preparationTimeout: const Duration(milliseconds: 500),
+      );
+      await until(() => players.isNotEmpty && players.first.playing);
+      final release = players.first.releaseGate = Completer<void>();
+      players.first.emitCompleted();
+      await until(() => playback.error != null);
+      expect(playback.wantPlay, isFalse);
+      release.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(players.length, 1);
+    },
+  );
+
+  test('overlapping preferences keep the latest default engine', () async {
+    final playback = await launch(
+      body: '甲。“你好。”乙。',
+      httpDefault: true,
+      dialogue: const SystemTtsVoiceBinding(voice: 'role-voice').encode(),
+    );
+    await until(
+      () => players.isNotEmpty && players.first.playing && synths.isNotEmpty,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    engineGate = Completer<Map<String, Object>>();
+    final older = playback.applyPreferences(
+      const SystemTtsPreferences(engine: null, voice: 'voice-a', rate: 1.5),
+    );
+    await until(() => calls.any((c) => c.method == 'engines'));
+    const latest = SystemTtsPreferences(
+      engine: 'native.b',
+      voice: 'voice-a',
+      rate: 1.5,
+    );
+    await latest.save();
+    await playback.applyPreferences(latest);
+    engineGate!.complete({'defaultEngine': 'native.a'});
+    await older;
+    engineGate = null;
+    players.first.emitCompleted();
+    await until(() => players.length == 2 && players.last.playing);
+    expect(
+      synths.last['engine'],
+      'native.b',
+      reason: 'latest explicit engine must own subsequent system-role audio',
+    );
+  });
+
+  test(
+    'repeated default-engine changes only publish the latest query',
+    () async {
+      final playback = await launch(
+        body: '甲。“你好。”乙。',
+        httpDefault: true,
+        dialogue: const SystemTtsVoiceBinding(voice: 'role-voice').encode(),
+      );
+      await until(
+        () => players.isNotEmpty && players.first.playing && synths.isNotEmpty,
+      );
+      final oldGate = engineGate = Completer<Map<String, Object>>();
+      final count = calls.where((c) => c.method == 'engines').length;
+      const defaults = SystemTtsPreferences(voice: 'voice-a', rate: 1.5);
+      final older = playback.applyPreferences(defaults);
+      await until(
+        () => calls.where((c) => c.method == 'engines').length > count,
+      );
+      final newGate = engineGate = Completer<Map<String, Object>>();
+      final newer = playback.applyPreferences(defaults);
+      await until(
+        () => calls.where((c) => c.method == 'engines').length > count + 1,
+      );
+      newGate.complete({'defaultEngine': 'native.b'});
+      await newer;
+      oldGate.completeError(PlatformException(code: 'obsolete_query_failed'));
+      await older;
+      engineGate = null;
+      players.first.emitCompleted();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(synths.last['engine'], 'native.b');
+      expect(playback.error, isNull);
+    },
+  );
+
+  for (final suffix in ['。', '。”」']) {
+    test(
+      'system file playback accepts sentence boundary punctuation $suffix',
+      () async {
+        final text = '${'甲' * 300}$suffix';
+        final playback = await launch(body: text);
+        await until(
+          () =>
+              playback.error != null ||
+              players.isNotEmpty && players.first.playing,
+        );
+        expect(playback.error, isNull);
+        expect(players.single.playing, isTrue);
+        expect(synths.single['text'], text);
+      },
+    );
+  }
+
+  test(
+    'Android default system voice synthesizes and prefetches files without speak',
+    () async {
+      final playback = await launch();
+      await until(() => synths.length >= 3 && players.first.playing);
+      expect(playback.usesSystemAudioFiles, isTrue);
+      expect(synths.map((a) => a['text']), ['甲。', '乙。', '丙。']);
+      expect(synths.first, containsPair('engine', 'native.a'));
+      expect(synths.first, containsPair('voice', 'voice-a'));
+      expect(synths.first, containsPair('rate', 1.5));
+      expect(players.first.rate, 1);
+      expect(
+        calls.where((c) => c.method == 'speak' || c.method == 'initialize'),
+        isEmpty,
+      );
+      players.first.emitCompleted();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(synths.where((a) => a['text'] == '乙。'), hasLength(1));
+      expect(http.texts, isEmpty);
+      await until(() => synths.length >= 4);
+      expect(synths.last['text'], '丁。');
+    },
+  );
+
+  test(
+    'pause restores exact milliseconds and reuses cache through decoder creation',
+    () async {
+      final playback = await launch(body: '甲。');
+      await until(() => players.isNotEmpty && players.first.playing);
+      players.first.emitDuration(const Duration(seconds: 5));
+      players.first.emitPosition(const Duration(milliseconds: 1739));
+      await playback.pause();
+      createGate = Completer<void>();
+      final resuming = playback.resume();
+      await until(() => players.length == 2);
+      final pausing = playback.pause();
+      createGate!.complete();
+      await pausing;
+      await resuming;
+      createGate = null;
+      await playback.resume();
+      await until(() => players.length == 3 && players.last.playing);
+      expect(players.last.createdStartMs, [1739]);
+      expect(synths, hasLength(1));
+    },
+  );
+
+  test(
+    'pause cancels active prefetch and does not synthesize queued work',
+    () async {
+      blockText = '乙。';
+      final playback = await launch();
+      await until(() => pending != null && players.first.playing);
+      await playback.pause();
+      await until(() => pending!.isCompleted);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(synths.map((a) => a['text']), ['甲。', '乙。']);
+      expect(players, hasLength(1));
+      expect(calls.any((c) => c.method == 'cancelFileSynthesis'), isTrue);
+      blockText = null;
+      await playback.resume();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(synths.where((a) => a['text'] == '甲。'), hasLength(1));
+    },
+  );
+
+  for (final httpDefault in [false, true]) {
+    test(
+      'mixed file playback keeps providers separate, HTTP default=$httpDefault',
+      () async {
+        await launch(
+          body: '甲。“你好。”乙。',
+          httpDefault: httpDefault,
+          dialogue: httpDefault
+              ? const SystemTtsVoiceBinding(
+                  engine: 'native.b',
+                  voice: 'voice-b',
+                ).encode()
+              : const HttpTtsVoiceBinding('web').encode(),
+        );
+        await until(() => players.isNotEmpty && players.first.playing);
+        players.first.emitCompleted();
+        await until(() => players.length == 2 && players.last.playing);
+        players.last.emitCompleted();
+        await until(() => players.length == 3 && players.last.playing);
+        expect(http.texts, httpDefault ? ['甲。', '乙。'] : ['“你好。”']);
+        expect(
+          synths.map((a) => a['text']),
+          httpDefault ? ['“你好。”'] : ['甲。', '乙。'],
+        );
+        if (httpDefault) expect(synths.single['engine'], 'native.b');
+        expect(calls.where((c) => c.method == 'speak'), isEmpty);
+      },
+    );
+  }
+
+  test(
+    'pitch changes invalidate paused audio; decoder failures regenerate cache',
+    () async {
+      final playback = await launch(body: '甲。');
+      await until(() => players.isNotEmpty && players.first.playing);
+      await playback.pause();
+      await const SystemTtsPreferences(
+        engine: 'native.a',
+        voice: 'voice-a',
+        rate: 1.5,
+        pitch: 1.2,
+      ).save();
+      await playback.applyPreferences(
+        const SystemTtsPreferences(
+          engine: 'native.a',
+          voice: 'voice-a',
+          rate: 1.5,
+          pitch: 1.2,
+        ),
+      );
+      await playback.resume();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(synths, hasLength(2));
+      expect(synths.last['pitch'], 1.2);
+      players.last.errors.add(StateError('bad audio'));
+      await until(() => !playback.wantPlay && players.last.disposed);
+      await playback.resume();
+      await until(() => players.length == 3 && players.last.playing);
+      expect(synths, hasLength(3));
+    },
+  );
+
+  test(
+    'changing default engine while paused cannot reuse the old engine clip',
+    () async {
+      final playback = await launch(body: '甲。');
+      await until(() => players.isNotEmpty && players.first.playing);
+      await playback.pause();
+      const prefs = SystemTtsPreferences(
+        engine: 'native.b',
+        voice: 'voice-b',
+        rate: 1.5,
+      );
+      await prefs.save();
+      await playback.applyPreferences(prefs);
+      await playback.resume();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(synths.map((a) => a['engine']), ['native.a', 'native.b']);
+      expect(synths.last['voice'], 'voice-b');
+    },
+  );
+
+  test(
+    'next chapter system audio is prewarmed and reused on advance',
+    () async {
+      await launch(body: '甲。', nextBody: '乙。');
+      final key = SystemTtsFileSynthesizer.key(
+        text: '乙。',
+        engine: 'native.a',
+        voice: 'voice-a',
+        rate: 1.5,
+        pitch: 1,
+      );
+      await until(() => File('${directory.path}/cache/$key.wav').existsSync());
+      players.first.emitCompleted();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(synths.where((a) => a['text'] == '乙。'), hasLength(1));
+    },
+  );
+
+  test(
+    'system sample uses the same file provider and can be cancelled',
+    () async {
+      final playback = await launch(body: '甲。');
+      await until(() => players.isNotEmpty && players.first.playing);
+      final sampling = playback
+          .sampleRole(
+            const SystemTtsVoiceBinding(
+              engine: 'native.b',
+              voice: 'voice-b',
+            ).encode(),
+          )
+          .catchError((Object _) {});
+      await until(() => players.length == 2 && players.last.playing);
+      expect(synths.last['text'], '你好，这是我的声音。');
+      expect(synths.last['engine'], 'native.b');
+      expect(players.last.rate, 1);
+      await playback.stopRoleSample();
+      await sampling.catchError((Object _) {});
+      expect(players.last.disposed, isTrue);
+      expect(playback.wantPlay, isFalse);
+      expect(calls.where((c) => c.method == 'speak'), isEmpty);
+    },
+  );
+
+  test(
+    'failed system synthesis pauses and never falls back to HTTP or direct speak',
+    () async {
+      failSynthesis = true;
+      final playback = await launch(body: '甲。');
+      await until(() => playback.error != null);
+      expect(playback.wantPlay, isFalse);
+      expect(players, isEmpty);
+      expect(http.texts, isEmpty);
+      expect(calls.where((c) => c.method == 'speak'), isEmpty);
+      failSynthesis = false;
+      await playback.resume();
+      await until(() => players.isNotEmpty && players.first.playing);
+    },
+  );
+
+  test(
+    'role delivery applies rate and pitch once and preserves playback volume',
+    () async {
+      final playback = await launch(
+        body: '“你好。”',
+        dialogue: const SystemTtsVoiceBinding(
+          engine: 'native.a',
+          voice: 'voice-a',
+        ).encode(),
+      );
+      await until(() => players.isNotEmpty && players.first.playing);
+      await playback.pause();
+      final script = playback.roles!.draft();
+      script.deliveries[NarrationRoles.fallback] = const RoleDelivery(
+        speed: .8,
+        pitch: 1.2,
+        volume: .6,
+      );
+      await playback.applyRoles(script);
+      await playback.resume();
+      await until(() => players.length == 2 && players.last.playing);
+      expect(synths.last['rate'], closeTo(1.2, .0001));
+      expect(synths.last['pitch'], 1.2);
+      expect(players.last.rate, 1);
+      expect(players.last.calls, contains('volume:0.6'));
+    },
+  );
+
+  test(
+    'PCM file balance attenuates loud speech without boosting quiet or unknown data',
+    () {
+      Uint8List wave(int value) {
+        final bytes = Uint8List(44 + 3200);
+        final data = ByteData.sublistView(bytes);
+        bytes.setRange(0, 4, 'RIFF'.codeUnits);
+        bytes.setRange(8, 12, 'WAVE'.codeUnits);
+        bytes.setRange(12, 16, 'fmt '.codeUnits);
+        data.setUint32(16, 16, Endian.little);
+        data.setUint16(20, 1, Endian.little);
+        data.setUint16(34, 16, Endian.little);
+        bytes.setRange(36, 40, 'data'.codeUnits);
+        data.setUint32(40, 3200, Endian.little);
+        for (var i = 44; i < bytes.length; i += 2) {
+          data.setInt16(i, value, Endian.little);
+        }
+        return bytes;
+      }
+
+      expect(systemTtsWavGain(wave(32767)), .35);
+      expect(systemTtsWavGain(wave(1000)), 1);
+      expect(systemTtsWavGain(Uint8List(100)), 1);
+      expect(systemTtsWavGain(wave(32767).sublist(0, 45)), 1);
+    },
+  );
+
+  test('file cache keys isolate engine voice rate pitch and text', () {
+    String key({
+      String engine = 'a',
+      String voice = 'v',
+      double rate = 1,
+      double pitch = 1,
+      String text = '甲',
+    }) => SystemTtsFileSynthesizer.key(
+      text: text,
+      engine: engine,
+      voice: voice,
+      rate: rate,
+      pitch: pitch,
+    );
+    expect({
+      key(),
+      key(engine: 'b'),
+      key(voice: 'w'),
+      key(rate: 2),
+      key(pitch: 2),
+      key(text: '乙'),
+    }, hasLength(6));
+  });
+}
+
+// close() requests cancellation without blocking playback on file cleanup.
+// Track the full operation, including synthesis and its staging file.
+class _TestCache extends LegadoHttpTtsCache {
+  _TestCache({required super.directory});
+  int active = 0;
+
+  @override
+  Future<HttpTtsCachedClip> obtain({
+    required String key,
+    required BackendRequest cancellation,
+    required Future<LegadoHttpTtsAudio> Function() synthesize,
+  }) {
+    active++;
+    return super
+        .obtain(key: key, cancellation: cancellation, synthesize: synthesize)
+        .whenComplete(() {
+          active--;
+        });
+  }
+}
+
+class _Http extends LegadoHttpTtsSynthesizer {
+  final texts = <String>[];
+  String? blockText;
+  BackendRequest? pendingRequest;
+  final release = Completer<void>();
+  @override
+  Future<LegadoHttpTtsAudio> synthesize({
+    required LegadoHttpTtsRule rule,
+    required String text,
+    required double rate,
+    BackendRequest? cancellation,
+  }) async {
+    texts.add(text);
+    if (text == blockText) {
+      pendingRequest = cancellation;
+      await release.future;
+    }
+    return LegadoHttpTtsAudio(
+      bytes: Uint8List.fromList([1, 2, 3]),
+      contentType: 'audio/wav',
+    );
+  }
+}

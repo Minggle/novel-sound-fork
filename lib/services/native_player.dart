@@ -235,6 +235,9 @@ class NativePlayer {
   static String? _remoteOwner;
   static String? _remoteChapterId;
   static int _foregroundGeneration = 0;
+  // Progress refreshes share a lifecycle; an explicit stop or owner change retires it.
+  static int _androidServiceGeneration = 0;
+  static String? _androidServiceOwner;
   static bool ownsRemoteOwner(String owner) => _remoteOwner == owner;
 
   static bool ownsRemoteChapter(String owner, String chapterId) =>
@@ -251,6 +254,23 @@ class NativePlayer {
       >{};
   final String _defaultIosMediaOwner = allocateRemoteOwner();
   late String iosMediaOwner = _defaultIosMediaOwner;
+  String? narrationFocusOwner;
+
+  static Future<bool> requestNarrationFocus(
+    String owner, {
+    bool resumeOnly = false,
+  }) async =>
+      await _channel.invokeMethod<bool>('requestNarrationFocus', {
+        'owner': owner,
+        'resumeOnly': resumeOnly,
+      }) ==
+      true;
+
+  static Future<int?> elapsedRealtime() =>
+      _channel.invokeMethod<int>('elapsedRealtime');
+
+  static Future<void> releaseNarrationFocus(String owner) =>
+      _channel.invokeMethod<void>('releaseNarrationFocus', {'owner': owner});
   void Function(String, int?)? iosMediaAction;
   VoidCallback? onAudioFocusLost;
 
@@ -418,6 +438,28 @@ class NativePlayer {
           if (action == 'seekTo' &&
               (chapterId is! String || chapterId != _remoteChapterId)) {
             return null;
+          }
+        }
+        if (isAndroidPlatform &&
+            action == 'serviceStopped' &&
+            (raw is! Map ||
+                raw['clientRevision'] != _androidServiceGeneration)) {
+          return null;
+        }
+        if (isAndroidPlatform && raw is Map && raw['positions'] is List) {
+          for (final position in raw['positions'] as List) {
+            if (position is Map &&
+                position['playerId'] is int &&
+                position['positionMs'] is int) {
+              final player = _instances[position['playerId']];
+              if (player?.narrationFocusOwner == raw['owner']) {
+                _dispatchEvent({
+                  'playerId': position['playerId'],
+                  'type': 'position',
+                  'value': position['positionMs'],
+                });
+              }
+            }
           }
         }
         if (action == 'seekTo' && raw is Map && raw['positionMs'] is int) {
@@ -618,6 +660,8 @@ class NativePlayer {
           .invokeMapMethod<String, dynamic>('create', {
             'cdnUrl': cdnUrl,
             'keyHex': keyHex,
+            if (isAndroidPlatform && narrationFocusOwner != null)
+              'narrationFocusOwner': narrationFocusOwner,
             // 起播位置：原生在 prepare() 前应用，省一次「先按 0 开流再 seek」。
             if (startMs != null && startMs > 0) 'startPositionMs': startMs,
             // 解码器偏好必须是**已解析的值**：create 在起播关键路径上，await 读盘会让没有
@@ -928,6 +972,7 @@ class NativePlayer {
     String? owner,
     bool seeked = false,
     bool seekEnabled = true,
+    bool requireReady = false,
     int? linuxPlayerId,
     // Keep MPRIS at the session level between players (e.g. HTTP sentences).
     double linuxVolumeFallback = 1,
@@ -943,6 +988,11 @@ class NativePlayer {
       claimRemoteOwner(owner);
     }
     final generation = ++_foregroundGeneration;
+    if (isAndroidPlatform && _androidServiceOwner != owner) {
+      _androidServiceOwner = owner;
+      ++_androidServiceGeneration;
+    }
+    final serviceGeneration = _androidServiceGeneration;
     _remoteChapterId = chapterId;
     try {
       Map? settings;
@@ -954,16 +1004,15 @@ class NativePlayer {
           return;
         }
       }
-      // No .timeout() here on purpose: the call is best-effort and the
-      // plugin replies synchronously, while Future.timeout() leaves a
-      // pending 10s timer that breaks widget tests under FakeAsync when
-      // the fire-and-forget call is still in flight at test end.
+      // Android replies after the service publishes its foreground notification.
+      // Its native request gate owns the bounded timeout and stale-receipt checks.
       // Android fetches notification artwork outside PosterCache.
       final wifiOnly =
           isAndroidPlatform &&
           isBookCover &&
           BookCoverPreferences.instance.value.wifiOnly;
       await _channel.invokeMethod<void>('startListenForeground', {
+        if (isAndroidPlatform) 'clientRevision': serviceGeneration,
         if (isIOSPlatform || isLinuxDesktop || isAndroidPlatform)
           'owner': owner,
         if (isLinuxDesktop || isAndroidPlatform || isIOSPlatform) ...{
@@ -1002,8 +1051,19 @@ class NativePlayer {
         AppLog.w('media', 'Android 听书前台服务启动失败 ${error.code}');
       }
       if (isLinuxDesktop) AppLog.w('media', 'Linux 媒体会话不可用: ${error.code}');
+      if (requireReady) rethrow;
     } catch (_) {
-      // Optional platform integration.
+      if (requireReady) rethrow;
+    }
+  }
+
+  static Future<void> cancelListenForegroundStart(String owner) async {
+    try {
+      await _channel.invokeMethod<void>('cancelListenForegroundStart', {
+        'owner': owner,
+      });
+    } catch (_) {
+      // Older runners have no receipt protocol to cancel.
     }
   }
 
@@ -1013,12 +1073,15 @@ class NativePlayer {
         return;
       }
       _remoteChapterId = null;
+      ++_foregroundGeneration;
+      _androidServiceOwner = null;
+      ++_androidServiceGeneration;
     }
     try {
-      // Same as startListenForeground: no .timeout(), see above.
+      // Stop synchronously retires pending Android foreground receipts.
       await _channel.invokeMethod<void>(
         'stopListenForeground',
-        (isLinuxDesktop || isIOSPlatform) && owner != null
+        (isLinuxDesktop || isIOSPlatform || isAndroidPlatform) && owner != null
             ? {'owner': owner}
             : null,
       );

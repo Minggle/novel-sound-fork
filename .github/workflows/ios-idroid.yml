@@ -7,6 +7,9 @@ on:
       status:
         value: ${{ jobs.build.outputs.status }}
     inputs:
+      idroid_revision:
+        type: string
+        required: true
       simulator:
         type: boolean
         default: false
@@ -24,12 +27,21 @@ permissions:
   contents: read
 
 jobs:
+  # Only the standalone manual entry point lacks the shared version from ios.yml.
+  standalone-version:
+    if: inputs.source_sha == ''
+    uses: ./.github/workflows/ios-idroid-version.yml
+
   build:
+    needs: standalone-version
+    if: ${{ !cancelled() && (needs.standalone-version.result == 'success' || needs.standalone-version.result == 'skipped') }}
     outputs:
       status: ${{ job.status }}
     name: ${{ inputs.simulator && 'Build iOS simulator App' || 'Build unsigned iOS device IPA' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    env:
+      IDROID_WORK_DIR: /tmp/idroid-work
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,10 +85,16 @@ jobs:
             rm flutter.zip node.tar.gz ruby.tar.gz
           ) </dev/null >"$RUNNER_TEMP/ios-tools.log" 2>&1 &
 
+      - name: Pin iDroid kernel and firmware preparation source
+        env:
+          IDROID_REVISION: ${{ inputs.idroid_revision || needs.standalone-version.outputs.revision }}
+        run: bash scripts/prepare_idroid_source.sh "$IDROID_WORK_DIR" "$IDROID_REVISION"
+
       - name: Prepare iDroid and Xcode 27.3
         id: xcode
         uses: owngoal-dev/xcodebuild-linux-action-arm64@c0ca50d52c8bb23a05502d997573c8e765a6c0a5
         with:
+          work-dir: ${{ env.IDROID_WORK_DIR }}
           enable-network: 'true'
           mount-workspace: 'true'
           prepare-swiftpm: 'false'

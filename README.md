@@ -144,6 +144,8 @@ prepend:
 
 也可以在「我的 → 备份与导入 → 多端同步」选择 WebDAV，填写 HTTPS 地址和凭据，选择目录并预览后保存，其他设备选择同一个目录。坚果云等缺少强 ETag 的服务请选择「WebDAV 兼容模式」，并让所有设备使用同一模式和目录。坚果云请使用第三方应用密码，保留 HTTPS 证书验证，并选择独立的可写文件夹。预览只读取数据，保存并启用前会通过临时文件检查写入、回读和删除权限。
 
+在「多端同步 → 同步内容」中可以为每台设备单独选择要同步的项目，默认全部开启。例如，关闭「主题与外观」后，手机和平板可以各用自己的应用主题，书架和阅读进度仍可同步。阅读器样式归入「便携设置」。关闭项目会保留本机和云端已有数据，重新开启后在下次同步时合并。
+
 本地备份文件包含收藏、书架分组、阅读和播放进度、已看剧集、书签和划线。本地电子书文件请单独保留，下载缓存、阅读时长和设置不在备份内。
 
 </details>
@@ -159,7 +161,7 @@ prepend:
 
 ## 🔨 从源码构建
 
-App 本体为 Flutter 项目，核心以预编译二进制随仓分发，本地构建直接使用仓内成品库，不需要 Rust 工具链或私仓权限。构建步骤、平台说明与贡献方式见[开发文档](DEVELOPMENT.md)与[贡献指南](CONTRIBUTING.md)。
+App 本体为 Flutter 项目，核心以预编译二进制随仓分发，本地构建直接使用仓内成品库，无需单独编译 Rust 核心。构建步骤、平台说明与贡献方式见[开发文档](DEVELOPMENT.md)与[贡献指南](CONTRIBUTING.md)。
 
 ---
 
@@ -258,4 +260,6 @@ App 本体为 Flutter 项目，核心以预编译二进制随仓分发，本地�
 
 ### 五、许可
 
-App 本体采用 [GPL-3.0](LICENSE) 开源协议，Copyright © 2026 ch6vip。核心以预编译二进制随仓分发，源码不公开；九份成品库（含 iOS 真机与两种模拟器架构）存放在 [prebuilt/core](prebuilt/core/)，文件名中的版本对应 App 版本。今后的代码贡献限于 App 壳与本仓公开的原生适配，见[贡献指南](CONTRIBUTING.md)。第三方组件仍按各自许可与署名分发。
+朗读功能参考 [Listen Time](https://github.com/marckuku/listen-time)。来自该项目的部分保留 AGPL-3.0-or-later，详见[适配范围和源码](assets/licenses/listen-time/PORTING.md)与[逐文件审计](android/TTS_PROVENANCE.md)。在「关于 → 开源许可」可查看许可全文和源码入口。
+
+App 本体采用 [GPL-3.0](LICENSE) 开源协议，Copyright © 2026 ch6vip。Rust 核心 [novel-core](https://github.com/ui70/novel-core) 同样采用 GPL-3.0，随仓分发预编译库。按 `pubspec.yaml` 版本号和构建号查找 [对应发布](https://github.com/ui70/novel-core/releases) 的 `core-v版本号+构建号` 标签及源码；九份成品库（含 iOS 真机与两种模拟器架构）存放在 [prebuilt/core](prebuilt/core/)，文件名中的版本对应 App 版本。今后的代码贡献限于 App 壳与本仓公开的原生适配，见[贡献指南](CONTRIBUTING.md)。第三方组件仍按各自许可与署名分发。

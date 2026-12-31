@@ -3,6 +3,7 @@ import 'search_title_span.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_item.dart';
+import '../../models/search_scope.dart';
 import '../../models/shuqi_book.dart';
 import '../expressive/expressive_motion.dart';
 import '../home/home_skeleton.dart';
@@ -77,12 +78,14 @@ class DetailedSearchResult extends StatelessWidget {
     required this.query,
     this.coverTag,
     this.titleTrailing,
+    this.sourceAction,
     required this.onTap,
   });
   final MediaItem item;
   final String query;
   final Object? coverTag;
   final Widget? titleTrailing;
+  final Widget? sourceAction;
   final VoidCallback onTap;
 
   @override
@@ -90,7 +93,7 @@ class DetailedSearchResult extends StatelessWidget {
     final palette = HomePalette.of(context);
     final score = item.score;
     final meta = joinMetaSegments([
-      if (isShuqiItem(item)) '书旗',
+      if (sourceAction == null && isShuqiItem(item)) SearchScope.shuqiLabel,
       item.author,
       if (item.kind != 'book') kindLabels[item.kind] ?? item.kind,
       mediaLengthLabel(item),
@@ -202,12 +205,14 @@ class DetailedSearchResult extends StatelessWidget {
                       ),
                     ),
                   ],
-                  if (tags.isNotEmpty) ...[
+                  if (tags.isNotEmpty || sourceAction != null) ...[
                     const SizedBox(height: 9),
                     Wrap(
                       spacing: 6,
                       runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
+                        ?sourceAction,
                         for (final tag in tags)
                           Container(
                             padding: const EdgeInsets.symmetric(

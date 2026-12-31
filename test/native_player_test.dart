@@ -119,6 +119,52 @@ void main() {
   );
 
   test(
+    'Android service exit survives refreshes but not an explicit restart',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final owner = NativePlayer.allocateRemoteOwner();
+      final actions = <String>[];
+      NativePlayer.setRemoteCommandHandler(owner: owner, onAction: actions.add);
+      addTearDown(() => NativePlayer.clearRemoteCommandHandler(owner: owner));
+      Future<int> publish() async {
+        await NativePlayer.startListenForeground(
+          owner: owner,
+          title: 'book',
+          episode: 'one',
+          chapterId: '1',
+        );
+        return (calls.last.arguments as Map)['clientRevision'] as int;
+      }
+
+      Future<void> stopped(int revision) => PlatformChannels.notify(
+        'fqapp/native_player',
+        'onNotificationAction',
+        {
+          'owner': owner,
+          'action': 'serviceStopped',
+          'clientRevision': revision,
+        },
+      );
+      final first = await publish();
+      expect(await publish(), first);
+      await NativePlayer.stopListenForeground(owner: owner);
+      final second = await publish();
+      expect(second, isNot(first));
+      await stopped(first);
+      expect(actions, isEmpty);
+      await NativePlayer.cancelListenForegroundStart(owner);
+      await stopped(second);
+      expect(actions, ['serviceStopped']);
+      actions.clear();
+      final third = await publish();
+      await NativePlayer.stopListenForeground(owner: owner);
+      await stopped(third);
+      expect(actions, isEmpty);
+    },
+  );
+
+  test(
     'Linux transport retains seek payload and rejects stale owners',
     () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.linux;
@@ -223,6 +269,48 @@ void main() {
       }
     });
   }
+
+  nativeTest(
+    'Android focus interruption publishes exact position before pause',
+    (tester, player) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final owner = NativePlayer.allocateRemoteOwner();
+      player.narrationFocusOwner = owner;
+      final positions = <int>[];
+      NativePlayer.setRemoteCommandHandler(
+        owner: owner,
+        onAction: (_) => positions.add(player.position.inMilliseconds),
+      );
+      try {
+        await _createPlayer(tester, player);
+        expect(
+          calls
+              .firstWhere((c) => c.method == 'create')
+              .arguments['narrationFocusOwner'],
+          owner,
+        );
+        for (final sender in ['retired-owner', owner]) {
+          await PlatformChannels.notify(
+            'fqapp/native_player',
+            'onNotificationAction',
+            {
+              'owner': sender,
+              'action': 'interruptionPause',
+              'positions': [
+                {'playerId': 71, 'positionMs': 1379},
+              ],
+            },
+          );
+        }
+        expect(positions, [1379]);
+        expect(player.position.inMilliseconds, 1379);
+      } finally {
+        NativePlayer.clearRemoteCommandHandler(owner: owner);
+        debugDefaultTargetPlatformOverride = null;
+      }
+    },
+    audioOnly: true,
+  );
 
   nativeTest(
     'global playback targets acknowledged video or claimed audio owner',

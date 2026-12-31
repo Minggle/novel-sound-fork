@@ -36,6 +36,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 
 import '../widgets/app_refresh_indicator.dart';
+import '../widgets/eink_scroll_area.dart';
 import '../models/media_item.dart';
 import '../models/shelf_categories.dart';
 import '../models/shelf_identity.dart';
@@ -85,6 +86,8 @@ import '../widgets/bookshelf_card.dart';
 import '../widgets/desktop_shell_scope.dart';
 import '../widgets/home/home_chip.dart';
 import '../widgets/home/home_design.dart';
+import '../widgets/home/home_sheet.dart';
+import '../widgets/shelf/shelf_cover_image.dart';
 import '../widgets/root_back_coordinator.dart';
 import '../widgets/shelf/book_collection_tiles.dart';
 import '../widgets/shelf/shelf_book_edit_sheet.dart';
@@ -1451,7 +1454,10 @@ class _LibraryPageState extends State<LibraryPage>
                         await _refreshUpdates(force: true);
                         await MultiDeviceSyncService.instance.sync();
                       },
-                      child: _content(context),
+                      child: EinkScrollArea(
+                        bottomInset: ShellDockSpacing.scrollPaddingOf(context),
+                        child: _content(context),
+                      ),
                     ),
             ),
           ),

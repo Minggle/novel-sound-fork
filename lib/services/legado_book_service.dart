@@ -719,16 +719,36 @@ class LegadoBookService {
         String,
         ({
           String url,
+          String rules,
           int login,
           Map<String, String> variables,
           LegadoBookVariable? raw,
         })
       >{};
 
+  // A rule edit retains sourceKey. Do not reuse another revision's script
+  // state or the chapter links it produced.
+  static final _initializers = Expando<String>();
+  static String _initializer(LegadoBookSource source) =>
+      _initializers[source] ??= sha256
+          .convert(
+            utf8.encode(
+              jsonEncode([
+                source.ruleBookInfo?.toJson(),
+                source.jsLib,
+                source.header,
+                source.loginCheckJs,
+                source.ruleSearch?.toJson(),
+              ]),
+            ),
+          )
+          .toString();
+
   bool _hasInitialization(LegadoBookSource source, LegadoBookItem book) {
     final state = _initializedBooks[source.sourceKey];
     return state != null &&
         state.url == book.requestUrl &&
+        state.rules == _initializer(source) &&
         state.login == _store.loginVersion(source.sourceKey);
   }
 
@@ -804,6 +824,7 @@ class LegadoBookService {
 
   void close() {
     _tocCache.clear();
+    _tailChecks.clear();
     _initializedBooks.clear();
     _tocCacheDirFuture = null;
     _http.close();
@@ -870,6 +891,7 @@ class LegadoBookService {
           'type': source.bookSourceType,
         },
       book.scopedBookId,
+      if (source.needsBookInitialization) _initializer(source),
       book.name,
       book.author,
       book.tocUrl.isNotEmpty ? book.tocUrl : book.requestUrl,
@@ -904,6 +926,45 @@ class LegadoBookService {
       if (source.loginCheckJs.isNotEmpty) source.loginCheckJs,
     ];
     return sha256.convert(utf8.encode(jsonEncode(inputs))).toString();
+  }
+
+  // Share the cooldown with explicit refreshes and shelf update checks.
+  final _tailChecks = <String, DateTime>{};
+  final _pendingTailChecks = <String, Completer<void>>{};
+
+  // A page turn can cancel the previous probe. Let the new page retry once
+  // that request has settled, without issuing concurrent directory requests.
+  Future<T?> runTailCheck<T>(
+    String id,
+    bool Function() current,
+    Future<T> Function() check,
+  ) async {
+    while (_pendingTailChecks.containsKey(id)) {
+      await _pendingTailChecks[id]!.future;
+      if (!current()) return null;
+    }
+    if (!current()) return null;
+    final last = _tailChecks[id];
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(minutes: 10)) {
+      return null;
+    }
+    final pending = _pendingTailChecks[id] = Completer<void>();
+    try {
+      final result = await check();
+      if (!current()) return null;
+      _markChecked(id);
+      return result;
+    } finally {
+      _pendingTailChecks.remove(id);
+      pending.complete();
+    }
+  }
+
+  void _markChecked(String id) {
+    _tailChecks.remove(id);
+    _tailChecks[id] = DateTime.now();
+    if (_tailChecks.length > 128) _tailChecks.remove(_tailChecks.keys.first);
   }
 
   void _rememberToc(String cacheKey, List<LegadoChapterItem> chapters) {
@@ -2239,6 +2300,7 @@ class LegadoBookService {
     if (!source.needsBookInitialization) return;
     _initializedBooks[source.sourceKey] = (
       url: info.requestUrl,
+      rules: _initializer(source),
       login: _store.loginVersion(source.sourceKey),
       variables: info.ruleVariables,
       raw: info.bookVariable,
@@ -2291,13 +2353,16 @@ class LegadoBookService {
     final chapters = await probeToc(source, book);
     LegadoBackgroundProbe.current?.check();
     _checkLogin(source, login);
+    final readable = chapters.any((chapter) => !chapter.isVolume);
     if (cacheKey != null &&
         version == _store.sessionVersion(source.sourceKey) &&
-        chapters.any((chapter) => !chapter.isVolume)) {
+        readable) {
       _rememberToc(cacheKey, chapters);
       await _writeDiskToc(cacheKey, chapters);
       _checkLogin(source, login);
     }
+    LegadoBackgroundProbe.current?.check();
+    if (readable) _markChecked(book.scopedBookId);
     return chapters;
   }
 

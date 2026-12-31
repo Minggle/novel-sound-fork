@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/media_item.dart';
+import '../../models/search_scope.dart';
 import '../../models/shuqi_book.dart';
 import '../home/home_design.dart';
 import 'search_media_tile.dart';
@@ -15,17 +16,35 @@ class ClassicSearchResultRow extends StatelessWidget {
   final MediaItem item;
   final VoidCallback onTap;
   final String query;
+  final Widget? sourceAction;
+  final String? subtitle;
 
   const ClassicSearchResultRow({
     super.key,
     required this.item,
     required this.onTap,
     this.query = '',
+    this.sourceAction,
+    this.subtitle,
   });
 
   @override
   Widget build(BuildContext context) {
     final palette = HomePalette.of(context);
+    final meta =
+        subtitle ??
+        [
+          if (sourceAction == null && isShuqiItem(item)) SearchScope.shuqiLabel,
+          searchMediaMeta(item),
+        ].join(' · ');
+    Widget withSource(Widget content) => sourceAction == null
+        ? content
+        : Row(
+            children: [
+              Expanded(child: content),
+              sourceAction!,
+            ],
+          );
     if (palette.isMinimal) {
       return Padding(
         padding: const EdgeInsets.only(bottom: 10),
@@ -46,31 +65,30 @@ class ClassicSearchResultRow extends StatelessWidget {
             splashColor: palette.accentText.withValues(alpha: 0.08),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    item.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: palette.ink,
-                      fontSize: 15,
-                      height: 1.35,
-                      fontWeight: FontWeight.w500,
+              child: withSource(
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    searchTitleText(
+                      context,
+                      item.title,
+                      query,
+                      style: TextStyle(
+                        color: palette.ink,
+                        fontSize: 15,
+                        height: 1.35,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    [
-                      if (isShuqiItem(item)) '书旗',
-                      searchMediaMeta(item),
-                    ].join(' · '),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: palette.muted, fontSize: 12),
-                  ),
-                ],
+                    const SizedBox(height: 6),
+                    Text(
+                      meta,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: palette.muted, fontSize: 12),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -87,38 +105,37 @@ class ClassicSearchResultRow extends StatelessWidget {
           decoration: BoxDecoration(
             border: Border(bottom: BorderSide(color: palette.line, width: 0.5)),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text.rich(
-                searchTitleSpan(item.title, query, palette.accentText),
-                semanticsLabel: item.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: palette.ink,
-                  fontSize: 15,
-                  height: classic ? 1.4 : null,
-                  fontWeight: FontWeight.w600,
+          child: withSource(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text.rich(
+                  searchTitleSpan(item.title, query, palette.accentText),
+                  semanticsLabel: item.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: palette.ink,
+                    fontSize: 15,
+                    height: classic ? 1.4 : null,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                [
-                  if (isShuqiItem(item)) '书旗',
-                  searchMediaMeta(item),
-                ].join(' · '),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: classic && palette.dark
-                      ? const Color(0xFFB5B1AC)
-                      : palette.muted,
-                  fontSize: classic ? 12 : 11.5,
-                  height: classic ? 1.35 : null,
+                const SizedBox(height: 6),
+                Text(
+                  meta,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: classic && palette.dark
+                        ? const Color(0xFFB5B1AC)
+                        : palette.muted,
+                    fontSize: classic ? 12 : 11.5,
+                    height: classic ? 1.35 : null,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

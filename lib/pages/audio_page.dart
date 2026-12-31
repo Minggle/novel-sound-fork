@@ -1,3 +1,7 @@
+import '../services/narration_checkpoint.dart';
+import '../services/narration_restore.dart';
+import 'background_playback_diagnostics_page.dart';
+import '../services/background_playback_diagnostics.dart';
 import '../widgets/tablet_layout.dart';
 import '../services/desktop_platform.dart';
 import '../services/plugin_media.dart';
@@ -1813,6 +1817,17 @@ class _AudioPageState extends State<AudioPage> {
                               },
                             ),
                           ),
+                          if (BackgroundPlaybackDiagnostics.supported)
+                            SettingsRow(
+                              title: '后台播放诊断',
+                              trailing: const Icon(Icons.chevron_right),
+                              onTap: () => Navigator.of(context).push(
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      const BackgroundPlaybackDiagnosticsPage(),
+                                ),
+                              ),
+                            ),
                           Divider(
                             height: 1,
                             indent: 48,

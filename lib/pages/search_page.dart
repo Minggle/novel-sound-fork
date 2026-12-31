@@ -6,6 +6,8 @@ import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:material_3_expressive/material_3_expressive.dart'
     show M3ESearchBar;
 import 'package:material_ui/material_ui.dart';
+
+import '../widgets/eink_scroll_area.dart';
 import '../widgets/expressive/expressive_feedback.dart';
 
 import 'package:flutter/rendering.dart';
@@ -321,11 +323,7 @@ class _SearchPageState extends State<SearchPage> {
       _scope.kind == SearchScopeKind.shuqi || _singleId == 'shuqi';
   bool get _external => !_fanqie && !_shuqiSource;
   bool get _showCategories => _fanqie && _query.isNotEmpty && !_refining;
-  String get _hint => _shuqiSource
-      ? '搜索书旗书名或作者'
-      : _fanqie
-      ? '搜索名称或作品 ID'
-      : '搜索书名或作者';
+  String get _hint => _fanqie ? '搜索名称或作品 ID' : '搜索书名或作者';
   GlobalKey _externalKey = GlobalKey();
   bool _requestedHot = false;
 
@@ -1048,7 +1046,8 @@ class _SearchPageState extends State<SearchPage> {
     final draft = _ctrl.text.trim();
     final resubmit = submitDraft || (!_refining && _query.isNotEmpty);
     if (next == _scope) {
-      if (next.label != _scope.label) {
+      if (next.label != _scope.label ||
+          next.isNamedCombination != _scope.isNamedCombination) {
         setState(() => _scope = next);
         unawaited(_rememberScope(next));
       }
@@ -1112,7 +1111,10 @@ class _SearchPageState extends State<SearchPage> {
           offstage: _refining,
           child: TickerMode(
             enabled: !_refining,
-            child: ExcludeFocus(excluding: _refining, child: results),
+            child: ExcludeFocus(
+              excluding: _refining,
+              child: EinkScrollArea(child: results),
+            ),
           ),
         ),
         if (_refining) discovery(),
@@ -1121,6 +1123,14 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   Widget _externalResults() {
+    final phone = useExpressivePhoneSearch(context);
+    final layout = phone
+        ? _phoneLayout
+        : _listView
+        ? SearchResultLayout.text
+        : SearchResultLayout.grid;
+    void toggleLayout() => _toggleLayout(phone: phone);
+
     final plugin = _plugin;
     if (plugin != null &&
         plugin.enabled &&
@@ -1128,6 +1138,8 @@ class _SearchPageState extends State<SearchPage> {
         plugin.supportsSearch) {
       return PluginSearchResults(
         key: _externalKey,
+        resultLayout: layout,
+        onToggleLayout: toggleLayout,
         query: _query,
         plugin: plugin,
         searchLoader: widget.initialPlugin?.id == plugin.id
@@ -1155,7 +1167,8 @@ class _SearchPageState extends State<SearchPage> {
       initialSource: source,
       searchService: widget.aggregateSearchService,
       embeddedScope: _scope,
-      onPickScope: _pickScope,
+      resultLayout: layout,
+      onToggleLayout: toggleLayout,
       onSearchAll: _searchAll,
     );
   }
@@ -1792,7 +1805,12 @@ class _SearchPageState extends State<SearchPage> {
           padding: const EdgeInsets.symmetric(vertical: 36),
           child: Column(
             children: [
-              Text('在${_scope.label}中搜索书名或作者', textAlign: TextAlign.center),
+              Text(
+                _shuqiSource
+                    ? '在 ${_scope.displayLabel} 中搜索书名或作者'
+                    : '在${_scope.displayLabel}中搜索书名或作者',
+                textAlign: TextAlign.center,
+              ),
               if (_scope.kind != SearchScopeKind.all)
                 TextButton(onPressed: _searchAll, child: const Text('扩大到全部来源')),
             ],

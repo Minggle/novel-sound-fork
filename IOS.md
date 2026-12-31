@@ -1,6 +1,6 @@
 # iOS 版：构建与已知限制
 
-iOS 核心以静态库随仓分发，App 版本为 `1.0.207+213`。三份原始 `.a` 来自 novel-core CI run `48646171343`，取包后已使用私仓原有 `build_core.py assemble` 在本地逐一校验来源、iOS 运行记录、SHA256 与大小（远端组装 job 受账户计费限制未启动）。原始成品统一放在 `prebuilt/core/`；构建前校验并分发到按 SDK 区分的 `ios/Frameworks/`，不需要私仓权限或 Rust 工具链。三份库共 46,212,520 字节（46.21 MB / 44.07 MiB），Git 压缩后的实际体积另受压缩与历史影响。
+iOS 核心以静态库随仓分发。三份原始 `.a` 由 [novel-core](https://github.com/ui70/novel-core) 构建，源码标签为 `core-v版本号+构建号`，版本取自 `pubspec.yaml`。成品放在 `prebuilt/core/`，构建前校验并分发到按 SDK 区分的 `ios/Frameworks/`。
 
 ## 构建环境
 
@@ -33,6 +33,10 @@ bash scripts/build_ios.sh
 PR 按[检查范围](.github/PR-CI.md)选择模拟器 Debug App 或同时构建真机 IPA。两项都在 Linux ARM64 上通过 iDroid 编译。手动运行时可勾选 `build_simulator` 额外生成 `novel-sound-ios-simulator-app`。模拟器构建校验 ARM64、目标平台和插件符号。WASM 插件专项仍在 macOS 启动模拟器运行。预览和正式发布不等待模拟器，仍按指定提交和版本校验 IPA。
 
 单独运行 `ios-idroid.yml` 可只验证 Linux 构建，独立产物名为 `novel-sound-ios-unsigned-idroid`，保留 7 天。
+
+每次运行优先使用 [iDroid 最新正式版](https://github.com/tiann/iDroid/releases/latest)。工作流将发布标签解析为完整提交 SHA，在 Linux ARM64 上先验证一次 macOS 启动，再将同一 SHA 交给真机和模拟器构建。运行摘要会显示实际使用的版本与 SHA。
+
+如果无法获取正式版、拉取源码或通过启动检查，两个构建统一使用 [版本选择工作流](.github/workflows/ios-idroid-version.yml) 中已验证的 `VERIFIED_REVISION`，并在日志中给出警告。回退只发生在共享检查阶段。之后的构建、校验或上传失败会直接报错。
 
 CI 不安装或启动 App。构建成功不代表搜索、播放、登录、分享或 TTS 交互已验收；锁屏后台音频、来电和蓝牙中断仍需真机验证。原生媒体快照接口仅编译进 Debug，正式 Release 包不包含。
 

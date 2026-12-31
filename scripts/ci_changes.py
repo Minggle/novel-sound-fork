@@ -54,9 +54,12 @@ PLATFORM_INPUTS = {
     "android": {
         ".github/workflows/android-apk.yml", "scripts/verify_android_apk.py",
         "scripts/android_update_metadata.py", "scripts/check_native_alignment.cjs",
+        "scripts/test_native_narration_device.sh",
     },
     "ios": {
         ".github/workflows/ios.yml", ".github/workflows/ios-idroid.yml",
+        ".github/workflows/ios-idroid-version.yml", "scripts/resolve_idroid_release.py",
+        "scripts/prepare_idroid_source.sh",
         "scripts/prepare_ios_core.sh", "scripts/build_ios.sh",
     },
     "windows": {

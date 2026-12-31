@@ -268,6 +268,8 @@ class ReaderPage extends StatefulWidget {
   /// loader and source-scoped encrypted automatic cache.
   final bool localOnly;
   final ChapterTextLoader? chapterLoader;
+  final Future<List<Chapter>?> Function(int remaining, bool Function() current)?
+  onChapterPresented;
 
   /// Source-specific actions, independent of the built-in catalogue.
   final Future<void> Function(BuildContext, Chapter, ReaderSourceAnchor?)?
@@ -331,6 +333,7 @@ class ReaderPage extends StatefulWidget {
     this.localOnly = false,
     this.listenOnOpen = false,
     this.chapterLoader,
+    this.onChapterPresented,
     this.onSwitchBookSource,
     this.onCacheBook,
     this.onToggleShelf,
