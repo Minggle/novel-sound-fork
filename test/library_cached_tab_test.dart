@@ -18,6 +18,7 @@ import 'package:fqapp/services/app_style_tokens.dart';
 import 'package:fqapp/services/app_theme.dart';
 import 'package:fqapp/services/cached_library.dart';
 import 'package:fqapp/services/chapter_cache_store.dart';
+import 'package:fqapp/services/drama_download_store.dart';
 import 'package:fqapp/services/drama_feature_preferences.dart';
 import 'package:fqapp/services/library_store.dart';
 import 'package:fqapp/services/reader_bookmark_store.dart';
@@ -657,6 +658,152 @@ void main() {
     expect(library.loads, 2);
     expect(find.byType(ReaderPage), findsNothing);
     expect(find.text('缓存已失效，请重新下载'), findsOneWidget);
+  });
+
+  for (final kind in ['video', 'manju']) {
+    testWidgets(
+      'a verified $kind opens without another scan and skips redundant scan during return reload',
+      (tester) async {
+        final observer = _CaptureEntry();
+        final videoFile = File('${root.path}/ep2-$kind.mp4');
+        await tester.runAsync(() => videoFile.writeAsBytes([1, 2, 3, 4]));
+        await tester.runAsync(
+          () => library.videos.saveEpisode(
+            CachedEpisode(
+              seriesId: 'series',
+              itemId: 'cached',
+              title: '第二集',
+              index: 1,
+              keyHex: '',
+              height: 1080,
+              variantName: '1080P',
+              bytes: 4,
+              filePath: videoFile.path,
+              cachedAt: 1,
+            ),
+          ),
+        );
+        library.replace(
+          CachedLibrarySnapshot([
+            CachedContent(
+              item: MediaItem(
+                id: 'series',
+                title: '离线剧集',
+                cover: '',
+                author: '',
+                badge: '',
+                ep: '',
+                kind: kind,
+              ),
+              chapters: [
+                Chapter(itemId: 'missing', title: '第一集', volumeName: ''),
+                Chapter(itemId: 'cached', title: '第二集', volumeName: ''),
+              ],
+              cachedIds: {'cached'},
+              bytes: 4,
+            ),
+          ]),
+        );
+        await pumpReaderWidget(tester, app(classic: false, observer: observer));
+        await settle(tester);
+        await tester.tap(find.text('已缓存'));
+        await settle(tester);
+        final scans = library.loads;
+        // Block the post-return reload so we verify both:
+        // 1. First tap does not run library.load() before pushing PlayerPage.
+        // 2. Re-tapping while the return reload is in flight still opens immediately.
+        final returnReload = Completer<void>();
+        library.waitForLoad = returnReload.future;
+        await tester.tap(find.byKey(ValueKey('cached-$kind:series:')));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+        final page = observer.entry as PlayerPage;
+        expect(page.kind, kind);
+        expect(page.startIndex, 1);
+        expect(page.eps[page.startIndex].itemId, 'cached');
+        expect(page.store, same(library.videos));
+        // _CaptureEntry pops immediately, triggering exactly one return reload.
+        expect(library.loads, scans + 1);
+        observer.entry = null;
+        // Re-tap while return reload is still running: must not stack another scan.
+        await tester.tap(find.byKey(ValueKey('cached-$kind:series:')));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+        expect(observer.entry, isA<PlayerPage>());
+        expect(library.loads, scans + 1);
+        returnReload.complete();
+        await settle(tester);
+        await pumpReaderWidget(tester, const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets('a missing video file falls back to full inventory reconciliation', (
+    tester,
+  ) async {
+    final observer = _CaptureEntry();
+    await tester.runAsync(
+      () => library.videos.saveEpisode(
+        CachedEpisode(
+          seriesId: 'series',
+          itemId: 'missing',
+          title: '第一集',
+          index: 0,
+          keyHex: '',
+          height: 1080,
+          variantName: '1080P',
+          bytes: 16,
+          filePath: '${root.path}/deleted.mp4',
+          cachedAt: 1,
+        ),
+      ),
+    );
+    final stale = CachedContent(
+      item: MediaItem(
+        id: 'series',
+        title: '离线剧集',
+        cover: '',
+        author: '',
+        badge: '',
+        ep: '',
+        kind: 'video',
+      ),
+      chapters: [
+        Chapter(itemId: 'missing', title: '第一集', volumeName: ''),
+        Chapter(itemId: 'cached', title: '第二集', volumeName: ''),
+      ],
+      cachedIds: {'missing', 'cached'},
+      bytes: 32,
+    );
+    library.replace(CachedLibrarySnapshot([stale]));
+    await pumpReaderWidget(
+      tester,
+      MaterialApp(
+        navigatorObservers: [observer],
+        home: CachedLibraryPage(library: library),
+      ),
+    );
+    await pumpReaderAndSettle(tester);
+    final scans = library.loads;
+    // Full scan repairs the list to only the surviving second episode.
+    library.snapshot = CachedLibrarySnapshot([
+      CachedContent(
+        item: stale.item,
+        chapters: stale.chapters,
+        cachedIds: {'cached'},
+        bytes: 16,
+      ),
+    ]);
+    await tester.tap(find.byKey(const ValueKey('cached-video:series:')));
+    await settle(tester);
+    expect(library.loads, greaterThan(scans));
+    final page = observer.entry as PlayerPage;
+    expect(page.startIndex, 1);
+    expect(page.eps[page.startIndex].itemId, 'cached');
   });
 
   for (final kind in ['video', 'manju']) {

@@ -390,6 +390,60 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
     }
   }
 
+  Future<int?> _verifiedVideoStart(CachedContent entry) async {
+    final snapshot = _snapshot;
+    if (_failed ||
+        _pending ||
+        snapshot == null ||
+        snapshot.failedKinds.isNotEmpty ||
+        !snapshot.entries.contains(entry)) {
+      return null;
+    }
+    final startIndex = entry.firstCachedIndex;
+    if (startIndex < 0 || startIndex >= entry.chapters.length) return null;
+    final store = widget.library.videos;
+    final revision = store.changes.value;
+    final chapterId = entry.chapters[startIndex].itemId;
+    try {
+      final cached = await store.episode(chapterId);
+      if (cached == null ||
+          cached.seriesId != entry.item.id ||
+          cached.bytes <= 0) {
+        return null;
+      }
+      final stat = await File(cached.filePath).stat();
+      if (stat.type != FileSystemEntityType.file || stat.size != cached.bytes) {
+        return null;
+      }
+      if (revision != store.changes.value) return null;
+      return startIndex;
+    } catch (_) {
+      // A failed lookup must still get the full inventory's repair path.
+      return null;
+    }
+  }
+
+  Future<void> _openVideo(
+    CachedContent entry,
+    int startIndex,
+    CachedLibrary library,
+  ) => Navigator.push<void>(
+    context,
+    MaterialPageRoute(
+      builder: (_) => PlayerPage(
+        bookId: entry.item.id,
+        title: entry.item.title,
+        cover: entry.item.cover,
+        kind: entry.item.kind,
+        eps: entry.chapters,
+        startIndex: startIndex,
+        shortSeries: true,
+        historyStore: widget.readerStore,
+        store: library.videos,
+      ),
+    ),
+  );
+
   Future<void> _open(CachedContent previous) async {
     if (_opening || _clearing || _deleting.contains(previous.key)) return;
     if (!DramaFeaturePreferences.allowsKind(previous.item.kind)) {
@@ -414,6 +468,16 @@ class _LibraryCachedViewState extends State<LibraryCachedView>
             cache: library.novels,
             readerStore: widget.readerStore,
           );
+          return;
+        }
+      } else if (isVideoKind(previous.item.kind)) {
+        final startIndex = await _verifiedVideoStart(previous);
+        if (!mounted || !identical(library, widget.library) || !_visible) {
+          return;
+        }
+        if (_clearing || _deleting.contains(previous.key)) return;
+        if (startIndex != null && !_pending) {
+          await _openVideo(previous, startIndex, library);
           return;
         }
       }
