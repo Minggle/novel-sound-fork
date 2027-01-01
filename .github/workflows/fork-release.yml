@@ -1,4 +1,4 @@
-name: Fork Release (iPhone + Android/TV)
+name: Fork Release (macOS + iPhone + Android/TV)
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
       tag:
         description: 'Release tag name (use fork-* prefix to avoid upstream v* monotonicity gate)'
         required: true
-        default: 'fork-1.0.207-2'
+        default: 'fork-1.0.209-5'
         type: string
       android_run_id:
         description: 'Optional Android APK run ID (leave blank to pick latest successful master run)'
@@ -14,7 +14,12 @@ on:
         default: ''
         type: string
       ios_run_id:
-        description: 'Optional iOS unsigned IPA run ID (leave blank for latest successful run, or "skip" to upload IPA separately)'
+        description: 'Optional iOS unsigned IPA run ID (leave blank to pick latest successful run, or "skip" to upload IPA separately)'
+        required: false
+        default: ''
+        type: string
+      macos_run_id:
+        description: 'Optional macOS universal run ID (leave blank to pick latest successful run, or "skip" to skip macOS)'
         required: false
         default: ''
         type: string
@@ -27,17 +32,18 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Download latest Android/TV & iPhone artifacts, sign APKs, and publish Release
+      - name: Download latest macOS, Android/TV & iPhone artifacts, sign APKs, and publish Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           ANDROID_RUN_ID: ${{ inputs.android_run_id }}
           IOS_RUN_ID: ${{ inputs.ios_run_id }}
+          MACOS_RUN_ID: ${{ inputs.macos_run_id }}
           FORK_KEYSTORE_BASE64: ${{ secrets.FORK_KEYSTORE_BASE64 }}
           FORK_KEYSTORE_PASS: ${{ secrets.FORK_KEYSTORE_PASS }}
         run: |
           set -euo pipefail
-          mkdir -p release-assets/android release-assets/ios
+          mkdir -p release-assets/android release-assets/ios release-assets/macos
 
           if [ -z "$ANDROID_RUN_ID" ]; then
             ANDROID_RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow="android-apk.yml" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
@@ -47,15 +53,26 @@ jobs:
               IOS_RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow="ios.yml" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
             fi
           fi
+          if [ "$MACOS_RUN_ID" != "skip" ]; then
+            if [ -z "$MACOS_RUN_ID" ]; then
+              MACOS_RUN_ID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow="macos.yml" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+            fi
+          fi
 
           echo "Using Android run: $ANDROID_RUN_ID"
           echo "Using iOS run: $IOS_RUN_ID"
+          echo "Using macOS run: $MACOS_RUN_ID"
 
           gh run download "$ANDROID_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*arm*" -D release-assets/android
           if [ "$IOS_RUN_ID" != "skip" ]; then
             gh run download "$IOS_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*ios-unsigned*" -D release-assets/ios
           else
             echo "Skipping iOS artifact download (expected to be uploaded separately)."
+          fi
+          if [ "$MACOS_RUN_ID" != "skip" ]; then
+            gh run download "$MACOS_RUN_ID" -R "$GITHUB_REPOSITORY" -p "*macos*" -D release-assets/macos
+          else
+            echo "Skipping macOS artifact download."
           fi
 
           # Sign unsigned Android APKs with the personal fork PKCS#12 keystore (V2 + V3 + V4 .idsig)
@@ -85,12 +102,14 @@ jobs:
             echo "::warning::FORK_KEYSTORE_BASE64 not set; APKs will remain unsigned."
           fi
 
-          mapfile -t FILES < <(find release-assets -type f \( -name "*.apk" -o -name "*.idsig" -o -name "*.ipa" -o -name "*.sha256" \) | sort)
+          mapfile -t FILES < <(find release-assets -type f \( -name "*.apk" -o -name "*.idsig" -o -name "*.ipa" -o -name "*.zip" -o -name "*.sha256" \) | sort)
           printf 'Publishing %d files:\n' "${#FILES[@]}"
           ls -lh "${FILES[@]}"
 
           IOS_IPA_NAME=$(find release-assets/ios -type f -name "*.ipa" -exec basename {} \; | sort | head -n 1)
           IOS_IPA_NAME="${IOS_IPA_NAME:-fqapp-ios-unsigned.ipa}"
+          MACOS_ZIP_NAME=$(find release-assets/macos -type f -name "*.zip" -exec basename {} \; | sort | head -n 1)
+          MACOS_ZIP_NAME="${MACOS_ZIP_NAME:-fqapp-macos-universal.zip}"
 
           cat <<EOF > release-notes.md
           ## 个人二开更新内容
@@ -100,6 +119,7 @@ jobs:
           - **Android TV 极简剧场版**：同一 Android APK 原生支持手机完整版与 Android TV 剧场版（自动识别硬件，也可在设置中手动切换）。
 
           ## 安装包说明（Android APK 已自动完成个人固定证书 V2/V3/V4 签名，可直接安装并支持后续覆盖升级）
+          - **macOS (Apple Silicon / Intel 通用版)**：\`${MACOS_ZIP_NAME}\`（macOS 12+，解压后拖入「应用程序」文件夹；若首次打开提示未知开发者，请在「系统设置 → 隐私与安全性」中点击「仍要打开」）
           - **iPhone (iOS)**：\`${IOS_IPA_NAME}\`（使用 Sideloadly 原位覆盖签名安装，可无损保留手机现有数据）
           - **Android 手机（64 位）**：\`app-arm64-v8a-release.apk\`
           - **Android TV 电视（32 位）**：\`app-armeabi-v7a-release.apk\`（配套提供 \`.apk.idsig\` 支持 3 秒 ADB 增量安装）
