@@ -463,6 +463,49 @@ void main() {
     expect(reads, 0);
   });
 
+  test('verifiedBooks skips body reads for already-consistent books', () async {
+    var reads = 0;
+    Hive.registerAdapter(_BodyMarkerAdapter(() => reads++), override: true);
+    final store = ChapterCacheStore();
+    for (var i = 0; i < 3; i++) {
+      final id = 'clean$i';
+      await store.saveBook(
+        CachedBook(
+          id: id,
+          title: '书籍 $id',
+          cover: '',
+          chapters: [
+            Chapter(itemId: '0', title: '第一章', volumeName: ''),
+            Chapter(itemId: '1', title: '第二章', volumeName: ''),
+          ],
+        ),
+      );
+      await _write(store, id, '0', '第一章正文', pinned: true);
+      await _write(store, id, '1', '第二章正文', pinned: true);
+    }
+    await Hive.close();
+    final seed = await Hive.openBox<dynamic>('chapter_cache_v1');
+    for (final key in seed.keys.toList()) {
+      await seed.put(key, {...seed.get(key) as Map, 'marker': _BodyMarker()});
+    }
+    await Hive.close();
+
+    reads = 0;
+    final reopened = ChapterCacheStore();
+    final books = await reopened.verifiedBooks();
+    expect(books, hasLength(3));
+    expect(
+      reads,
+      0,
+      reason: 'Consistent books should reuse catalog stats without body reads.',
+    );
+    for (final summary in books) {
+      expect(summary.verifiedChapterIds, {'0', '1'});
+      expect(summary.stats.chapterCount, 2);
+      expect(summary.stats.byteCount, greaterThan(0));
+    }
+  });
+
   test('refreshing a pinned chapter keeps its persisted pin state', () async {
     final store = ChapterCacheStore(maxEntries: 1);
     await _write(store, 'a', '1', '下载时的正文', pinned: true);

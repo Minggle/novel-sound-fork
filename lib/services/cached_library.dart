@@ -135,30 +135,27 @@ class CachedLibrary {
   /// Missing/truncated media is removed through its original owner. In-flight
   /// `.part` files and recovery journals are deliberately not playable entries.
   Future<CachedLibrarySnapshot> load() async {
-    final entries = <CachedContent>[];
     final failedKinds = <String>{};
-    try {
-      entries.addAll(await _novels());
-    } catch (_) {
-      failedKinds.add('小说');
+    Future<List<CachedContent>> loadKind(
+      String label,
+      Future<List<CachedContent>> Function() run,
+    ) async {
+      try {
+        return await run();
+      } catch (_) {
+        failedKinds.add(label);
+        return const [];
+      }
     }
-    try {
-      entries.addAll(await _comics());
-    } catch (_) {
-      failedKinds.add('漫画');
-    }
-    try {
-      entries.addAll(await _videos());
-    } catch (_) {
-      failedKinds.add('短剧/漫剧');
-    }
-    try {
-      entries.addAll(await _audio());
-    } catch (_) {
-      failedKinds.add('听书');
-    }
+
+    final groups = await Future.wait([
+      loadKind('小说', _novels),
+      loadKind('漫画', _comics),
+      loadKind('短剧/漫剧', _videos),
+      loadKind('听书', _audio),
+    ]);
     return CachedLibrarySnapshot(
-      List.unmodifiable(entries),
+      List.unmodifiable([for (final group in groups) ...group]),
       failedKinds: Set.unmodifiable(failedKinds),
     );
   }
