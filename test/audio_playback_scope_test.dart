@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fqapp/models/audio_extra.dart';
 import 'package:fqapp/models/audio_time_track.dart';
@@ -8,6 +9,7 @@ import 'package:fqapp/models/chapter_media.dart';
 import 'package:fqapp/models/media_item.dart';
 import 'package:fqapp/pages/audio_page.dart';
 import 'package:fqapp/pages/reader_page.dart';
+import 'package:fqapp/services/audio_history.dart';
 import 'package:fqapp/services/audio_preferences.dart';
 import 'package:fqapp/services/audio_source_preferences.dart';
 import 'package:fqapp/services/listening_session.dart';
@@ -454,6 +456,59 @@ void main() {
     expect(ListeningSession.instance.followArmed, isFalse, reason: '翻页退出跟随');
     expect(find.byKey(const ValueKey('reader_sync_pill')), findsOneWidget);
   });
+
+  testWidgets(
+    'iOS resumes saved intra-chapter audio offset via player create startMs',
+    (tester) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      for (final channel in const [
+        'fqapp/audio_session',
+        'fqapp/audio_session/events',
+      ]) {
+        messenger.setMockMethodCallHandler(
+          MethodChannel(channel),
+          (_) async => null,
+        );
+      }
+      addTearDown(() {
+        for (final channel in const [
+          'fqapp/audio_session',
+          'fqapp/audio_session/events',
+        ]) {
+          messenger.setMockMethodCallHandler(MethodChannel(channel), null);
+        }
+      });
+
+      final app = await _mount(tester);
+      await AudioHistory(app.store).save({
+        'id': 'book',
+        'bookId': 'book',
+        'title': 'book',
+        'chapterId': 'book-1',
+        'episodeId': 'book-1',
+        'episode': 0,
+        'position': 85.0,
+        'duration': 120.0,
+        'toneId': '0',
+        'time': DateTime.now().millisecondsSinceEpoch,
+      });
+
+      app.open(bookId: 'book', startIndex: 0);
+      await _flush(tester);
+
+      expect(app.players, hasLength(1));
+      final player = app.players.single;
+      expect(player.createdStartMs, [85000]);
+      expect(player.position, const Duration(seconds: 85));
+      expect(
+        player.calls.where((c) => c.startsWith('seek:')),
+        isEmpty,
+        reason: '已由 create(startMs) 原生起播定位，不应再发易竞态的早期 seek',
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+  );
 }
 
 /// 多页正文：每段都足够长，430×932 的阅读页至少排出两页。

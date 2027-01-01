@@ -1556,17 +1556,19 @@ class _AudioPlaybackController extends ChangeNotifier
       player.iosMediaOwner = _mediaOwner;
       _player = player;
       if (!reuse) {
-        // Media3 can prepare the correct range directly. Other backends and
-        // unresolved paragraph anchors still use the normal seek below.
+        // Media3 and media_kit (via Media.start / mpv on_load) both apply the
+        // initial offset before playback starts. Paragraph anchors and
+        // fraction fallbacks still resolve after opening.
         final initial =
-            isAndroidPlatform &&
-                paragraph == null &&
+            paragraph == null &&
                 fraction == null &&
                 !wasCompleted &&
                 resume > Duration.zero
             ? _boundedPosition(
                 resume,
-                source.duration ?? Duration.zero,
+                (source.duration ?? Duration.zero) > Duration.zero
+                    ? source.duration!
+                    : savedDuration,
               ).inMilliseconds
             : null;
         await player.create(source.url, source.keyHex, startMs: initial);

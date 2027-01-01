@@ -957,7 +957,7 @@ extension _AudioSourceSelection on _AudioPlaybackController {
 
       // Prepare the new decoder at a verified sentence while the previous
       // voice is audible. Re-evaluate after pausing in case it crossed a cue.
-      final initial = isAndroidPlatform && sameChapterVoice
+      final initial = sameChapterVoice
           ? resolveLanding(
               source.duration ?? Duration.zero,
               seek?.position ?? _resumePosition,

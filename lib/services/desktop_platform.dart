@@ -2480,8 +2480,109 @@ Map<String, Object> desktopPlaybackFailure(
   };
 }
 
+/// Coordinates `seek` commands against libmpv's asynchronous `loadlist`.
+///
+/// `media_kit`'s `Player.open(..., play: false)` returns as soon as `loadlist`
+/// is queued, before libmpv opens the demuxer (`MPV_EVENT_FILE_LOADED`).
+/// Sending `seek` during that window fails with `MPV_ERROR_COMMAND` (which
+/// `media_kit` logs and swallows), leaving playback at 00:00 while Dart
+/// optimistically assumes the seek succeeded.
+///
+/// Records any `seek` issued before the current media finishes loading,
+/// suppresses pre-seek position ticks (e.g. 0.1s from chapter start), and
+/// replays the latest pending seek as soon as libmpv reports the stream is
+/// loaded (via `duration > 0` or an unexpected position).
+@visibleForTesting
+class DesktopSeekCoordinator {
+  DesktopSeekCoordinator(this._applySeek);
+
+  final Future<void> Function(Duration target) _applySeek;
+
+  bool _loaded = false;
+  bool _applying = false;
+  int _epoch = 0;
+  int _seekSeq = 0;
+  Duration? _pending;
+
+  bool get isLoaded => _loaded;
+  Duration? get pendingSeek => _pending;
+
+  void reset() {
+    ++_epoch;
+    ++_seekSeq;
+    _loaded = false;
+    _applying = false;
+    _pending = null;
+  }
+
+  Future<void> seek(Duration target, {Duration? currentDuration}) async {
+    if (!_loaded &&
+        currentDuration != null &&
+        currentDuration > Duration.zero) {
+      _loaded = true;
+    }
+    final epoch = _epoch;
+    final seq = ++_seekSeq;
+    if (_loaded) {
+      _pending = null;
+      _applying = true;
+      try {
+        await _applySeek(target);
+      } finally {
+        if (_epoch == epoch && _seekSeq == seq) _applying = false;
+      }
+      return;
+    }
+    _pending = target;
+    await _applySeek(target);
+  }
+
+  void onDuration(Duration duration) {
+    if (duration <= Duration.zero) return;
+    _loaded = true;
+    final target = _pending;
+    if (target != null && !_applying) {
+      _replayPending(target);
+    }
+  }
+
+  bool onPosition(Duration position) {
+    final target = _pending;
+    if (target != null) {
+      if (position > Duration.zero) {
+        if ((position - target).abs() <= const Duration(seconds: 2)) {
+          _loaded = true;
+          _pending = null;
+          return true;
+        }
+        _loaded = true;
+        if (!_applying) _replayPending(target);
+      }
+      return false;
+    }
+    if (_applying) return false;
+    return true;
+  }
+
+  void _replayPending(Duration target) {
+    final epoch = _epoch;
+    final seq = ++_seekSeq;
+    _pending = null;
+    _applying = true;
+    unawaited(
+      _applySeek(target).catchError((Object _) {}).whenComplete(() {
+        if (_epoch == epoch && _seekSeq == seq) _applying = false;
+      }),
+    );
+  }
+}
+
 class _DesktopPlayer {
   _DesktopPlayer(this.id, this.emit, {required bool videoBoost}) {
+    _seekCoordinator = DesktopSeekCoordinator((target) async {
+      if (disposed || _reopening) return;
+      await player.seek(target);
+    });
     video = VideoController(player);
     volumeBoost = videoBoost ? _createVolumeBoost() : null;
     requestVideoControllerFrame();
@@ -2493,8 +2594,16 @@ class _DesktopPlayer {
 
     String? videoDecoderLog;
     subscriptions.addAll([
-      player.stream.position.listen((v) => event('position', v.inMilliseconds)),
-      player.stream.duration.listen((v) => event('duration', v.inMilliseconds)),
+      player.stream.position.listen((v) {
+        if (disposed || _reopening) return;
+        if (!_seekCoordinator.onPosition(v)) return;
+        event('position', v.inMilliseconds);
+      }),
+      player.stream.duration.listen((v) {
+        if (disposed || _reopening) return;
+        _seekCoordinator.onDuration(v);
+        event('duration', v.inMilliseconds);
+      }),
       player.stream.playing.listen((v) {
         AppLog.d('desktop-player', 'id=$id playing=$v');
         if (v && !disposed) {
@@ -2570,12 +2679,14 @@ class _DesktopPlayer {
       : null;
   final subscriptions = <StreamSubscription<dynamic>>[];
   final ready = Completer<void>();
+  late final DesktopSeekCoordinator _seekCoordinator;
   DesktopMedia? media;
   bool disposed = false;
   bool _reopening = false;
   Future<void> _reopenQueue = Future<void>.value();
   Future<void> open(String url, String key, {Object? startPositionMs}) async {
     ready.future.ignore();
+    _seekCoordinator.reset();
     try {
       var playbackUrl = url;
       if (key.isNotEmpty) {
@@ -2626,6 +2737,7 @@ class _DesktopPlayer {
     DesktopMedia? nextMedia;
     final previousMedia = media;
     _reopening = true;
+    _seekCoordinator.reset();
     try {
       var playbackUrl = url;
       if (key.isNotEmpty) {
@@ -2701,8 +2813,9 @@ class _DesktopPlayer {
         await player.pause();
         emit({'playerId': id, 'type': 'playWhenReady', 'value': false});
       case 'seek':
-        await player.seek(
+        await _seekCoordinator.seek(
           Duration(milliseconds: (args['positionMs'] as num).toInt()),
+          currentDuration: player.state.duration,
         );
         if (!disposed && player.state.playing) {
           audioDiagnostics?.schedule('seek');
